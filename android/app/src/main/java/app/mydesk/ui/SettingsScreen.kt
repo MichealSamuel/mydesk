@@ -1,0 +1,260 @@
+package app.mydesk.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import app.mydesk.ThemeChoice
+import app.mydesk.ThemeId
+
+data class SetupState(
+    val controlOn: Boolean,
+    val batteryOk: Boolean,
+    val notificationsOk: Boolean,
+)
+
+private fun ThemeChoice.blurb(): String = when (this) {
+    ThemeChoice.Automatic -> "Precision Light by day, Night Studio when your phone is dark"
+    ThemeChoice.PrecisionLight -> "Light and exact, with one cobalt signal"
+    ThemeChoice.NightStudio -> "Deep graphite; mint lights up only when live"
+    ThemeChoice.WarmTactile -> "Warm paper, chunky buttons, devices as colour blocks"
+}
+
+/**
+ * Settings: Appearance (theme, switches live), this device's colour, its
+ * name, and the setup checks (remote control, battery, notifications).
+ */
+@Composable
+fun SettingsScreen(
+    theme: ThemeChoice,
+    systemDark: Boolean,
+    deviceName: String,
+    deviceColor: Int,
+    fingerprint: String,
+    setup: SetupState,
+    onTheme: (ThemeChoice) -> Unit,
+    onColor: (Int) -> Unit,
+    onRename: (String) -> Unit,
+    onControl: () -> Unit,
+    onBattery: () -> Unit,
+    onNotifications: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val t = MyDeskTheme.tokens
+    Column(
+        modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        ScreenHeader("Settings", onBack)
+
+        // Appearance
+        SectionLabel("Appearance", Modifier.padding(top = 8.dp))
+        MdCard(radius = t.shapes.listCard, padding = PaddingValues(horizontal = 16.dp), spacing = 0.dp) {
+            Column(Modifier.selectableGroup()) {
+                ThemeChoice.entries.forEachIndexed { i, choice ->
+                    if (i > 0) HorizontalDivider(color = t.rule, thickness = 1.dp)
+                    ThemeRow(choice, systemDark, selected = choice == theme) { onTheme(choice) }
+                }
+            }
+        }
+
+        // This device's colour
+        SectionLabel("This device's colour", Modifier.padding(top = 10.dp))
+        MdCard(spacing = 14.dp) {
+            Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.SpaceBetween) {
+                for (slot in 0 until app.mydesk.AppSettings.COLOR_SLOTS) {
+                    ColorSwatch(slot, selected = slot == deviceColor, onClick = { onColor(slot) })
+                }
+            }
+            Text(
+                "Your devices show this phone in ${t.swatch(deviceColor).name}, in every theme. A change reaches them the next time you connect.",
+                style = t.type.caption,
+                color = t.ink2,
+            )
+        }
+
+        // Device name
+        SectionLabel("Device name", Modifier.padding(top = 10.dp))
+        MdCard(spacing = 12.dp) {
+            var text by rememberSaveable(deviceName) { mutableStateOf(deviceName) }
+            val focus = LocalFocusManager.current
+            val changed = text.trim().isNotEmpty() && text.trim() != deviceName
+            OutlinedTextField(
+                value = text,
+                onValueChange = { if (it.length <= 64) text = it },
+                singleLine = true,
+                textStyle = t.type.body.copy(color = t.ink),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = {
+                    if (changed) onRename(text.trim())
+                    focus.clearFocus()
+                }),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = t.accent,
+                    unfocusedBorderColor = t.ruleStrong,
+                    cursorColor = t.accent,
+                    focusedTextColor = t.ink,
+                    unfocusedTextColor = t.ink,
+                ),
+                shape = RoundedCornerShape(t.shapes.smallButton),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Shown on your PC when you connect.", style = t.type.caption, color = t.ink2, modifier = Modifier.weight(1f))
+                MdButton(
+                    "Save",
+                    {
+                        onRename(text.trim())
+                        focus.clearFocus()
+                    },
+                    kind = ButtonKind.Tonal,
+                    height = 40.dp,
+                    fill = false,
+                    enabled = changed,
+                    fontSize = 14,
+                )
+            }
+        }
+
+        // Setup
+        SectionLabel("Permissions", Modifier.padding(top = 10.dp))
+        MdCard(radius = t.shapes.listCard, padding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), spacing = 0.dp) {
+            SetupRow("Remote control", if (setup.controlOn) "On" else "Off · needed for your PC to tap and type", setup.controlOn, "Turn on", onControl)
+            HorizontalDivider(color = t.rule, thickness = 1.dp)
+            SetupRow("Battery", if (setup.batteryOk) "Unrestricted" else "May pause long sessions", setup.batteryOk, "Allow", onBattery)
+            HorizontalDivider(color = t.rule, thickness = 1.dp)
+            SetupRow("Notifications", if (setup.notificationsOk) "On" else "Off · you may miss requests", setup.notificationsOk, "Allow", onNotifications)
+        }
+
+        // About
+        SectionLabel("This phone's fingerprint", Modifier.padding(top = 10.dp))
+        Text(fingerprint.ifEmpty { "—" }, style = t.type.code, color = t.ink)
+        Text(
+            "Your PC shows the same code when you pair. MyDesk has no account and sends no telemetry; everything stays on your local network.",
+            style = t.type.caption,
+            color = t.ink2,
+        )
+    }
+}
+
+@Composable
+private fun ThemeRow(choice: ThemeChoice, systemDark: Boolean, selected: Boolean, onClick: () -> Unit) {
+    val t = MyDeskTheme.tokens
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 64.dp)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        ThemePreview(choice)
+        Column(Modifier.weight(1f)) {
+            val now = if (choice == ThemeChoice.Automatic) (if (systemDark) " · now Night Studio" else " · now Precision Light") else ""
+            Text(choice.label + now, style = t.type.itemTitle, color = t.ink)
+            Text(choice.blurb(), style = t.type.small, color = t.ink2, modifier = Modifier.padding(top = 2.dp))
+        }
+        RadioMark(selected)
+    }
+}
+
+/** A small swatch of a theme: its window, a card and its accent (Automatic shows both halves). */
+@Composable
+private fun ThemePreview(choice: ThemeChoice) {
+    val outline = MyDeskTheme.tokens.rule
+    val ids = when (choice) {
+        ThemeChoice.Automatic -> listOf(ThemeId.Precision, ThemeId.Night)
+        ThemeChoice.PrecisionLight -> listOf(ThemeId.Precision)
+        ThemeChoice.NightStudio -> listOf(ThemeId.Night)
+        ThemeChoice.WarmTactile -> listOf(ThemeId.Warm)
+    }
+    val shape = RoundedCornerShape(10.dp)
+    Canvas(
+        Modifier
+            .size(44.dp)
+            .clip(shape)
+            .border(1.dp, outline, shape),
+    ) {
+        val parts = ids.map { tokensFor(it) }
+        val w = size.width / parts.size
+        parts.forEachIndexed { i, p ->
+            val x = i * w
+            drawRect(p.bg, Offset(x, 0f), androidx.compose.ui.geometry.Size(w, size.height))
+            drawRect(p.surface, Offset(x + w * 0.18f, size.height * 0.22f), androidx.compose.ui.geometry.Size(w * 0.64f, size.height * 0.4f))
+            drawCircle(p.accent, radius = size.minDimension * 0.09f, center = Offset(x + w / 2f, size.height * 0.78f))
+        }
+    }
+}
+
+@Composable
+private fun ColorSwatch(slot: Int, selected: Boolean, onClick: () -> Unit) {
+    val t = MyDeskTheme.tokens
+    val ring = if (selected) t.selectedBorder else Color.Transparent
+    Box(
+        Modifier
+            .size(48.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .border(2.dp, ring, RoundedCornerShape(16.dp))
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .semantics { contentDescription = t.swatch(slot).name },
+        contentAlignment = Alignment.Center,
+    ) {
+        DeviceAvatar(DeviceIdentity(t.swatch(slot).name, slot, DeviceKind.Phone), 36.dp)
+    }
+}
+
+@Composable
+private fun SetupRow(title: String, status: String, ok: Boolean, action: String, onAction: () -> Unit) {
+    val t = MyDeskTheme.tokens
+    Row(
+        Modifier.fillMaxWidth().defaultMinSize(minHeight = 60.dp).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = t.type.bodyStrong, color = t.ink)
+            Text(status, style = t.type.caption, color = if (ok) t.onlineText else t.ink2)
+        }
+        if (!ok) MdButton(action, onAction, kind = ButtonKind.Tonal, height = 40.dp, fill = false, fontSize = 14)
+    }
+}

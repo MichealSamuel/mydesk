@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Adaptive icon foreground: the v2 MyDesk mark (a screen, the link and a
+    phone; docs/design/v2/a/Brand.dc.html), white on cobalt, drawn in the
+    mark's 40-unit grid and scaled into the 66dp safe zone of the 108dp canvas.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="1.5"
+        android:scaleY="1.5"
+        android:translateX="24"
+        android:translateY="28.5">
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M4.5,9h12a2.5,2.5 0,0 1,2.5 2.5v8a2.5,2.5 0,0 1,-2.5 2.5h-12a2.5,2.5 0,0 1,-2.5 -2.5v-8a2.5,2.5 0,0 1,2.5 -2.5z"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="2.4" />
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M7.5,27h6M19,15.5h9"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="2.4" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M21.1,15.5a2.4,2.4 0,1 0,4.8 0a2.4,2.4 0,1 0,-4.8 0z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M30.5,7h5a2.5,2.5 0,0 1,2.5 2.5v14a2.5,2.5 0,0 1,-2.5 2.5h-5a2.5,2.5 0,0 1,-2.5 -2.5v-14a2.5,2.5 0,0 1,2.5 -2.5z" />
+    </group>
+</vector>

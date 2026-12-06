@@ -1,0 +1,388 @@
+package app.mydesk.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import app.mydesk.AppSettings
+import app.mydesk.LocalNetwork
+import app.mydesk.Notifications
+import app.mydesk.ThemeChoice
+import app.mydesk.capture.ScreenCaptureService
+import app.mydesk.control.ControlService
+import app.mydesk.core.Connection
+import app.mydesk.core.CoreEvent
+import app.mydesk.core.MyDeskCore
+import app.mydesk.files.FileSaver
+
+private enum class Screen { Home, Scanner, Settings }
+
+private enum class DialogKind { None, Accessibility, Battery, LocalNetwork, Notifications, TypeCode }
+
+class MainActivity : ComponentActivity() {
+    /** Bumped in onResume so setup state (accessibility, battery) is re-read. */
+    var resumeTick by mutableIntStateOf(0)
+        private set
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        setContent {
+            val choice by AppSettings.theme.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            // Re-read the animation setting whenever the user comes back to the app.
+            val reduced = remember(resumeTick) { AppSettings.isReducedMotion(this) }
+            MyDeskTheme(choice, systemDark, reduced) {
+                val dark = MyDeskTheme.tokens.isDark
+                val view = LocalView.current
+                SideEffect {
+                    // Status and navigation bar icons follow the chosen skin, not the system.
+                    val controller = WindowCompat.getInsetsController(window, view)
+                    controller.isAppearanceLightStatusBars = !dark
+                    controller.isAppearanceLightNavigationBars = !dark
+                }
+                App(this, choice, systemDark)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        MyDeskCore.uiVisible = true
+        resumeTick++
+    }
+
+    override fun onPause() {
+        MyDeskCore.uiVisible = false
+        super.onPause()
+    }
+}
+
+private fun isIgnoringBattery(ctx: Context): Boolean =
+    ctx.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+
+private fun openSettings(activity: Activity, action: String, uri: Uri? = null, fallback: String? = null) {
+    try {
+        activity.startActivity(Intent(action).apply { if (uri != null) data = uri })
+    } catch (e: ActivityNotFoundException) {
+        if (fallback != null) {
+            try {
+                activity.startActivity(Intent(fallback))
+            } catch (e2: ActivityNotFoundException) {
+                MyDeskCore.say("Could not open Settings")
+            }
+        }
+    }
+}
+
+@Composable
+private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean) {
+    val t = MyDeskTheme.tokens
+    val deviceName by MyDeskCore.deviceName.collectAsState()
+    val deviceColor by AppSettings.deviceColor.collectAsState()
+    val outgoing by MyDeskCore.outgoing.collectAsState()
+    val fingerprint by MyDeskCore.fingerprint.collectAsState()
+    val initError by MyDeskCore.initError.collectAsState()
+    val connection by MyDeskCore.connection.collectAsState()
+    val request by MyDeskCore.request.collectAsState()
+    val trusted by MyDeskCore.trusted.collectAsState()
+    val offers by MyDeskCore.fileOffers.collectAsState()
+    val transfer by MyDeskCore.transfer.collectAsState()
+    val sessionLog by MyDeskCore.sessionLog.collectAsState()
+
+    var screen by rememberSaveable { mutableStateOf(Screen.Home) }
+    var dialog by rememberSaveable { mutableStateOf(DialogKind.None) }
+    var afterLan by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var acceptControl by rememberSaveable { mutableStateOf(true) }
+    var acceptFiles by rememberSaveable { mutableStateOf(true) }
+    val snackbar = remember { SnackbarHostState() }
+    val prefs = remember { activity.getSharedPreferences("ui", Context.MODE_PRIVATE) }
+
+    val tick = activity.resumeTick
+    val setup = remember(tick, dialog, connection) {
+        SetupState(
+            controlOn = ControlService.isEnabled(activity),
+            batteryOk = isIgnoringBattery(activity),
+            notificationsOk = Notifications.canPost(activity),
+        )
+    }
+
+    LaunchedEffect(Unit) {
+        MyDeskCore.messages.collect { snackbar.showSnackbar(it) }
+    }
+
+    // The "is in control" overlay follows the skin too (it is rebuilt only if the skin changed).
+    LaunchedEffect(t.id) {
+        ControlService.instance?.setControlled(MyDeskCore.controllingPeer())
+    }
+
+    // ---- permission and system-screen launchers ---------------------------------
+
+    val notificationsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val lanLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        val next = afterLan
+        afterLan = null
+        if (ok) next?.invoke() else MyDeskCore.say("MyDesk can't reach your PC without local network access")
+    }
+    val storageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            val app = activity.applicationContext
+            Thread({
+                val paths = FileSaver.importUris(app, uris)
+                activity.runOnUiThread { MyDeskCore.sendFiles(paths) }
+            }, "mydesk-pick").start()
+        }
+    }
+    val projectionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            val sharing = MyDeskCore.onCaptureGranted(acceptControl, acceptFiles)
+            if (sharing != null) {
+                ScreenCaptureService.start(activity, result.resultCode, data, sharing.peer.name, sharing.control)
+                if (sharing.control && !ControlService.isEnabled(activity)) {
+                    dialog = DialogKind.Accessibility
+                } else if (!isIgnoringBattery(activity) && !prefs.getBoolean("asked_battery", false)) {
+                    prefs.edit().putBoolean("asked_battery", true).apply()
+                    dialog = DialogKind.Battery
+                }
+            }
+        } else {
+            MyDeskCore.decline()
+            MyDeskCore.say("Screen sharing was not started")
+        }
+    }
+
+    // Ask once for notifications (Android 13+), with an explainer first.
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !Notifications.canPost(activity) &&
+            !prefs.getBoolean("asked_notifications", false)
+        ) {
+            dialog = DialogKind.Notifications
+        }
+    }
+
+    /** Runs [action] once local network access is available (Android 17, targetSdk 37+). */
+    fun withLan(action: () -> Unit) {
+        if (LocalNetwork.needsRequest(activity)) {
+            afterLan = action
+            dialog = DialogKind.LocalNetwork
+        } else {
+            action()
+        }
+    }
+
+    fun startProjectionConsent() {
+        val mpm = activity.getSystemService(MediaProjectionManager::class.java) ?: return
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Full display only: opt out of single-app capture (API 34+).
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
+        try {
+            projectionLauncher.launch(intent)
+        } catch (e: ActivityNotFoundException) {
+            MyDeskCore.decline()
+            MyDeskCore.say("This phone does not support screen sharing")
+        }
+    }
+
+    fun acceptFile(o: CoreEvent.FileOffer) {
+        if (FileSaver.needsLegacyPermission(activity)) storageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        MyDeskCore.acceptFile(o)
+    }
+
+    BackHandler(enabled = screen != Screen.Home && request == null) { screen = Screen.Home }
+    // The Accept prompt needs an explicit answer.
+    BackHandler(enabled = request != null) { }
+
+    Box(Modifier.fillMaxSize()) {
+        if (screen == Screen.Scanner) {
+            ScannerScreen(
+                lifecycleOwner = activity,
+                onResult = { uri ->
+                    screen = Screen.Home
+                    MyDeskCore.dialUri(uri)
+                },
+                onClose = { screen = Screen.Home },
+            )
+        } else {
+            Scaffold(
+                containerColor = t.bg,
+                snackbarHost = { SnackbarHost(snackbar) },
+            ) { padding ->
+                val c = connection
+                val content = Modifier.padding(padding)
+                if (screen == Screen.Settings) {
+                    SettingsScreen(
+                        theme = theme,
+                        systemDark = systemDark,
+                        deviceName = deviceName,
+                        deviceColor = deviceColor,
+                        fingerprint = fingerprint,
+                        setup = setup,
+                        onTheme = { AppSettings.setTheme(it) },
+                        onColor = { MyDeskCore.setDeviceColor(it) },
+                        onRename = { MyDeskCore.setDeviceName(it) },
+                        onControl = { dialog = DialogKind.Accessibility },
+                        onBattery = { dialog = DialogKind.Battery },
+                        onNotifications = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                openSettings(activity, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", activity.packageName, null))
+                            }
+                        },
+                        onBack = { screen = Screen.Home },
+                        modifier = content,
+                    )
+                } else if (c is Connection.Sharing) {
+                    SessionScreen(
+                        sharing = c,
+                        deviceColor = deviceColor,
+                        controlServiceOn = setup.controlOn,
+                        offers = offers,
+                        transfer = transfer,
+                        log = sessionLog,
+                        onViewOnly = { MyDeskCore.switchToViewOnly() },
+                        onEnableControl = { dialog = DialogKind.Accessibility },
+                        onAcceptFile = ::acceptFile,
+                        onRejectFile = { MyDeskCore.rejectFile(it) },
+                        onStop = { MyDeskCore.stopSession() },
+                        modifier = content,
+                    )
+                } else {
+                    HomeScreen(
+                        deviceName = deviceName,
+                        deviceColor = deviceColor,
+                        initError = initError,
+                        connection = c,
+                        trusted = trusted,
+                        outgoing = outgoing,
+                        offers = offers,
+                        onAcceptFile = ::acceptFile,
+                        onRejectFile = { MyDeskCore.rejectFile(it) },
+                        onScan = { withLan { screen = Screen.Scanner } },
+                        onTypeCode = { dialog = DialogKind.TypeCode },
+                        onConnect = { d -> withLan { MyDeskCore.dialKnown(d) } },
+                        onForget = { MyDeskCore.forget(it) },
+                        onDisconnect = { MyDeskCore.stopSession() },
+                        onSendFiles = { pickFiles.launch(arrayOf("*/*")) },
+                        onSettings = { screen = Screen.Settings },
+                        modifier = content,
+                    )
+                }
+            }
+        }
+
+        val r = request
+        if (r != null) {
+            AcceptScreen(
+                request = r,
+                deviceColor = deviceColor,
+                onAllow = { control, files ->
+                    acceptControl = control
+                    acceptFiles = files
+                    startProjectionConsent()
+                },
+                onDeny = { MyDeskCore.decline() },
+            )
+        }
+    }
+
+    when (dialog) {
+        DialogKind.None -> Unit
+        DialogKind.Accessibility -> AccessibilityDisclosureDialog(
+            onAgree = {
+                dialog = DialogKind.None
+                openSettings(activity, Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            },
+            onOpenAppInfo = {
+                openSettings(activity, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", activity.packageName, null))
+            },
+            onDismiss = { dialog = DialogKind.None },
+        )
+        DialogKind.Battery -> BatteryDialog(
+            onAllow = {
+                dialog = DialogKind.None
+                openSettings(
+                    activity,
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:${activity.packageName}"),
+                    fallback = Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS,
+                )
+            },
+            onDismiss = { dialog = DialogKind.None },
+        )
+        DialogKind.LocalNetwork -> LocalNetworkDialog(
+            onContinue = {
+                dialog = DialogKind.None
+                lanLauncher.launch(LocalNetwork.PERMISSION)
+            },
+            onDismiss = {
+                dialog = DialogKind.None
+                afterLan = null
+            },
+        )
+        DialogKind.Notifications -> NotificationsDialog(
+            onContinue = {
+                dialog = DialogKind.None
+                prefs.edit().putBoolean("asked_notifications", true).apply()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            },
+            onDismiss = {
+                dialog = DialogKind.None
+                prefs.edit().putBoolean("asked_notifications", true).apply()
+            },
+        )
+        DialogKind.TypeCode -> TypeCodeDialog(
+            onSubmit = { text ->
+                dialog = DialogKind.None
+                if (text.startsWith("mydesk:", ignoreCase = true)) {
+                    withLan { MyDeskCore.dialUri(text) }
+                } else {
+                    MyDeskCore.say("That is not a MyDesk pairing link")
+                }
+            },
+            onDismiss = { dialog = DialogKind.None },
+        )
+    }
+}

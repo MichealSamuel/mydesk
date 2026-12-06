@@ -1,0 +1,717 @@
+//! Platform-independent part of the Android bridge: one `Bridge` per
+//! `NativeBridge.init` handle, owning the device identity, trust store, the
+//! current session and an event queue drained by `pollEvent`.
+//!
+//! Everything here is plain Rust (no JNI), so it can be unit tested on the host.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context};
+use mydesk_core::proto::{self, ByeReason, Codec, Control, FrameHeader, Hello, Platform, Role};
+use mydesk_core::transport::IncomingFile;
+use mydesk_core::{dial, Dial, DeviceId, Identity, PairingOffer, Session, SharedTrust, TrustStore};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+use crate::events::{bye_reason_text, panic_message, role_name, Event, InputJson};
+
+/// Frames buffered between the encoder thread and the network task. Small on
+/// purpose: latency beats completeness for screen sharing.
+const FRAME_QUEUE: usize = 6;
+/// Minimum bytes between two FileProgress events for one transfer.
+const PROGRESS_STEP: u64 = 256 * 1024;
+const MAX_EVENTS: usize = 1024;
+/// When the peer says Bye, the core closes the connection right away, so the
+/// input and file loops can fail before the control loop has delivered the
+/// Bye. They wait this long so the user sees the peer's reason, not
+/// "Connection lost".
+const BYE_GRACE: Duration = Duration::from_millis(300);
+
+/// The single tokio runtime shared by every handle.
+pub fn runtime() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("mydesk-rt")
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+    })
+}
+
+/// Thread-safe event queue with a blocking, timed pop.
+#[derive(Default)]
+pub struct EventQueue {
+    q: Mutex<VecDeque<Event>>,
+    cv: Condvar,
+}
+
+impl EventQueue {
+    pub fn push(&self, e: Event) {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        if q.len() >= MAX_EVENTS {
+            // Nobody is polling; drop the oldest rather than grow forever.
+            q.pop_front();
+        }
+        q.push_back(e);
+        self.cv.notify_all();
+    }
+
+    pub fn pop(&self, timeout: Duration) -> Option<Event> {
+        let deadline = Instant::now() + timeout;
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(e) = q.pop_front() {
+                return Some(e);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self.cv.wait_timeout(q, deadline - now).unwrap_or_else(|p| p.into_inner());
+            q = guard;
+        }
+    }
+
+    pub fn wake(&self) {
+        self.cv.notify_all();
+    }
+}
+
+struct Frame {
+    header: FrameHeader,
+    data: Vec<u8>,
+}
+
+struct Active {
+    generation: u64,
+    session: Session,
+    frames: mpsc::Sender<Frame>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+pub struct Bridge {
+    identity: Identity,
+    trust: SharedTrust,
+    /// Announced in `Hello`; changeable from Settings (applies to the next connection).
+    device_name: Mutex<String>,
+    /// This device's identity colour slot (0..COLOR_SLOTS), announced in `Hello.color`.
+    color: AtomicU8,
+    files_dir: PathBuf,
+    pub events: EventQueue,
+    active: Mutex<Option<Active>>,
+    generation: AtomicU64,
+    pending_files: Mutex<HashMap<u64, IncomingFile>>,
+    last_role: Mutex<Role>,
+    frame_seq: AtomicU32,
+    /// Set when a frame was dropped locally; non-key frames are skipped until
+    /// the encoder produces the requested keyframe.
+    need_keyframe: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Bridge {
+    /// `color` is this device's identity colour slot; values >= `COLOR_SLOTS` wrap.
+    pub fn new(files_dir: &str, device_name: &str, color: u8) -> anyhow::Result<Arc<Self>> {
+        let files_dir = PathBuf::from(files_dir);
+        std::fs::create_dir_all(&files_dir).with_context(|| format!("create {}", files_dir.display()))?;
+        let identity = Identity::load_or_create(&files_dir.join("identity.der")).context("load identity")?;
+        let trust = TrustStore::load(&files_dir.join("trust.json")).context("load trust store")?.shared();
+        Ok(Arc::new(Self {
+            identity,
+            trust,
+            device_name: Mutex::new(device_name.to_string()),
+            color: AtomicU8::new(color_slot(color)),
+            files_dir,
+            events: EventQueue::default(),
+            active: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            pending_files: Mutex::new(HashMap::new()),
+            last_role: Mutex::new(Role::Control),
+            frame_seq: AtomicU32::new(0),
+            need_keyframe: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn emit(&self, e: Event) {
+        self.events.push(e);
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.identity.device_id().fingerprint()
+    }
+
+    /// Change this device's colour slot. Peers see it from the next connection.
+    pub fn set_color(&self, color: u8) {
+        self.color.store(color_slot(color), Ordering::SeqCst);
+    }
+
+    pub fn color(&self) -> u8 {
+        self.color.load(Ordering::SeqCst)
+    }
+
+    /// Change the name announced to peers. Peers see it from the next connection.
+    pub fn set_device_name(&self, name: &str) -> anyhow::Result<()> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "the device name can't be empty");
+        *lock(&self.device_name) = name.chars().take(64).collect();
+        Ok(())
+    }
+
+    pub fn hello(&self) -> Hello {
+        Hello {
+            proto_version: proto::PROTO_VERSION,
+            device_name: lock(&self.device_name).clone(),
+            platform: Platform::Android,
+            can_share_screen: true,
+            // The app asks for the accessibility service when control is
+            // granted; without it, input is ignored and the UI says so.
+            can_inject_input: true,
+            decoders: vec![],
+            encoders: vec![Codec::H264],
+            color: self.color(),
+        }
+    }
+
+    // ---- dialling ----------------------------------------------------------
+
+    pub fn dial_uri(self: &Arc<Self>, uri: &str) -> anyhow::Result<()> {
+        let offer = PairingOffer::from_uri(uri).context("this is not a MyDesk pairing code")?;
+        let addrs = offer.addrs.clone();
+        self.start_dial(Dial::Pair(offer), addrs);
+        Ok(())
+    }
+
+    pub fn dial_known(self: &Arc<Self>, id_base32: &str) -> anyhow::Result<()> {
+        let id = DeviceId::from_base32(id_base32).context("bad device id")?;
+        anyhow::ensure!(lock(&self.trust).contains(&id), "this device is not paired any more");
+        let addrs = self.known_addrs(id_base32);
+        anyhow::ensure!(!addrs.is_empty(), "no known address for this device; scan its code again");
+        self.start_dial(Dial::Known { id, addrs: addrs.clone() }, addrs);
+        Ok(())
+    }
+
+    fn start_dial(self: &Arc<Self>, target: Dial, addrs: Vec<SocketAddr>) {
+        self.stop(ByeReason::UserStop, false);
+        let me = Arc::clone(self);
+        let identity = self.identity.clone();
+        let trust = Arc::clone(&self.trust);
+        let hello = self.hello();
+        spawn_reporting(self, "dial", async move {
+            let session = dial(&identity, target, trust, hello).await?;
+            me.on_connected(session, addrs);
+            Ok(())
+        });
+    }
+
+    fn on_connected(self: &Arc<Self>, session: Session, mut addrs: Vec<SocketAddr>) {
+        let peer = session.peer_id();
+        let peer_b32 = peer.to_base32();
+        let remote = session.remote_addr();
+        addrs.retain(|a| *a != remote);
+        addrs.insert(0, remote);
+        if let Err(e) = self.save_known_addrs(&peer_b32, &addrs) {
+            self.emit(Event::Error { msg: format!("could not remember address: {e:#}") });
+        }
+        // Make sure the core's trust update is on disk.
+        if let Err(e) = lock(&self.trust).save() {
+            self.emit(Event::Error { msg: format!("could not save trusted devices: {e:#}") });
+        }
+
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = mpsc::channel::<Frame>(FRAME_QUEUE);
+        self.frame_seq.store(0, Ordering::SeqCst);
+        self.need_keyframe.store(false, Ordering::SeqCst);
+        lock(&self.pending_files).clear();
+
+        let tasks = vec![
+            self.spawn_loop(generation, "control", control_loop(Arc::clone(self), session.clone())),
+            self.spawn_loop(generation, "input", input_loop(Arc::clone(self), session.clone())),
+            self.spawn_loop(generation, "files", file_offer_loop(Arc::clone(self), session.clone())),
+            self.spawn_loop(generation, "video", video_loop(session.clone(), rx)),
+        ];
+        let hello = session.peer_hello().clone();
+        let newly = session.newly_paired();
+        *lock(&self.active) = Some(Active { generation, session, frames: tx, tasks });
+        self.emit(Event::Connected {
+            peer_name: hello.device_name,
+            peer_id: peer_b32,
+            peer_fingerprint: peer.fingerprint(),
+            peer_color: color_slot(hello.color),
+            newly_paired: newly,
+        });
+    }
+
+    /// Run a session loop; when it ends (error or Bye) and the session is still
+    /// current, tear the session down and report Disconnected once.
+    fn spawn_loop<F>(self: &Arc<Self>, generation: u64, what: &'static str, fut: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Future<Output = anyhow::Result<String>> + Send + 'static,
+    {
+        let me = Arc::clone(self);
+        let inner = runtime().spawn(fut);
+        runtime().spawn(async move {
+            let reason = match inner.await {
+                Ok(Ok(reason)) => reason,
+                Ok(Err(e)) => {
+                    if what != "control" {
+                        tokio::time::sleep(BYE_GRACE).await;
+                    }
+                    format!("Connection lost ({what}): {e:#}")
+                }
+                Err(e) if e.is_panic() => {
+                    let msg = panic_message(&*e.into_panic());
+                    me.emit(Event::Error { msg: format!("{what} panicked: {msg}") });
+                    format!("Internal error in {what}")
+                }
+                Err(_) => return, // aborted by stop()
+            };
+            me.end_generation(generation, reason);
+        })
+    }
+
+    fn end_generation(&self, generation: u64, reason: String) {
+        let ended = {
+            let mut a = lock(&self.active);
+            match a.as_ref() {
+                Some(cur) if cur.generation == generation => a.take(),
+                _ => None,
+            }
+        };
+        if let Some(active) = ended {
+            for t in &active.tasks {
+                t.abort();
+            }
+            let session = active.session;
+            runtime().spawn(async move {
+                session.close(ByeReason::Error("session ended".into())).await;
+            });
+            self.emit(Event::Disconnected { reason });
+        }
+    }
+
+    /// End the current session with `Bye`, if any. `report` emits Disconnected.
+    pub fn stop(&self, reason: ByeReason, report: bool) {
+        let active = lock(&self.active).take();
+        lock(&self.pending_files).clear();
+        if let Some(active) = active {
+            for t in &active.tasks {
+                t.abort();
+            }
+            let session = active.session;
+            let text = match &reason {
+                ByeReason::UserStop => "You ended the session".to_string(),
+                other => bye_reason_text(other),
+            };
+            runtime().spawn(async move {
+                session.close(reason).await;
+            });
+            if report {
+                self.emit(Event::Disconnected { reason: text });
+            }
+        }
+    }
+
+    fn session(&self) -> anyhow::Result<Session> {
+        lock(&self.active).as_ref().map(|a| a.session.clone()).ok_or_else(|| anyhow!("not connected"))
+    }
+
+    pub fn is_connected(&self) -> bool {
+        lock(&self.active).is_some()
+    }
+
+    /// Round-trip time of the current session, if connected.
+    pub fn rtt_ms(&self) -> Option<u32> {
+        lock(&self.active)
+            .as_ref()
+            .map(|a| u32::try_from(a.session.rtt().as_millis()).unwrap_or(u32::MAX))
+    }
+
+    /// Frames queued for sending in the current session (frames dropped
+    /// locally are not counted). The UI derives fps and stalls from it.
+    pub fn frames_sent(&self) -> u64 {
+        u64::from(self.frame_seq.load(Ordering::SeqCst))
+    }
+
+    // ---- session control ---------------------------------------------------
+
+    /// Answer the last SessionRequest. With `allow_control == false` a
+    /// Control request is granted as ViewOnly. Sending it again during a
+    /// session (accepted, no control) downgrades to view only.
+    pub fn send_decision(self: &Arc<Self>, accepted: bool, allow_control: bool) -> anyhow::Result<()> {
+        let session = self.session()?;
+        let msg = Control::SessionDecision {
+            accepted,
+            granted: accepted.then(|| granted_role(*lock(&self.last_role), allow_control)),
+            reason: if accepted { String::new() } else { "Declined on the phone".into() },
+        };
+        spawn_reporting(self, "send decision", async move { session.send_control(&msg).await });
+        Ok(())
+    }
+
+    pub fn send_stream_config(self: &Arc<Self>, w: u32, h: u32, fps: u32, kbps: u32) -> anyhow::Result<()> {
+        let session = self.session()?;
+        let msg = Control::StreamConfig { codec: Codec::H264, width: w, height: h, fps, bitrate_kbps: kbps, rotation: 0 };
+        // A new config always starts with a keyframe from a fresh encoder.
+        self.need_keyframe.store(false, Ordering::SeqCst);
+        spawn_reporting(self, "send stream config", async move { session.send_control(&msg).await });
+        Ok(())
+    }
+
+    /// Queue one encoded access unit. Never blocks the encoder thread: when the
+    /// network falls behind, frames are dropped and a keyframe is requested.
+    pub fn send_frame(&self, data: &[u8], pts_us: u64, flags: u8, w: u16, h: u16) -> anyhow::Result<()> {
+        let flags = flags & (proto::frame_flags::KEYFRAME | proto::frame_flags::CONFIG);
+        let is_key = flags & proto::frame_flags::KEYFRAME != 0;
+        let is_config = flags & proto::frame_flags::CONFIG != 0;
+        let tx = match lock(&self.active).as_ref() {
+            Some(a) => a.frames.clone(),
+            None => return Ok(()), // session gone; the encoder will be stopped by the UI
+        };
+        if self.need_keyframe.load(Ordering::SeqCst) {
+            if is_key {
+                self.need_keyframe.store(false, Ordering::SeqCst);
+            } else if !is_config {
+                return Ok(());
+            }
+        }
+        let header = FrameHeader {
+            seq: self.frame_seq.fetch_add(1, Ordering::SeqCst),
+            pts_us,
+            flags,
+            width: w,
+            height: h,
+            len: u32::try_from(data.len()).context("frame too large")?,
+        };
+        match tx.try_send(Frame { header, data: data.to_vec() }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if !self.need_keyframe.swap(true, Ordering::SeqCst) {
+                    self.emit(Event::KeyframeRequested);
+                }
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+        }
+    }
+
+    // ---- files -------------------------------------------------------------
+
+    pub fn send_file(self: &Arc<Self>, path: &str) -> anyhow::Result<()> {
+        let session = self.session()?;
+        let path = PathBuf::from(path);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let total = std::fs::metadata(&path).with_context(|| format!("read {}", path.display()))?.len();
+        let me = Arc::clone(self);
+        spawn_reporting(self, "send file", async move {
+            let progress = progress_fn(Arc::clone(&me), None, name.clone(), total, true);
+            session.send_file(&path, &*progress).await?;
+            me.emit(Event::FileSent { name });
+            Ok(())
+        });
+        Ok(())
+    }
+
+    pub fn accept_file(self: &Arc<Self>, id: u64, dir: &str) -> anyhow::Result<()> {
+        let session = self.session()?;
+        let offer = lock(&self.pending_files).remove(&id).ok_or_else(|| anyhow!("unknown file offer {id}"))?;
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let me = Arc::clone(self);
+        spawn_reporting(self, "receive file", async move {
+            let progress = progress_fn(Arc::clone(&me), Some(offer.id), offer.name.clone(), offer.size, false);
+            let path = session.accept_file(&offer, &dir, &*progress).await?;
+            me.emit(Event::FileSaved { id: offer.id, name: offer.name.clone(), path: path.to_string_lossy().into_owned() });
+            Ok(())
+        });
+        Ok(())
+    }
+
+    pub fn reject_file(self: &Arc<Self>, id: u64) -> anyhow::Result<()> {
+        let session = self.session()?;
+        let offer = lock(&self.pending_files).remove(&id).ok_or_else(|| anyhow!("unknown file offer {id}"))?;
+        spawn_reporting(self, "reject file", async move { session.reject_file(&offer, "Declined on the phone").await });
+        Ok(())
+    }
+
+    // ---- trusted devices ---------------------------------------------------
+
+    pub fn trusted_devices_json(&self) -> String {
+        let known = self.load_known_addrs();
+        let list: Vec<serde_json::Value> = lock(&self.trust)
+            .list()
+            .iter()
+            .map(|d| {
+                let b32 = d.id.to_base32();
+                let reachable = known.get(&b32).map(|a| !a.is_empty()).unwrap_or(false);
+                serde_json::json!({
+                    "id": b32,
+                    "name": d.name,
+                    "fingerprint": d.id.fingerprint(),
+                    "addedUnix": d.added_unix,
+                    "lastSeenUnix": d.last_seen_unix,
+                    "hasAddress": reachable,
+                    "color": color_slot(d.color),
+                    "platform": d.platform.map(|p| format!("{p:?}")),
+                })
+            })
+            .collect();
+        serde_json::Value::Array(list).to_string()
+    }
+
+    pub fn forget(&self, id_base32: &str) -> anyhow::Result<()> {
+        let id = DeviceId::from_base32(id_base32).context("bad device id")?;
+        {
+            let mut t = lock(&self.trust);
+            t.remove(&id);
+            t.save().context("save trusted devices")?;
+        }
+        let mut known = self.load_known_addrs();
+        if known.remove(id_base32).is_some() {
+            self.write_known_addrs(&known)?;
+        }
+        // Forgetting the connected device ends the session.
+        let connected_to_it = lock(&self.active).as_ref().map(|a| a.session.peer_id() == id).unwrap_or(false);
+        if connected_to_it {
+            self.stop(ByeReason::UserStop, true);
+        }
+        Ok(())
+    }
+
+    // ---- last known addresses ----------------------------------------------
+    // TrustedDevice has no address list yet (see docs/requests/android.md), so
+    // the bridge keeps `known_addrs.json`: { "<base32 id>": ["ip:port", ...] }.
+
+    fn known_addrs_path(&self) -> PathBuf {
+        self.files_dir.join("known_addrs.json")
+    }
+
+    fn load_known_addrs(&self) -> HashMap<String, Vec<String>> {
+        read_known_addrs(&self.known_addrs_path())
+    }
+
+    fn write_known_addrs(&self, map: &HashMap<String, Vec<String>>) -> anyhow::Result<()> {
+        let tmp = self.files_dir.join("known_addrs.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(map)?)?;
+        std::fs::rename(&tmp, self.known_addrs_path())?;
+        Ok(())
+    }
+
+    fn known_addrs(&self, id_base32: &str) -> Vec<SocketAddr> {
+        self.load_known_addrs()
+            .get(id_base32)
+            .map(|v| v.iter().filter_map(|s| s.parse().ok()).collect())
+            .unwrap_or_default()
+    }
+
+    fn save_known_addrs(&self, id_base32: &str, addrs: &[SocketAddr]) -> anyhow::Result<()> {
+        let mut map = self.load_known_addrs();
+        map.insert(id_base32.to_string(), addrs.iter().take(8).map(|a| a.to_string()).collect());
+        self.write_known_addrs(&map)
+    }
+}
+
+pub fn read_known_addrs(path: &Path) -> HashMap<String, Vec<String>> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Spawn a fallible task; errors and panics become Error events.
+fn spawn_reporting<F>(bridge: &Arc<Bridge>, what: &'static str, fut: F)
+where
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let me = Arc::downgrade(bridge);
+    let inner = runtime().spawn(fut);
+    runtime().spawn(async move {
+        let msg = match inner.await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => format!("{}: {e:#}", capitalise(what)),
+            Err(e) if e.is_panic() => format!("{what} panicked: {}", panic_message(&*e.into_panic())),
+            Err(_) => return,
+        };
+        if let Some(me) = me.upgrade() {
+            me.emit(Event::Error { msg });
+        }
+    });
+}
+
+/// Clamp a colour slot announced by anyone into `0..COLOR_SLOTS` (the core wraps too).
+pub fn color_slot(c: u8) -> u8 {
+    c % proto::COLOR_SLOTS
+}
+
+/// The role actually granted for a request.
+pub fn granted_role(requested: Role, allow_control: bool) -> Role {
+    match requested {
+        Role::Control if allow_control => Role::Control,
+        _ => Role::ViewOnly,
+    }
+}
+
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Throttled progress callback for the core's `&dyn Fn(u64)`.
+fn progress_fn(
+    bridge: Arc<Bridge>,
+    id: Option<u64>,
+    name: String,
+    total: u64,
+    outgoing: bool,
+) -> Box<dyn Fn(u64) + Send + Sync> {
+    let last = AtomicU64::new(0);
+    Box::new(move |bytes: u64| {
+        let prev = last.load(Ordering::Relaxed);
+        if bytes >= total || bytes.saturating_sub(prev) >= PROGRESS_STEP || bytes < prev {
+            last.store(bytes, Ordering::Relaxed);
+            bridge.emit(Event::FileProgress { id, name: name.clone(), bytes, total, outgoing });
+        }
+    })
+}
+
+// ---- session loops (each returns the Disconnected reason) -------------------
+
+async fn control_loop(bridge: Arc<Bridge>, session: Session) -> anyhow::Result<String> {
+    loop {
+        match session.recv_control().await? {
+            Control::SessionRequest { role } => {
+                *lock(&bridge.last_role) = role;
+                bridge.emit(Event::SessionRequest { role: role_name(role) });
+            }
+            Control::RequestKeyframe => bridge.emit(Event::KeyframeRequested),
+            Control::Clipboard { text } => bridge.emit(Event::Clipboard { text }),
+            Control::Bye { reason } => return Ok(bye_reason_text(&reason)),
+            // Reports are for rate control (later); file messages are handled
+            // inside the core (recv_file_offer / accept_file).
+            _ => {}
+        }
+    }
+}
+
+async fn input_loop(bridge: Arc<Bridge>, session: Session) -> anyhow::Result<String> {
+    loop {
+        let input = session.recv_input().await?;
+        bridge.emit(Event::Input { input: InputJson::from(&input) });
+    }
+}
+
+async fn file_offer_loop(bridge: Arc<Bridge>, session: Session) -> anyhow::Result<String> {
+    loop {
+        let offer = session.recv_file_offer().await?;
+        let ev = Event::FileOffer { id: offer.id, name: offer.name.clone(), size: offer.size, mime: offer.mime.clone() };
+        lock(&bridge.pending_files).insert(offer.id, offer);
+        bridge.emit(ev);
+    }
+}
+
+async fn video_loop(session: Session, mut rx: mpsc::Receiver<Frame>) -> anyhow::Result<String> {
+    while let Some(f) = rx.recv().await {
+        session.send_frame(&f.header, &f.data).await?;
+    }
+    Ok("Video stopped".into())
+}
+
+/// Compile-time check: the bridge is shared across JNI and runtime threads.
+#[allow(dead_code)]
+fn assert_send_sync() {
+    fn is_send_sync<T: Send + Sync>() {}
+    is_send_sync::<Bridge>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_timeout_and_order() {
+        let q = EventQueue::default();
+        assert!(q.pop(Duration::from_millis(5)).is_none());
+        q.push(Event::KeyframeRequested);
+        q.push(Event::Error { msg: "x".into() });
+        assert_eq!(q.pop(Duration::ZERO), Some(Event::KeyframeRequested));
+        assert_eq!(q.pop(Duration::ZERO), Some(Event::Error { msg: "x".into() }));
+    }
+
+    #[test]
+    fn queue_wakes_waiter() {
+        let q = Arc::new(EventQueue::default());
+        let q2 = Arc::clone(&q);
+        let t = std::thread::spawn(move || q2.pop(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(20));
+        q.push(Event::KeyframeRequested);
+        assert_eq!(t.join().unwrap(), Some(Event::KeyframeRequested));
+    }
+
+    #[test]
+    fn queue_is_bounded() {
+        let q = EventQueue::default();
+        for i in 0..(MAX_EVENTS + 10) {
+            q.push(Event::Error { msg: i.to_string() });
+        }
+        assert_eq!(q.pop(Duration::ZERO), Some(Event::Error { msg: "10".into() }));
+    }
+
+    #[test]
+    fn known_addrs_missing_or_corrupt_file_is_empty() {
+        let dir = std::env::temp_dir().join(format!("mydesk-android-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("known_addrs.json");
+        assert!(read_known_addrs(&p).is_empty());
+        std::fs::write(&p, b"{not json").unwrap();
+        assert!(read_known_addrs(&p).is_empty());
+        std::fs::write(&p, br#"{"abc":["192.168.1.2:47100"]}"#).unwrap();
+        assert_eq!(read_known_addrs(&p)["abc"], vec!["192.168.1.2:47100".to_string()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn granted_roles() {
+        assert_eq!(granted_role(Role::Control, true), Role::Control);
+        assert_eq!(granted_role(Role::Control, false), Role::ViewOnly);
+        assert_eq!(granted_role(Role::ViewOnly, true), Role::ViewOnly);
+    }
+
+    #[test]
+    fn color_slots_wrap() {
+        assert_eq!(color_slot(0), 0);
+        assert_eq!(color_slot(5), 5);
+        assert_eq!(color_slot(6), 0);
+        assert_eq!(color_slot(255), 255 % proto::COLOR_SLOTS);
+    }
+
+    #[test]
+    fn hello_carries_color_and_name() {
+        let dir = std::env::temp_dir().join(format!("mydesk-android-hello-{}", std::process::id()));
+        let b = Bridge::new(dir.to_str().unwrap(), "Pixel", 4).unwrap();
+        assert_eq!(b.hello().color, 4);
+        assert_eq!(b.hello().device_name, "Pixel");
+        b.set_color(9);
+        assert_eq!(b.hello().color, 3);
+        b.set_device_name("  My phone ").unwrap();
+        assert_eq!(b.hello().device_name, "My phone");
+        assert!(b.set_device_name("   ").is_err());
+        assert_eq!(b.hello().device_name, "My phone");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn capitalise_works() {
+        assert_eq!(capitalise("dial"), "Dial");
+        assert_eq!(capitalise(""), "");
+    }
+}

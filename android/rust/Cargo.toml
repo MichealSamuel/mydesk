@@ -1,0 +1,22 @@
+[package]
+name = "mydesk-android"
+description = "JNI bridge between the MyDesk Android app (Kotlin) and mydesk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib -> libmydesk_android.so (loaded by System.loadLibrary("mydesk_android")).
+# rlib so `cargo test` can run the unit tests on the host.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mydesk-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+# jni 0.22: EnvUnowned / Env / with_env API (catches panics at the boundary).
+jni = "0.22.4"
+serde_json = "1"

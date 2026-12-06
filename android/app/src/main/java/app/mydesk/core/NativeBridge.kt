@@ -1,0 +1,115 @@
+package app.mydesk.core
+
+import java.nio.ByteBuffer
+
+/**
+ * JNI surface of `libmydesk_android.so` (crate `android/rust`, built by cargo-ndk
+ * into `app/src/main/jniLibs`). Every function takes the handle returned by [init].
+ *
+ * Errors never throw (except [init]): they arrive as `Error` events from
+ * [pollEvent]. Asynchronous work (dialling, file transfer) reports through
+ * events too. Keep this file in sync with `android/rust/src/lib.rs`.
+ */
+object NativeBridge {
+    /** Set if the native library could not be loaded (e.g. built without cargo-ndk). */
+    @Volatile
+    var loadError: Throwable? = null
+        private set
+
+    init {
+        try {
+            System.loadLibrary("mydesk_android")
+        } catch (t: UnsatisfiedLinkError) {
+            loadError = t
+        }
+    }
+
+    val isLoaded: Boolean get() = loadError == null
+
+    /**
+     * Loads or creates the device identity and trust store in [filesDir].
+     * [color] is this device's identity colour slot (0..5), announced in
+     * `Hello.color`. Throws on failure.
+     */
+    @JvmStatic external fun init(filesDir: String, deviceName: String, color: Int): Long
+
+    /** New colour slot (0..5) for this device; peers see it from the next connection. */
+    @JvmStatic external fun setColor(handle: Long, color: Int)
+
+    /** New name announced to peers from the next connection. */
+    @JvmStatic external fun setDeviceName(handle: Long, name: String)
+
+    /** Round-trip time of the current session in ms, or -1 when not connected. */
+    @JvmStatic external fun rttMs(handle: Long): Int
+
+    /** Video frames queued for sending since the session started (dropped frames are not counted). */
+    @JvmStatic external fun framesSent(handle: Long): Long
+
+    @JvmStatic external fun destroy(handle: Long)
+
+    /** Short fingerprint of this device, e.g. `4F2A-91C3-0B7E-55D1`. */
+    @JvmStatic external fun fingerprint(handle: Long): String?
+
+    /** Next JSON event, or null after [timeoutMs]. See [CoreEvent.parse]. */
+    @JvmStatic external fun pollEvent(handle: Long, timeoutMs: Int): String?
+
+    /** Pair with the PC from a scanned `mydesk://` URI. Result: Connected or Error. */
+    @JvmStatic external fun dialUri(handle: Long, uri: String)
+
+    /** Reconnect to a trusted device (no QR). Result: Connected or Error. */
+    @JvmStatic external fun dialKnown(handle: Long, idBase32: String)
+
+    /**
+     * Answers the last SessionRequest. With [allowControl] false a Control
+     * request is granted as view only; sending (true, false) mid-session
+     * downgrades the session to view only.
+     */
+    @JvmStatic external fun sendDecision(handle: Long, accepted: Boolean, allowControl: Boolean)
+
+    @JvmStatic external fun sendStreamConfig(handle: Long, width: Int, height: Int, fps: Int, bitrateKbps: Int)
+
+    /**
+     * Sends one encoded access unit (Annex B H.264). [buf] must be a direct
+     * buffer; the bytes are `[offset, offset + len)` from the buffer's start
+     * (MediaCodec's `BufferInfo.offset/size`). [flags]: 1 = keyframe, 2 = codec config.
+     */
+    @JvmStatic external fun sendFrame(
+        handle: Long,
+        buf: ByteBuffer,
+        offset: Int,
+        len: Int,
+        ptsUs: Long,
+        flags: Int,
+        width: Int,
+        height: Int,
+    )
+
+    /** Ends the session with Bye. [reason]: see [StopReason]. */
+    @JvmStatic external fun stop(handle: Long, reason: Int)
+
+    @JvmStatic external fun isConnected(handle: Long): Boolean
+
+    @JvmStatic external fun sendFile(handle: Long, path: String)
+
+    @JvmStatic external fun acceptFile(handle: Long, id: Long, dir: String)
+
+    @JvmStatic external fun rejectFile(handle: Long, id: Long)
+
+    /** JSON array of `{id, name, fingerprint, addedUnix, lastSeenUnix, hasAddress, color}`. */
+    @JvmStatic external fun trustedDevicesJson(handle: Long): String?
+
+    @JvmStatic external fun forget(handle: Long, idBase32: String)
+}
+
+/** Values for [NativeBridge.stop], mapped to `ByeReason` in the core. */
+object StopReason {
+    const val USER_STOP = 0
+    const val PERMISSION_REVOKED = 1
+    const val SCREEN_LOCKED = 2
+}
+
+/** Values for [NativeBridge.sendFrame] `flags` (same bits as the core's `frame_flags`). */
+object FrameFlags {
+    const val KEYFRAME = 1
+    const val CONFIG = 2
+}

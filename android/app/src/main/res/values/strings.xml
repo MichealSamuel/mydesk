@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MyDesk</string>
+    <string name="share_label">Send to PC with MyDesk</string>
+    <string name="accessibility_label">MyDesk control</string>
+    <string name="accessibility_description">Lets a PC you paired with MyDesk tap, swipe, scroll, type text and press Back/Home on this phone, only during a session you allowed. A red \"is in control\" bar with a Stop button is shown while it is in use. MyDesk does not collect or send anything you see or type to anyone else.</string>
+    <string name="channel_session">Session requests</string>
+    <string name="channel_sharing">Screen sharing</string>
+    <string name="channel_files">Files</string>
+    <string name="pill_stop">Stop</string>
+    <string name="pill_stop_description">Stop sharing</string>
+</resources>

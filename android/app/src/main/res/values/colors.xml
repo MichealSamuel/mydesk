@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Window/launcher colours only; the Compose palettes live in ui/Theme.kt. -->
+    <color name="brand">#2B44EB</color>
+    <color name="window_light">#FAFAFB</color>
+    <color name="window_dark">#0B0D12</color>
+    <color name="icon_background">#2B44EB</color>
+</resources>
