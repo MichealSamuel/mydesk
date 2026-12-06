@@ -153,7 +153,7 @@ class H264Encoder private constructor(
             val codec = MediaCodec.createEncoderByType(MIME)
             try {
                 val caps = codec.codecInfo.getCapabilitiesForType(MIME)
-                val video = caps.videoCapabilities ?: error("This phone's video encoder reports no capabilities")s
+                val video = caps.videoCapabilities ?: error("No video encoder capabilities")
                 val (w, h) = pickSize(displayW, displayH, video)
                 var kbps = (BITRATE_1080P_KBPS.toLong() * w * h / (1920L * 1080L)).toInt().coerceIn(1500, 12000)
                 val maxBps = video.bitrateRange.upper
