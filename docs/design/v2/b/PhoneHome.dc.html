@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk phone home</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>body{margin:0}</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; overflow: hidden; background: {{t.bg}}; color: {{t.text}}; font-family: Geist, Inter, system-ui, sans-serif; padding: 20px; display: flex; flex-direction: column; gap: 18px">
+  <div style="display: flex; justify-content: space-between; align-items: center; height: 44px">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M11 6H7a3 3 0 0 0-3 3v14a3 3 0 0 0 3 3h4M21 6h4a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3h-4" stroke="{{t.text}}" stroke-width="2.6" stroke-linecap="round"></path><circle cx="16" cy="16" r="3.4" fill="{{t.signal}}"></circle></svg>
+      <span style="font-size: 18px; font-weight: 600; letter-spacing: -0.3px">MyDesk</span>
+    </div>
+    <button aria-label="Settings" style="width: 44px; height: 44px; border-radius: 12px; border: 1px solid {{t.line}}; background: {{t.s1}}; display: grid; place-items: center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="{{t.text2}}" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"></path><circle cx="16" cy="7" r="2"></circle><circle cx="10" cy="17" r="2"></circle></svg></button>
+  </div>
+
+  <section aria-labelledby="me" style="background: {{t.s1}}; border: 1px solid {{t.line}}; border-radius: 22px; padding: 20px; display: flex; flex-direction: column; gap: 12px; box-shadow: {{t.shadow}}">
+    <div style="display: flex; align-items: center; gap: 14px; margin-bottom: 6px">
+      <div style="width: 52px; height: 52px; border-radius: 16px; background: {{t.irisBg}}; border: 1px solid {{t.irisLine}}; display: grid; place-items: center"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{{t.iris}}" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg></div>
+      <div>
+        <p style="margin: 0; font-size: 12px; font-weight: 600; letter-spacing: 0.8px; text-transform: uppercase; color: {{t.text2}}">This phone</p>
+        <h1 id="me" style="margin: 2px 0 0; font-size: 24px; font-weight: 600; letter-spacing: -0.5px">Galaxy S24</h1>
+        <p style="margin: 2px 0 0; font-size: 13px; color: {{t.text2}}">Visible on <span style="font-family: 'Geist Mono', ui-monospace, monospace; color: {{t.text}}">Home-5G</span></p>
+      </div>
+    </div>
+    <button style="height: 56px; border-radius: 14px; border: none; background: {{t.paper}}; color: {{t.onPaper}}; font-family: inherit; font-size: 16px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 10px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="{{t.onPaper}}" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M4 12h16"></path></svg>Scan PC code</button>
+    <button style="height: 48px; border-radius: 14px; border: 1px solid {{t.line2}}; background: {{t.s2}}; color: {{t.text}}; font-family: inherit; font-size: 15px; font-weight: 600">Type a code instead</button>
+  </section>
+
+  <section aria-labelledby="mine" style="display: flex; flex-direction: column; gap: 10px">
+    <h2 id="mine" style="margin: 0; font-size: 12px; font-weight: 600; letter-spacing: 0.8px; text-transform: uppercase; color: {{t.text2}}">Your devices</h2>
+    <div style="background: {{t.s1}}; border: 1px solid {{t.line}}; border-radius: 20px; overflow: hidden; box-shadow: {{t.shadow}}">
+      <div style="display: flex; align-items: center; gap: 12px; padding: 12px 14px">
+        <div style="width: 44px; height: 44px; border-radius: 13px; background: {{t.skyBg}}; border: 1px solid {{t.skyLine}}; display: grid; place-items: center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="{{t.sky}}" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg></div>
+        <div style="flex: 1; min-width: 0"><p style="margin: 0; font-size: 15px; font-weight: 600">Office PC</p><p style="margin: 2px 0 0; font-size: 13px; color: {{t.text2}}; display: flex; align-items: center; gap: 6px"><span style="width: 7px; height: 7px; border-radius: 50%; background: {{t.signal}}; box-shadow: 0 0 8px {{t.glow}}"></span>On this Wi-Fi</p></div>
+        <button style="height: 44px; padding: 0 16px; border-radius: 12px; border: none; background: {{t.paper}}; color: {{t.onPaper}}; font-family: inherit; font-size: 14px; font-weight: 600">Connect</button>
+      </div>
+      <div style="height: 1px; background: {{t.line}}; margin-left: 70px"></div>
+      <div style="display: flex; align-items: center; gap: 12px; padding: 12px 14px">
+        <div style="width: 44px; height: 44px; border-radius: 13px; background: {{t.sandBg}}; border: 1px solid {{t.sandLine}}; display: grid; place-items: center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="{{t.sand}}" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="4" y="5" width="16" height="11" rx="1.5"></rect><path d="M2 19h20"></path></svg></div>
+        <div style="flex: 1; min-width: 0"><p style="margin: 0; font-size: 15px; font-weight: 600">Living room laptop</p><p style="margin: 2px 0 0; font-size: 13px; color: {{t.text2}}">Last seen 3 days ago</p></div>
+        <button aria-label="More options for Living room laptop" style="width: 44px; height: 44px; border-radius: 12px; border: 1px solid {{t.line2}}; background: transparent; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="{{t.text2}}" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg></button>
+      </div>
+    </div>
+  </section>
+
+  <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
+    <a href="PhoneSend.dc.html" style="text-decoration: none; color: {{t.text}}; background: {{t.s1}}; border: 1px solid {{t.line}}; border-radius: 20px; padding: 16px; display: flex; flex-direction: column; gap: 14px; box-shadow: {{t.shadow}}">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="{{t.sky}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"></path></svg>
+      <span><span style="display: block; font-size: 15px; font-weight: 600">Send to PC</span><span style="display: block; margin-top: 2px; font-size: 13px; color: {{t.text2}}">Photos, files, links</span></span>
+    </a>
+    <a href="#" style="text-decoration: none; color: {{t.text}}; background: {{t.s1}}; border: 1px solid {{t.line}}; border-radius: 20px; padding: 16px; display: flex; flex-direction: column; gap: 14px; box-shadow: {{t.shadow}}">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="{{t.sky}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3l14 8-6 2-3 6Z"></path></svg>
+      <span><span style="display: block; font-size: 15px; font-weight: 600">Control my PC</span><span style="display: block; margin-top: 2px; font-size: 13px; color: {{t.text2}}">Touchpad and keys</span></span>
+    </a>
+  </div>
+
+  <div style="display: flex; align-items: center; gap: 14px; padding: 14px 16px; border-radius: 20px; border: 1px dashed {{t.line2}}">
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{{t.text2}}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11V4.5a1.5 1.5 0 0 1 3 0V12M14 11V6.5a1.5 1.5 0 0 1 3 0V14a6 6 0 0 1-6 6h-1a6 6 0 0 1-5-2.7L3.5 14a1.5 1.5 0 0 1 2.5-1.7L8 15"></path></svg>
+    <div style="flex: 1; min-width: 0"><p style="margin: 0; font-size: 15px; font-weight: 600">Gesture mode</p><p style="margin: 2px 0 0; font-size: 13px; color: {{t.text2}}">Grab a file here, drop it on your PC</p></div>
+    <button role="switch" aria-checked="false" aria-label="Gesture mode" style="width: 52px; height: 32px; border-radius: 999px; border: 2px solid {{t.switchLine}}; background: transparent; padding: 0 4px; display: flex; align-items: center"><span style="width: 20px; height: 20px; border-radius: 50%; background: {{t.switchLine}}"></span></button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#5CE1C6","options":["#5CE1C6","#F2B85B","#8FB8FF","#C3A6FF"]},"dark":{"editor":"boolean","default":true},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const raw = this.props.accent ?? '#5CE1C6';
+    const accent = /^#[0-9a-fA-F]{6}$/.test(raw) ? raw : '#5CE1C6';
+    const dayMap = { '#5CE1C6': '#007A64', '#F2B85B': '#8A5A00', '#8FB8FF': '#2459C4', '#C3A6FF': '#5B3FD0' };
+    const dark = this.props.dark ?? true;
+    const tint = (c, a, b) => ({ c, bg: c + a, line: c + b });
+    const sky = dark ? tint('#7CB4FF', '1F', '59') : tint('#2763C9', '14', '4D');
+    const iris = dark ? tint('#B39DFF', '1F', '59') : tint('#6B4DD6', '14', '4D');
+    const sand = dark ? tint('#E3C37E', '1F', '59') : tint('#876418', '14', '4D');
+    const base = dark
+      ? { bg: '#0B0D12', s1: '#14171E', s2: '#1C2029', line: '#272C37', line2: '#383E4B', text: '#ECEEF3', text2: '#A6AEBD', paper: '#ECEEF3', onPaper: '#0B0D12', signal: accent, glow: accent + '73', switchLine: '#6E7686', shadow: 'none' }
+      : { bg: '#F2F3F6', s1: '#FFFFFF', s2: '#FFFFFF', line: '#DFE2E8', line2: '#C9CED7', text: '#0E1117', text2: '#4B5363', paper: '#0E1117', onPaper: '#FFFFFF', signal: dayMap[accent.toUpperCase()] ?? '#007A64', glow: 'transparent', switchLine: '#646C7B', shadow: '0 1px 2px rgba(14,17,23,0.06)' };
+    return {
+      t: { ...base, sky: sky.c, skyBg: sky.bg, skyLine: sky.line, iris: iris.c, irisBg: iris.bg, irisLine: iris.line, sand: sand.c, sandBg: sand.bg, sandLine: sand.line }
+    };
+  }
+}
+</script>
+</body>
+</html>

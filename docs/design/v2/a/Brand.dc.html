@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk brand board</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400..700&family=JetBrains+Mono:wght@400..600&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#2B44EB}a:hover{color:#1F31B8}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 1280px; height: 900px; box-sizing: border-box; overflow: hidden; padding: 44px 48px; background: #FAFAFB; color: #0D1020; font-family: 'Instrument Sans', 'Helvetica Neue', Arial, sans-serif; display: flex; flex-direction: column; gap: 28px">
+
+  <header style="display: flex; align-items: center; justify-content: space-between; gap: 24px; padding-bottom: 24px; border-bottom: 1px solid #E3E5EA">
+    <div style="display: flex; align-items: center; gap: 14px">
+      <svg width="48" height="48" viewBox="0 0 40 40" fill="none" role="img" aria-label="MyDesk logo mark"><rect x="2" y="9" width="17" height="13" rx="2.5" stroke="#0D1020" stroke-width="2"></rect><path d="M7.5 27h6" stroke="#0D1020" stroke-width="2" stroke-linecap="round"></path><path d="M19 15.5h9" stroke="{{accent}}" stroke-width="2"></path><circle cx="23.5" cy="15.5" r="2.2" fill="{{accent}}"></circle><rect x="28" y="7" width="10" height="19" rx="2.5" fill="{{accent}}"></rect></svg>
+      <span style="font-size: 36px; font-weight: 600; letter-spacing: -0.03em">MyDesk</span>
+    </div>
+    <p style="margin: 0; font-size: 16px; color: #4A5068">Two devices that know each other.</p>
+    <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">Direction A — Precision Light</p>
+  </header>
+
+  <div style="display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 44px">
+    <section aria-label="Palette">
+      <p style="margin: 0 0 14px; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">01 — Palette · light / dark</p>
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
+        <div style="display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border: 1px solid #E3E5EA; border-radius: 12px; background: #FFFFFF">
+          <sc-for list="{{light}}" as="s" hint-placeholder-count="10">
+            <div style="display: flex; align-items: center; gap: 8px; height: 22px">
+              <span style="width: 18px; height: 18px; border-radius: 5px; background: {{s.hex}}; box-shadow: inset 0 0 0 1px rgba(13,16,32,0.12)"></span>
+              <span style="flex: 1; font-size: 13px; font-weight: 500">{{s.name}}</span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #646A80">{{s.hex}}</span>
+            </div>
+          </sc-for>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 12px; background: #0B0D14; color: #ECEEF5">
+          <sc-for list="{{dark}}" as="s" hint-placeholder-count="10">
+            <div style="display: flex; align-items: center; gap: 8px; height: 22px">
+              <span style="width: 18px; height: 18px; border-radius: 5px; background: {{s.hex}}; box-shadow: inset 0 0 0 1px rgba(236,238,245,0.18)"></span>
+              <span style="flex: 1; font-size: 13px; font-weight: 500">{{s.name}}</span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #A3A9BC">{{s.hex}}</span>
+            </div>
+          </sc-for>
+        </div>
+      </div>
+    </section>
+
+    <section aria-label="Type scale">
+      <p style="margin: 0 0 14px; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">02 — Instrument Sans · JetBrains Mono</p>
+      <div style="display: flex; flex-direction: column; gap: 10px">
+        <sc-for list="{{type}}" as="t" hint-placeholder-count="7">
+          <div style="display: flex; align-items: baseline; justify-content: space-between; gap: 12px; border-bottom: 1px solid #E3E5EA; padding-bottom: 6px">
+            <span style="font-family: {{t.ff}}; font-size: {{t.size}}; font-weight: {{t.w}}; letter-spacing: {{t.ls}}; text-transform: {{t.tt}}; line-height: 1.15; white-space: nowrap">{{t.sample}}</span>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #646A80; white-space: nowrap">{{t.meta}}</span>
+          </div>
+        </sc-for>
+      </div>
+    </section>
+
+    <section aria-label="Components" style="display: flex; flex-direction: column; gap: 16px">
+      <p style="margin: 0 0 -2px; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">03 — Controls</p>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap">
+        <button style="height: 40px; padding: 0 18px; border-radius: 10px; border: none; background: {{accent}}; color: #FFFFFF; font-size: 14px; font-weight: 600">Connect</button>
+        <button style="height: 40px; padding: 0 16px; border-radius: 10px; border: 1px solid #C9CDD6; background: #FFFFFF; color: #0D1020; font-size: 14px; font-weight: 600">Send files</button>
+        <button style="height: 40px; padding: 0 16px; border-radius: 10px; border: none; background: #C9302A; color: #FFFFFF; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px"><span style="width: 9px; height: 9px; border-radius: 2px; background: #FFFFFF"></span>Stop</button>
+      </div>
+      <div style="display: flex; gap: 6px; flex-wrap: wrap">
+        <span style="height: 26px; padding: 0 10px; border-radius: 999px; background: #E8F4EE; color: #14724A; font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px"><span style="width: 6px; height: 6px; border-radius: 50%; background: #13A05F"></span>Online</span>
+        <span style="height: 26px; padding: 0 10px; border-radius: 999px; background: {{soft}}; color: {{deep}}; font-size: 12px; font-weight: 600; display: flex; align-items: center">Control</span>
+        <span style="height: 26px; padding: 0 10px; border-radius: 999px; background: {{soft}}; color: {{deep}}; font-size: 12px; font-weight: 600; display: flex; align-items: center">Files</span>
+        <span style="height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid #C9CDD6; color: #4A5068; font-size: 12px; font-weight: 600; display: flex; align-items: center">View only</span>
+      </div>
+      <div style="padding: 14px; border: 1px solid #E3E5EA; border-radius: 14px; background: #FFFFFF; display: flex; flex-direction: column; gap: 12px">
+        <div style="display: flex; align-items: center; gap: 12px">
+          <span style="width: 40px; height: 40px; border-radius: 12px; background: #FFF1E8; display: grid; place-items: center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#C2410C" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="{{P.phone}}"></path></svg></span>
+          <div style="flex: 1"><p style="margin: 0; font-size: 15px; font-weight: 600">Galaxy S24</p><p style="margin: 2px 0 0; font-size: 12px; color: #14724A">Online · on this Wi-Fi</p></div>
+          <button style="height: 34px; padding: 0 14px; border-radius: 9px; border: none; background: {{accent}}; color: #FFFFFF; font-size: 13px; font-weight: 600">Connect</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div style="display: grid; grid-template-columns: 1fr 1.15fr; gap: 44px">
+    <section aria-label="Device avatars">
+      <p style="margin: 0 0 14px; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">04 — Device identity</p>
+      <div style="display: flex; gap: 10px">
+        <sc-for list="{{avatars}}" as="v" hint-placeholder-count="7">
+          <div style="width: 64px; display: flex; flex-direction: column; gap: 6px">
+            <span style="width: 64px; height: 64px; box-sizing: border-box; border-radius: 18px; background: {{v.tint}}; border: {{v.border}}; display: grid; place-items: center"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="{{v.hex}}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{v.d}}"></path></svg></span>
+            <span style="font-size: 12px; font-weight: 600">{{v.name}}</span>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: #646A80; margin-top: -4px">{{v.hex}}</span>
+          </div>
+        </sc-for>
+      </div>
+      <p style="margin: 18px 0 0; font-size: 13px; line-height: 19px; color: #4A5068; max-width: 500px; text-wrap: pretty">A device earns its colour at pairing and wears it on both screens. Silhouettes are 1.5 px line art: phone, tablet, laptop, desktop. Unpaired devices stay graphite with a dashed edge.</p>
+    </section>
+
+    <section aria-label="Link motif">
+      <p style="margin: 0 0 14px; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">05 — The link line</p>
+      <div style="display: flex; flex-direction: column; gap: 12px">
+        <sc-for list="{{links}}" as="l" hint-placeholder-count="4">
+          <div style="display: flex; align-items: center; gap: 10px; height: 40px">
+            <span style="width: 92px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #646A80; text-transform: uppercase; letter-spacing: 0.06em">{{l.state}}</span>
+            <span style="width: 32px; height: 32px; border-radius: 10px; background: #F6ECFA; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#8E3BB0" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="{{P.desk}}"></path></svg></span>
+            <div style="flex: 1; position: relative; height: 20px">
+              <div style="position: absolute; left: 0; right: 0; top: 9px; border-top: {{l.line}}"></div>
+              <div style="position: absolute; left: 0; top: 4px; width: 1px; height: 11px; background: #8A90A4"></div>
+              <div style="position: absolute; right: 0; top: 4px; width: 1px; height: 11px; background: #8A90A4"></div>
+              <div style="position: absolute; left: 0; top: 8.5px; width: {{l.fill}}; height: 2px; background: {{accent}}"></div>
+              <div style="position: absolute; left: {{l.at}}; top: 6px; width: 44px; margin-left: -44px; height: 8px; display: {{l.pulse}}; align-items: center"><span style="flex: 1; height: 3px; border-radius: 2px; background: linear-gradient(90deg, {{fade}}, {{l.pc}})"></span><span style="width: 8px; height: 8px; border-radius: 50%; background: {{l.pc}}; box-shadow: 0 0 0 3px {{l.halo}}"></span></div>
+              <span style="position: absolute; left: {{l.lx}}; top: -1px; transform: translateX(-50%); padding: 2px 8px; background: #FAFAFB; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #4A5068; white-space: nowrap; display: {{l.labelOn}}">{{l.label}}</span>
+            </div>
+            <span style="width: 32px; height: 32px; box-sizing: border-box; border-radius: 10px; background: {{l.bt}}; border: {{l.bb}}; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{{l.bh}}" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="{{P.phone}}"></path></svg></span>
+          </div>
+        </sc-for>
+      </div>
+      <p style="margin: 14px 0 0; font-size: 13px; line-height: 19px; color: #4A5068; text-wrap: pretty">One line, four states. Dashed while searching, a hairline at rest, cobalt while in control. During a transfer the line fills from sender to receiver.</p>
+    </section>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#2B44EB","options":["#2B44EB","#4F3BE8","#0A5BD6","#0D1020"]},"$preview":{"width":1280,"height":900}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const D = '#2B44EB';
+    const A = /^#[0-9a-f]{6}$/i.test(this.props.accent || '') ? this.props.accent : D;
+    const h = (x) => [1, 3, 5].map((i) => parseInt(x.slice(i, i + 2), 16));
+    const mx = (x, y, w) => '#' + h(x).map((v, i) => Math.round(v * (1 - w) + h(y)[i] * w).toString(16).padStart(2, '0')).join('');
+    const soft = A === D ? '#EEF0FE' : mx(A, '#FFFFFF', 0.92);
+    const deep = A === D ? '#1F31B8' : mx(A, '#000000', 0.3);
+    const fade = 'rgba(' + h(A).join(',') + ',0)';
+    const P = {
+      phone: 'M9.2 2.5h5.6a2.2 2.2 0 0 1 2.2 2.2v14.6a2.2 2.2 0 0 1-2.2 2.2H9.2A2.2 2.2 0 0 1 7 19.3V4.7a2.2 2.2 0 0 1 2.2-2.2ZM10.5 18.5h3',
+      tab: 'M6.7 2.5h10.6a2.2 2.2 0 0 1 2.2 2.2v14.6a2.2 2.2 0 0 1-2.2 2.2H6.7a2.2 2.2 0 0 1-2.2-2.2V4.7a2.2 2.2 0 0 1 2.2-2.2ZM10.5 18.5h3',
+      desk: 'M4.3 4h15.4a1.8 1.8 0 0 1 1.8 1.8v8.9a1.8 1.8 0 0 1-1.8 1.8H4.3a1.8 1.8 0 0 1-1.8-1.8V5.8A1.8 1.8 0 0 1 4.3 4ZM12 16.5v4M8.5 20.5h7',
+      lap: 'M6 5h12a1.5 1.5 0 0 1 1.5 1.5V15h-15V6.5A1.5 1.5 0 0 1 6 5ZM2.5 15h19l-1 3.2a1.2 1.2 0 0 1-1.1.8H4.6a1.2 1.2 0 0 1-1.1-.8Z'
+    };
+    const light = [['Canvas', '#FAFAFB'], ['Surface', '#FFFFFF'], ['Sunk', '#F0F1F5'], ['Rule', '#E3E5EA'], ['Ink', '#0D1020'], ['Ink 2', '#4A5068'], ['Ink 3', '#646A80'], ['Cobalt', A], ['Online', '#14724A'], ['Stop', '#C9302A']].map(([name, hex]) => ({ name, hex }));
+    const dark = [['Canvas', '#0B0D14'], ['Surface', '#141722'], ['Sunk', '#1B1F2C'], ['Rule', '#262B3B'], ['Ink', '#ECEEF5'], ['Ink 2', '#A3A9BC'], ['Ink 3', '#8C93A8'], ['Cobalt', '#7E8FFF'], ['Online', '#4CCB8A'], ['Stop', '#FF6B61']].map(([name, hex]) => ({ name, hex }));
+    const sans = "'Instrument Sans', 'Helvetica Neue', Arial, sans-serif";
+    const mono = "'JetBrains Mono', monospace";
+    const type = [
+      ['Office PC', '40px', 600, '-0.03em', 'Display 40/44', sans, 'none'],
+      ['Your devices', '28px', 600, '-0.02em', 'Title 28/32', sans, 'none'],
+      ['Recent transfers', '18px', 600, '-0.01em', 'Heading 18/24', sans, 'none'],
+      ['Tap Allow on the phone.', '15px', 400, '0', 'Body 15/22', sans, 'none'],
+      ['Last seen yesterday', '13px', 500, '0', 'Caption 13/18', sans, 'none'],
+      ['03 — Your devices', '11px', 500, '0.08em', 'Label mono 11', mono, 'uppercase'],
+      ['28-604913', '22px', 500, '0.04em', 'Code mono 22', mono, 'none']
+    ].map(([sample, size, w, ls, meta, ff, tt]) => ({ sample, size, w, ls, meta, ff, tt }));
+    const av = (name, hex, tint, d, border) => ({ name, hex, tint, d, border: border || 'none' });
+    const avatars = [
+      av('Tangerine', '#C2410C', '#FFF1E8', P.phone), av('Plum', '#8E3BB0', '#F6ECFA', P.desk), av('Harbor', '#0B6FA8', '#E7F3FA', P.tab),
+      av('Moss', '#3F7D20', '#EEF6E8', P.lap), av('Rose', '#C02660', '#FCEAF1', P.phone), av('Ochre', '#8A5A00', '#FBF3E2', P.lap),
+      av('Unpaired', '#4A5068', '#FFFFFF', P.phone, '1.5px dashed #8A90A4')
+    ];
+    const L = (state, o) => Object.assign({ state, line: '1px solid #8A90A4', fill: '0', at: '0', pulse: 'none', pc: A, halo: soft, label: '', labelOn: 'none', bt: '#FFF1E8', bb: 'none', bh: '#C2410C', lx: '50%' }, o);
+    const links = [
+      L('Searching', { line: '1px dashed #8A90A4', bt: '#FFFFFF', bb: '1.5px dashed #8A90A4', bh: '#4A5068', label: 'Pixel 8 · not paired', labelOn: 'block' }),
+      L('Paired', { pulse: 'flex', at: '38%', pc: '#8A90A4', halo: '#F0F1F5', label: 'ready', labelOn: 'block' }),
+      L('In control', { line: '2px solid ' + A, pulse: 'flex', at: '78%', label: '7 ms · 60 fps', labelOn: 'block' }),
+      L('Sending', { fill: '62%', pulse: 'flex', at: '62%', label: 'to Galaxy S24 · 62%', labelOn: 'block', lx: '81%' })
+    ];
+    return { accent: A, soft, deep, fade, P, light, dark, type, avatars, links };
+  }
+}
+</script>
+</body>
+</html>

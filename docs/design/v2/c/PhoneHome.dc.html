@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk phone home</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Rubik:wght@500;600;700&display=swap" rel="stylesheet">
+<style>body{margin:0}a{color:#3442C6}a:hover{color:#232E95}button{font-family:inherit}</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; overflow: hidden; background: #F3EEE6; font-family: Figtree, system-ui, sans-serif; color: #221E1A; padding: 20px 20px 24px; display: flex; flex-direction: column">
+  <div style="height: 44px; display: flex; align-items: center; justify-content: space-between">
+    <div style="display: flex; align-items: center; gap: 9px">
+      <svg width="30" height="30" viewBox="0 0 36 36" aria-hidden="true"><rect x="1" y="10" width="18" height="16" rx="5" fill="{{accent}}"></rect><rect x="23" y="5" width="12" height="26" rx="4" fill="#221E1A"></rect><rect x="16" y="16" width="10" height="4" rx="2" fill="{{accent}}"></rect></svg>
+      <span style="font-family: Rubik, system-ui, sans-serif; font-weight: 600; font-size: 20px; letter-spacing: -0.3px">MyDesk</span>
+    </div>
+    <button aria-label="Settings" style="width: 44px; height: 44px; border-radius: 15px; border: none; background: #EBE4D8; display: grid; place-items: center; cursor: pointer"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#221E1A" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"></path><circle cx="16" cy="7" r="2.2"></circle><circle cx="10" cy="17" r="2.2"></circle></svg></button>
+  </div>
+
+  <section aria-label="This phone" style="margin-top: 16px; background: #0B6B5F; color: #FFFFFF; border-radius: 28px; box-shadow: 0 4px 0 #084F46; padding: 18px; display: flex; flex-direction: column; gap: 12px">
+    <div style="display: flex; align-items: center; gap: 14px">
+      <div style="width: 56px; height: 56px; border-radius: 18px; background: #084F46; display: grid; place-items: center"><svg width="30" height="30" viewBox="0 0 24 24" fill="#FFFFFF" aria-hidden="true"><circle cx="12" cy="12" r="7"></circle></svg></div>
+      <div>
+        <p style="margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; color: #D5EEE8">This phone · Sea</p>
+        <h1 style="margin: 2px 0 0; font-family: Rubik, system-ui, sans-serif; font-size: 24px; font-weight: 600; letter-spacing: -0.3px">Galaxy S24</h1>
+      </div>
+    </div>
+    <p style="margin: 0; font-size: 13px; color: #D5EEE8">Visible to your devices on Wi-Fi “Home-5G”</p>
+  </section>
+  <span style="align-self: center; width: 18px; height: 14px; background: #0B6B5F" aria-hidden="true"></span>
+  <section aria-labelledby="pair-h" style="border: 2px dashed #8F8374; border-radius: 28px; padding: 16px; display: flex; flex-direction: column; gap: 10px">
+    <h2 id="pair-h" style="margin: 0 0 2px; font-size: 16px; font-weight: 700; text-align: center">Pair with a PC</h2>
+    <button style="height: 56px; border-radius: 18px; border: none; background: {{accent}}; box-shadow: 0 4px 0 {{accentLip}}; color: #FFFFFF; font-size: 16px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 10px; cursor: pointer"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M4 12h16"></path></svg>Scan PC code</button>
+    <button style="height: 48px; border-radius: 16px; border: 1.5px solid #CFC4B3; background: #FFFCF7; box-shadow: 0 3px 0 #CFC4B3; color: #221E1A; font-size: 15px; font-weight: 700; cursor: pointer">Type a code instead</button>
+  </section>
+
+  <h2 style="margin: 22px 0 10px; font-family: Rubik, system-ui, sans-serif; font-size: 18px; font-weight: 600">Your devices</h2>
+  <div style="background: #FFFCF7; border: 1px solid #E2D9CB; border-radius: 24px; box-shadow: 0 3px 0 #E2D9CB; padding: 0 14px">
+    <div style="height: 68px; display: flex; align-items: center; gap: 12px">
+      <span style="width: 44px; height: 44px; border-radius: 15px; background: #AD4217; display: grid; place-items: center; flex: none"><svg width="24" height="24" viewBox="0 0 24 24" fill="#FFFFFF" aria-hidden="true"><path d="M4 16.5a8 8 0 0 1 16 0Z"></path></svg></span>
+      <div style="flex: 1; min-width: 0">
+        <p style="margin: 0; font-size: 15px; font-weight: 700">Office PC</p>
+        <p style="margin: 1px 0 0; font-size: 13px; color: #1E5E39; display: flex; align-items: center; gap: 6px"><span style="width: 7px; height: 7px; border-radius: 50%; background: #2E7D4F"></span>On this Wi-Fi</p>
+      </div>
+      <button style="height: 44px; padding: 0 16px; border-radius: 14px; border: none; background: {{accent}}; box-shadow: 0 3px 0 {{accentLip}}; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer">Connect</button>
+    </div>
+    <div style="height: 1px; background: #EFE8DC"></div>
+    <div style="height: 68px; display: flex; align-items: center; gap: 12px">
+      <span style="width: 44px; height: 44px; border-radius: 15px; background: #F7E7C4; display: grid; place-items: center; flex: none"><svg width="22" height="22" viewBox="0 0 24 24" fill="#8A5A00" stroke="#8A5A00" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 5.5 19 18H5Z"></path></svg></span>
+      <div style="flex: 1; min-width: 0">
+        <p style="margin: 0; font-size: 15px; font-weight: 700">Living room laptop</p>
+        <p style="margin: 1px 0 0; font-size: 13px; color: #6A6157">Last seen 3 days ago</p>
+      </div>
+      <button aria-label="More options for Living room laptop" style="width: 44px; height: 44px; border-radius: 14px; border: 1.5px solid #CFC4B3; background: #FFFCF7; display: grid; place-items: center; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="#221E1A" aria-hidden="true"><circle cx="5" cy="12" r="2"></circle><circle cx="12" cy="12" r="2"></circle><circle cx="19" cy="12" r="2"></circle></svg></button>
+    </div>
+  </div>
+
+  <div style="margin-top: 16px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
+    <a href="PhoneSend.dc.html" style="text-decoration: none; color: #221E1A; height: 80px; box-sizing: border-box; border-radius: 22px; background: #FFFCF7; border: 1px solid #E2D9CB; box-shadow: 0 3px 0 #E2D9CB; padding: 14px; display: flex; flex-direction: column; justify-content: space-between">
+      <span style="width: 32px; height: 32px; border-radius: 11px; background: {{accentSoft}}; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{{accentInk}}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4M7 9l5-5 5 5M5 20h14"></path></svg></span>
+      <span style="font-size: 15px; font-weight: 700">Send to PC</span>
+    </a>
+    <a href="#" style="text-decoration: none; color: #221E1A; height: 80px; box-sizing: border-box; border-radius: 22px; background: #FFFCF7; border: 1px solid #E2D9CB; box-shadow: 0 3px 0 #E2D9CB; padding: 14px; display: flex; flex-direction: column; justify-content: space-between">
+      <span style="width: 32px; height: 32px; border-radius: 11px; background: {{accentSoft}}; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{{accentInk}}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2.5"></rect><path d="M9 20h6M12 16v4"></path></svg></span>
+      <span style="font-size: 15px; font-weight: 700">Control my PC</span>
+    </a>
+  </div>
+
+  <div style="margin-top: 12px; min-height: 60px; border-radius: 22px; background: #EBE4D8; padding: 10px 14px; box-sizing: border-box; display: flex; align-items: center; gap: 12px">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#221E1A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11V4a1.5 1.5 0 0 1 3 0v7M14 11V5.5a1.5 1.5 0 0 1 3 0V13M17 10a1.5 1.5 0 0 1 3 0v4a7 7 0 0 1-7 7h-1a7 7 0 0 1-5.6-2.8L4 15a1.5 1.5 0 0 1 2.3-1.9L8 15"></path></svg>
+    <div style="flex: 1; min-width: 0">
+      <p style="margin: 0; font-size: 15px; font-weight: 700">Gesture mode</p>
+      <p style="margin: 1px 0 0; font-size: 13px; color: #6A6157">Grab on one screen, drop on the other</p>
+    </div>
+    <button role="switch" aria-checked="false" aria-label="Gesture mode" style="width: 52px; height: 32px; border-radius: 999px; border: 2px solid #6A6157; background: #FFFCF7; padding: 3px; display: flex; align-items: center; cursor: pointer"><span style="width: 22px; height: 22px; border-radius: 50%; background: #6A6157"></span></button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#3442C6","options":["#3442C6","#2B55B8","#4B3FB5","#1F5F7A"]},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const accent = this.props.accent ?? '#3442C6';
+    const mix = (a, b, t) => { const p = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); const x = p(a), y = p(b); return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, '0')).join(''); };
+    return { accent, accentLip: mix(accent, '#000000', 0.32), accentSoft: mix(accent, '#FFFFFF', 0.87), accentInk: mix(accent, '#000000', 0.4) };
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk pairing on PC</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400..700&family=JetBrains+Mono:wght@400..600&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#2B44EB}a:hover{color:#1F31B8}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="min-height: 100vh; background: #FAFAFB; color: #0D1020; font-family: 'Instrument Sans', 'Helvetica Neue', Arial, sans-serif; display: flex; flex-direction: column">
+  <header style="min-height: 64px; background: #FFFFFF; border-bottom: 1px solid #E3E5EA; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; padding: 0 32px; box-sizing: border-box">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <svg width="30" height="30" viewBox="0 0 40 40" fill="none" aria-hidden="true"><rect x="2" y="9" width="17" height="13" rx="2.5" stroke="#0D1020" stroke-width="2.4"></rect><path d="M7.5 27h6" stroke="#0D1020" stroke-width="2.4" stroke-linecap="round"></path><path d="M19 15.5h9" stroke="{{accent}}" stroke-width="2.4"></path><circle cx="23.5" cy="15.5" r="2.4" fill="{{accent}}"></circle><rect x="28" y="7" width="10" height="19" rx="2.5" fill="{{accent}}"></rect></svg>
+      <span style="font-size: 20px; font-weight: 600; letter-spacing: -0.03em">MyDesk</span>
+      <span style="margin-left: 14px; padding-left: 14px; border-left: 1px solid #E3E5EA; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">Pairing</span>
+    </div>
+    <p style="margin: 0; font-size: 13px; color: #4A5068">End-to-end encrypted · stays on this Wi-Fi</p>
+  </header>
+
+  <main style="width: 100%; max-width: 960px; margin: 0 auto; box-sizing: border-box; padding: 44px 40px 48px; display: flex; flex-direction: column; gap: 28px">
+    <div style="display: flex; flex-direction: column; gap: 10px">
+      <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">New device · scanned your code just now</p>
+      <h1 style="margin: 0; font-size: 40px; line-height: 44px; font-weight: 600; letter-spacing: -0.03em; text-wrap: balance">Galaxy S24 is asking to connect</h1>
+      <p style="margin: 0; font-size: 16px; line-height: 24px; color: #4A5068; max-width: 620px">Check that the fingerprint matches on both screens. Nothing is shared until you tap Allow on the phone.</p>
+    </div>
+
+    <section aria-label="The two devices" style="background: #FFFFFF; border: 1px solid #E3E5EA; border-radius: 20px; padding: 36px 40px 32px; display: flex; flex-direction: column; gap: 28px">
+      <div style="display: flex; align-items: flex-start; gap: 8px">
+        <div style="width: 140px; display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center">
+          <span style="width: 88px; height: 88px; border-radius: 26px; background: #F6ECFA; display: grid; place-items: center"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#8E3BB0" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><path d="{{P.desk}}"></path></svg></span>
+          <div><p style="margin: 0; font-size: 15px; font-weight: 600">Office PC</p><p style="margin: 2px 0 0; font-size: 13px; color: #4A5068">This PC</p></div>
+        </div>
+        <div aria-hidden="true" style="flex: 1; position: relative; height: 88px">
+          <div style="position: absolute; left: 0; right: 0; top: 43px; height: 2px; background: linear-gradient(90deg, {{accent}} 0%, {{accent}} 50%, #8A90A4 50%)"></div>
+          <div style="position: absolute; left: 0; top: 36px; width: 1px; height: 16px; background: #8A90A4"></div>
+          <div style="position: absolute; right: 0; top: 36px; width: 1px; height: 16px; background: #8A90A4"></div>
+          <div style="position: absolute; left: {{pulseX}}; top: 39px; width: 64px; height: 10px; display: flex; align-items: center; opacity: {{pulseO}}"><span style="width: 10px; height: 10px; border-radius: 50%; background: {{accent}}; box-shadow: 0 0 0 4px {{soft}}"></span><span style="flex: 1; height: 3px; border-radius: 2px; background: linear-gradient(90deg, {{accent}}, {{fade}})"></span></div>
+          <span style="position: absolute; left: 50%; top: 32px; transform: translateX(-50%); padding: 4px 12px; border-radius: 999px; border: 1px solid #E3E5EA; background: #FFFFFF; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #4A5068; white-space: nowrap">handshake · direct Wi-Fi</span>
+        </div>
+        <div style="width: 140px; display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center">
+          <span style="width: 88px; height: 88px; box-sizing: border-box; border-radius: 26px; background: {{pick.tint}}; border: 1.5px dashed {{pick.hex}}; display: grid; place-items: center"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="{{pick.hex}}" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><path d="{{P.phone}}"></path></svg></span>
+          <div><p style="margin: 0; font-size: 15px; font-weight: 600">Galaxy S24</p><p style="margin: 2px 0 0; font-size: 13px; color: #4A5068">New · Android</p></div>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; gap: 32px 48px; padding-top: 24px; border-top: 1px solid #E3E5EA">
+        <div style="flex: 1 1 380px">
+          <p style="margin: 0 0 10px; font-size: 13px; font-weight: 600">Fingerprint · must match the phone</p>
+          <div role="img" aria-label="Fingerprint 4F2A-91C3-0B7E-55D1" style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid #C9CDD6; border-radius: 12px; overflow: hidden">
+            <sc-for list="{{fp}}" as="g" hint-placeholder-count="4">
+              <span style="height: 56px; display: grid; place-items: center; border-left: {{g.bl}}; font-family: 'JetBrains Mono', monospace; font-size: 24px; font-weight: 500; letter-spacing: 0.06em">{{g.v}}</span>
+            </sc-for>
+          </div>
+        </div>
+        <div style="flex: 0 1 300px">
+          <p style="margin: 0 0 10px; font-size: 13px; font-weight: 600">Colour on both screens</p>
+          <div role="radiogroup" aria-label="Device colour" style="display: flex; gap: 10px; height: 56px; align-items: center">
+            <sc-for list="{{swatches}}" as="s" hint-placeholder-count="6">
+              <button role="radio" aria-checked="{{s.on}}" aria-label="{{s.name}}" onClick="{{s.pick}}" style="width: 32px; height: 32px; border-radius: 50%; border: none; padding: 0; background: {{s.hex}}; box-shadow: {{s.ring}}"></button>
+            </sc-for>
+          </div>
+          <p style="margin: 0; font-size: 13px; color: #4A5068">Galaxy S24 will appear in {{pick.name}}</p>
+        </div>
+      </div>
+    </section>
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px">
+      <p role="status" style="margin: 0; display: flex; align-items: center; gap: 12px; font-size: 15px; font-weight: 500">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="#E3E5EA" stroke-width="2.5"></circle><path d="M12 3a9 9 0 0 1 9 9" stroke="{{accent}}" stroke-width="2.5" stroke-linecap="round" transform="rotate({{spin}} 12 12)"></path></svg>
+        Waiting for you to tap Allow on the phone…
+      </p>
+      <a href="PcHome.dc.html" style="height: 40px; padding: 0 20px; border-radius: 10px; border: 1px solid #C9CDD6; background: #FFFFFF; color: #0D1020; font-size: 14px; font-weight: 600; text-decoration: none; display: flex; align-items: center">Cancel</a>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#2B44EB","options":["#2B44EB","#4F3BE8","#0A5BD6","#0D1020"]},"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  componentDidMount() {
+    this.iv = setInterval(() => this.setState({ t: (((this.state && this.state.t) || 0) + 0.018) % 1 }), 40);
+  }
+  componentWillUnmount() { clearInterval(this.iv); }
+  renderVals() {
+    const D = '#2B44EB';
+    const A = /^#[0-9a-f]{6}$/i.test(this.props.accent || '') ? this.props.accent : D;
+    const h = (x) => [1, 3, 5].map((i) => parseInt(x.slice(i, i + 2), 16));
+    const mx = (x, y, w) => '#' + h(x).map((v, i) => Math.round(v * (1 - w) + h(y)[i] * w).toString(16).padStart(2, '0')).join('');
+    const soft = A === D ? '#EEF0FE' : mx(A, '#FFFFFF', 0.92);
+    const fade = 'rgba(' + h(A).join(',') + ',0)';
+    const P = {
+      phone: 'M9.2 2.5h5.6a2.2 2.2 0 0 1 2.2 2.2v14.6a2.2 2.2 0 0 1-2.2 2.2H9.2A2.2 2.2 0 0 1 7 19.3V4.7a2.2 2.2 0 0 1 2.2-2.2ZM10.5 18.5h3',
+      desk: 'M4.3 4h15.4a1.8 1.8 0 0 1 1.8 1.8v8.9a1.8 1.8 0 0 1-1.8 1.8H4.3a1.8 1.8 0 0 1-1.8-1.8V5.8A1.8 1.8 0 0 1 4.3 4ZM12 16.5v4M8.5 20.5h7'
+    };
+    const st = this.state || {};
+    const t = typeof st.t === 'number' ? st.t : 0.45;
+    const e = 1 - Math.pow(1 - t, 2);
+    const pulseX = 'calc(' + ((1 - e) * 100).toFixed(2) + '% - ' + ((1 - e) * 64).toFixed(1) + 'px)';
+    const pulseO = Math.min(1, Math.sin(Math.PI * t) * 2.2).toFixed(2);
+    const pal = [['Tangerine', '#C2410C', '#FFF1E8'], ['Rose', '#C02660', '#FCEAF1'], ['Ochre', '#8A5A00', '#FBF3E2']];
+    const sel = st.sel || 'Tangerine';
+    const swatches = pal.map(([name, hex]) => ({
+      name, hex, on: sel === name ? 'true' : 'false',
+      ring: sel === name ? '0 0 0 3px #FFFFFF, 0 0 0 5px ' + hex : 'none',
+      pick: () => this.setState({ sel: name })
+    }));
+    const p = pal.find((x) => x[0] === sel);
+    const fp = '4F2A-91C3-0B7E-55D1'.split('-').map((v, i) => ({ v, bl: i ? '1px solid #E3E5EA' : 'none' }));
+    return { accent: A, soft, fade, P, pulseX, pulseO, pick: { name: p[0], hex: p[1], tint: p[2] }, swatches, fp, spin: Math.round(t * 720) % 360 };
+  }
+}
+</script>
+</body>
+</html>

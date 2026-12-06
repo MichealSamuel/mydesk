@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk phone being controlled</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400..700&family=JetBrains+Mono:wght@400..600&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#2B44EB}a:hover{color:#1F31B8}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; overflow: hidden; padding: 12px 16px 20px; background: #FAFAFB; color: #0D1020; font-family: 'Instrument Sans', 'Helvetica Neue', Arial, sans-serif; display: flex; flex-direction: column; gap: 14px">
+  <div role="status" aria-label="Office PC is in control of this phone" style="height: 52px; box-sizing: border-box; padding: 0 8px 0 16px; border-radius: 16px; background: #C9302A; color: #FFFFFF; display: flex; align-items: center; gap: 10px; box-shadow: 0 6px 18px rgba(201,48,42,0.28)">
+    <span style="width: 10px; height: 10px; border-radius: 50%; background: #FFFFFF; box-shadow: 0 0 0 4px rgba(255,255,255,0.28)"></span>
+    <span style="flex: 1; font-size: 15px; font-weight: 600">Office PC is in control</span>
+    <button style="height: 36px; padding: 0 14px; border-radius: 10px; border: none; background: #FFFFFF; color: #A32722; font-size: 14px; font-weight: 700">Stop</button>
+  </div>
+
+  <section aria-label="Session" style="margin-top: 6px; background: #FFFFFF; border: 1px solid #E3E5EA; border-radius: 22px; padding: 18px; display: flex; flex-direction: column; gap: 16px">
+    <div role="img" aria-label="Office PC is linked to this phone" style="display: flex; align-items: center; gap: 4px">
+      <span style="width: 44px; height: 44px; border-radius: 13px; background: #FFF1E8; display: grid; place-items: center"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#C2410C" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="{{P.phone}}"></path></svg></span>
+      <span style="flex: 1; position: relative; height: 12px">
+        <span style="position: absolute; left: 4px; right: 4px; top: 5px; height: 2px; background: {{accent}}"></span>
+        <span style="position: absolute; left: 30%; top: 1px; width: 52px; height: 10px; display: flex; align-items: center"><span style="width: 10px; height: 10px; border-radius: 50%; background: {{accent}}; box-shadow: 0 0 0 4px {{soft}}"></span><span style="flex: 1; height: 3px; border-radius: 2px; background: linear-gradient(90deg, {{accent}}, {{fade}})"></span></span>
+      </span>
+      <span style="width: 44px; height: 44px; border-radius: 13px; background: #F6ECFA; display: grid; place-items: center"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8E3BB0" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="{{P.desk}}"></path></svg></span>
+    </div>
+    <div style="display: flex; align-items: flex-end; justify-content: space-between; gap: 12px">
+      <div>
+        <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">Connected</p>
+        <p style="margin: 2px 0 0; font-size: 15px; font-weight: 600">Sharing with Office PC</p>
+      </div>
+      <span style="font-family: 'JetBrains Mono', monospace; font-size: 30px; line-height: 32px; font-weight: 500; letter-spacing: 0.02em">12:41</span>
+    </div>
+    <div style="display: flex; gap: 6px; flex-wrap: wrap">
+      <sc-for list="{{chips}}" as="c" hint-placeholder-count="3">
+        <span style="height: 28px; padding: 0 11px; border-radius: 999px; background: {{soft}}; color: {{deep}}; font-size: 13px; font-weight: 600; display: flex; align-items: center">{{c}}</span>
+      </sc-for>
+    </div>
+    <button style="height: 48px; border-radius: 14px; border: 1px solid #C9CDD6; background: #FFFFFF; color: #0D1020; font-size: 15px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 8px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0D1020" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>Switch to view only</button>
+  </section>
+
+  <section aria-labelledby="inc" style="background: #FFFFFF; border: 1px solid #E3E5EA; border-radius: 20px; padding: 16px; display: flex; flex-direction: column; gap: 12px">
+    <h2 id="inc" style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">Incoming from Office PC</h2>
+    <div style="display: flex; align-items: center; gap: 12px">
+      <span style="width: 44px; height: 44px; border-radius: 13px; background: #F0F1F5; display: grid; place-items: center; flex: none"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#4A5068" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M6 2h8l5 5v15H6z"></path><path d="M14 2v5h5M9 13h6M9 17h4"></path></svg></span>
+      <div style="flex: 1; min-width: 0"><p style="margin: 0; font-size: 16px; font-weight: 600">Contract.pdf</p><p style="margin: 2px 0 0; font-size: 13px; color: #4A5068">2.1 MB · waits for you</p></div>
+    </div>
+    <div style="display: flex; gap: 8px">
+      <button style="flex: 1; height: 44px; border-radius: 12px; border: none; background: {{accent}}; color: #FFFFFF; font-size: 15px; font-weight: 600">Save</button>
+      <button style="flex: 1; height: 44px; border-radius: 12px; border: 1px solid #C9CDD6; background: #FFFFFF; color: #0D1020; font-size: 15px; font-weight: 600">Decline</button>
+    </div>
+  </section>
+
+  <section aria-labelledby="stx" style="display: flex; flex-direction: column">
+    <h2 id="stx" style="margin: 4px 0 2px; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">This session</h2>
+    <sc-for list="{{tx}}" as="t" hint-placeholder-count="2">
+      <div style="display: flex; align-items: center; gap: 12px; min-height: 52px; border-bottom: 1px solid #E3E5EA">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#4A5068" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{t.d}}"></path></svg>
+        <div style="flex: 1; min-width: 0"><p style="margin: 0; font-size: 14px; font-weight: 600">{{t.name}}</p><p style="margin: 1px 0 0; font-size: 12px; color: #4A5068">{{t.meta}}</p></div>
+        <span style="font-size: 12px; font-weight: 600; color: #14724A">{{t.state}}</span>
+      </div>
+    </sc-for>
+  </section>
+
+  <div style="flex: 1"></div>
+  <button style="height: 56px; border-radius: 16px; border: none; background: #C9302A; color: #FFFFFF; font-size: 16px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 10px"><span style="width: 12px; height: 12px; border-radius: 3px; background: #FFFFFF"></span>Stop sharing</button>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#2B44EB","options":["#2B44EB","#4F3BE8","#0A5BD6","#0D1020"]},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const D = '#2B44EB';
+    const A = /^#[0-9a-f]{6}$/i.test(this.props.accent || '') ? this.props.accent : D;
+    const h = (x) => [1, 3, 5].map((i) => parseInt(x.slice(i, i + 2), 16));
+    const mx = (x, y, w) => '#' + h(x).map((v, i) => Math.round(v * (1 - w) + h(y)[i] * w).toString(16).padStart(2, '0')).join('');
+    const soft = A === D ? '#EEF0FE' : mx(A, '#FFFFFF', 0.92);
+    const deep = A === D ? '#1F31B8' : mx(A, '#000000', 0.3);
+    const fade = 'rgba(' + h(A).join(',') + ',0)';
+    const P = {
+      phone: 'M9.2 2.5h5.6a2.2 2.2 0 0 1 2.2 2.2v14.6a2.2 2.2 0 0 1-2.2 2.2H9.2A2.2 2.2 0 0 1 7 19.3V4.7a2.2 2.2 0 0 1 2.2-2.2ZM10.5 18.5h3',
+      desk: 'M4.3 4h15.4a1.8 1.8 0 0 1 1.8 1.8v8.9a1.8 1.8 0 0 1-1.8 1.8H4.3a1.8 1.8 0 0 1-1.8-1.8V5.8A1.8 1.8 0 0 1 4.3 4ZM12 16.5v4M8.5 20.5h7'
+    };
+    const tx = [
+      { name: 'IMG_2041.jpg', meta: 'To Office PC · 3.2 MB', state: 'Sent', d: 'M12 19V5M6 11l6-6 6 6' },
+      { name: 'Quarterly report.pdf', meta: 'From Office PC · 840 KB', state: 'Saved', d: 'M12 5v14M6 13l6 6 6-6' }
+    ];
+    return { accent: A, soft, deep, fade, P, chips: ['See screen', 'Control', 'Files'], tx };
+  }
+}
+</script>
+</body>
+</html>

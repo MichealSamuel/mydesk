@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk phone home</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400..700&family=JetBrains+Mono:wght@400..600&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#2B44EB}a:hover{color:#1F31B8}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; overflow: hidden; padding: 16px 20px 24px; background: #FAFAFB; color: #0D1020; font-family: 'Instrument Sans', 'Helvetica Neue', Arial, sans-serif; display: flex; flex-direction: column; gap: 22px">
+  <header style="height: 48px; display: flex; align-items: center; justify-content: space-between">
+    <div style="display: flex; align-items: center; gap: 9px">
+      <svg width="28" height="28" viewBox="0 0 40 40" fill="none" aria-hidden="true"><rect x="2" y="9" width="17" height="13" rx="2.5" stroke="#0D1020" stroke-width="2.4"></rect><path d="M7.5 27h6" stroke="#0D1020" stroke-width="2.4" stroke-linecap="round"></path><path d="M19 15.5h9" stroke="{{accent}}" stroke-width="2.4"></path><circle cx="23.5" cy="15.5" r="2.4" fill="{{accent}}"></circle><rect x="28" y="7" width="10" height="19" rx="2.5" fill="{{accent}}"></rect></svg>
+      <span style="font-size: 19px; font-weight: 600; letter-spacing: -0.03em">MyDesk</span>
+    </div>
+    <button aria-label="Settings" style="width: 44px; height: 44px; border-radius: 12px; border: none; background: transparent; display: grid; place-items: center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4A5068" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"></path><circle cx="16" cy="7" r="2"></circle><circle cx="10" cy="17" r="2"></circle></svg></button>
+  </header>
+
+  <section aria-labelledby="me" style="background: #FFFFFF; border: 1px solid #E3E5EA; border-radius: 22px; padding: 18px; display: flex; flex-direction: column; gap: 16px">
+    <div style="display: flex; align-items: center; gap: 14px">
+      <span style="width: 52px; height: 52px; border-radius: 16px; background: #FFF1E8; display: grid; place-items: center; flex: none"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#C2410C" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="{{P.phone}}"></path></svg></span>
+      <div>
+        <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">This phone</p>
+        <h1 id="me" style="margin: 2px 0 0; font-size: 24px; line-height: 28px; font-weight: 600; letter-spacing: -0.02em">Galaxy S24</h1>
+      </div>
+    </div>
+    <div style="display: flex; flex-direction: column; gap: 6px">
+      <button style="height: 56px; border-radius: 16px; border: none; background: {{accent}}; color: #FFFFFF; font-size: 16px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 10px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3M7 12h10"></path></svg>Scan PC code</button>
+      <button style="height: 44px; border-radius: 12px; border: none; background: transparent; color: {{deep}}; font-size: 15px; font-weight: 600">Type a code instead</button>
+    </div>
+  </section>
+
+  <section aria-labelledby="devs" style="display: flex; flex-direction: column; gap: 10px">
+    <h2 id="devs" style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">Your devices</h2>
+    <div style="background: #FFFFFF; border: 1px solid #E3E5EA; border-radius: 20px; padding: 0 16px">
+      <div style="display: flex; align-items: center; gap: 12px; padding: 14px 0; border-bottom: 1px solid #E3E5EA">
+        <span style="width: 44px; height: 44px; border-radius: 13px; background: #F6ECFA; display: grid; place-items: center; flex: none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8E3BB0" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="{{P.desk}}"></path></svg></span>
+        <div style="flex: 1; min-width: 0">
+          <p style="margin: 0; font-size: 16px; font-weight: 600">Office PC</p>
+          <p style="margin: 2px 0 0; display: flex; align-items: center; gap: 6px; font-size: 13px; color: #14724A"><span style="width: 6px; height: 6px; border-radius: 50%; background: #13A05F"></span>On this Wi-Fi</p>
+        </div>
+        <button style="height: 40px; padding: 0 16px; border-radius: 12px; border: none; background: {{soft}}; color: {{deep}}; font-size: 14px; font-weight: 600">Connect</button>
+      </div>
+      <a href="#" style="display: flex; align-items: center; gap: 12px; padding: 14px 0; text-decoration: none; color: #0D1020">
+        <span style="width: 44px; height: 44px; border-radius: 13px; background: #EEF6E8; display: grid; place-items: center; flex: none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#3F7D20" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{P.lap}}"></path></svg></span>
+        <div style="flex: 1; min-width: 0">
+          <p style="margin: 0; font-size: 16px; font-weight: 600">Living room laptop</p>
+          <p style="margin: 2px 0 0; font-size: 13px; color: #4A5068">Last seen 3 days ago</p>
+        </div>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#646A80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>
+      </a>
+    </div>
+  </section>
+
+  <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
+    <sc-for list="{{actions}}" as="q" hint-placeholder-count="2">
+      <a href="{{q.href}}" style="min-height: 112px; box-sizing: border-box; padding: 16px; border-radius: 20px; background: #FFFFFF; border: 1px solid #E3E5EA; text-decoration: none; color: #0D1020; display: flex; flex-direction: column; justify-content: space-between; gap: 12px">
+        <span style="width: 40px; height: 40px; border-radius: 12px; background: {{soft}}; display: grid; place-items: center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="{{accent}}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{q.d}}"></path></svg></span>
+        <span><span style="display: block; font-size: 15px; font-weight: 600">{{q.title}}</span><span style="display: block; margin-top: 2px; font-size: 12px; color: #4A5068">{{q.sub}}</span></span>
+      </a>
+    </sc-for>
+  </div>
+
+  <div style="display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 20px; border: 1px dashed #C9CDD6">
+    <span style="width: 40px; height: 40px; border-radius: 12px; background: #F0F1F5; display: grid; place-items: center; flex: none"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4A5068" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0M14 10V4a2 2 0 0 0-4 0v2M10 10.5V6a2 2 0 0 0-4 0v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-6-2.3l-3.6-3.6a2 2 0 0 1 2.8-2.8L7 15"></path></svg></span>
+    <div style="flex: 1; min-width: 0">
+      <p style="margin: 0; font-size: 15px; font-weight: 600">Gesture mode</p>
+      <p style="margin: 2px 0 0; font-size: 12px; line-height: 16px; color: #4A5068">Grab a file on one screen, drop it on the other</p>
+    </div>
+    <button role="switch" aria-checked="false" aria-label="Gesture mode" style="width: 48px; height: 44px; border: none; background: transparent; padding: 0; display: grid; place-items: center"><span style="width: 44px; height: 26px; box-sizing: border-box; border-radius: 999px; background: #FFFFFF; border: 1.5px solid #8A90A4; display: flex; align-items: center; padding: 0 3px"><span style="width: 18px; height: 18px; border-radius: 50%; background: #646A80"></span></span></button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#2B44EB","options":["#2B44EB","#4F3BE8","#0A5BD6","#0D1020"]},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const D = '#2B44EB';
+    const A = /^#[0-9a-f]{6}$/i.test(this.props.accent || '') ? this.props.accent : D;
+    const h = (x) => [1, 3, 5].map((i) => parseInt(x.slice(i, i + 2), 16));
+    const mx = (x, y, w) => '#' + h(x).map((v, i) => Math.round(v * (1 - w) + h(y)[i] * w).toString(16).padStart(2, '0')).join('');
+    const soft = A === D ? '#EEF0FE' : mx(A, '#FFFFFF', 0.92);
+    const deep = A === D ? '#1F31B8' : mx(A, '#000000', 0.3);
+    const P = {
+      phone: 'M9.2 2.5h5.6a2.2 2.2 0 0 1 2.2 2.2v14.6a2.2 2.2 0 0 1-2.2 2.2H9.2A2.2 2.2 0 0 1 7 19.3V4.7a2.2 2.2 0 0 1 2.2-2.2ZM10.5 18.5h3',
+      desk: 'M4.3 4h15.4a1.8 1.8 0 0 1 1.8 1.8v8.9a1.8 1.8 0 0 1-1.8 1.8H4.3a1.8 1.8 0 0 1-1.8-1.8V5.8A1.8 1.8 0 0 1 4.3 4ZM12 16.5v4M8.5 20.5h7',
+      lap: 'M6 5h12a1.5 1.5 0 0 1 1.5 1.5V15h-15V6.5A1.5 1.5 0 0 1 6 5ZM2.5 15h19l-1 3.2a1.2 1.2 0 0 1-1.1.8H4.6a1.2 1.2 0 0 1-1.1-.8Z'
+    };
+    const actions = [
+      { title: 'Send to PC', sub: 'Photos and files', href: 'PhoneSend.dc.html', d: 'M12 15V3M7 8l5-5 5 5M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5' },
+      { title: 'Control my PC', sub: 'Use this phone as a remote', href: '#', d: 'M5 3l6.5 17 2.3-7.2L21 10.5Z' }
+    ];
+    return { accent: A, soft, deep, P, actions };
+  }
+}
+</script>
+</body>
+</html>

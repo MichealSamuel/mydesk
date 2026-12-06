@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk accept prompt</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Rubik:wght@500;600;700&display=swap" rel="stylesheet">
+<style>body{margin:0}a{color:#3442C6}a:hover{color:#232E95}button{font-family:inherit}</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; overflow: hidden; background: #F3EEE6; font-family: Figtree, system-ui, sans-serif; color: #221E1A; padding: 20px; display: flex; flex-direction: column">
+  <div style="height: 118px; display: flex; align-items: center; justify-content: center" role="img" aria-label="Office PC reaching out to this phone">
+    <div style="width: 140px; height: 96px; box-sizing: border-box; border-radius: 24px; background: #AD4217; box-shadow: 0 4px 0 #7F3010; padding: 12px; display: flex; flex-direction: column; justify-content: space-between; color: #FFFFFF">
+      <span style="width: 36px; height: 36px; border-radius: 12px; background: #7F3010; display: grid; place-items: center"><svg width="20" height="20" viewBox="0 0 24 24" fill="#FFFFFF" aria-hidden="true"><path d="M4 16.5a8 8 0 0 1 16 0Z"></path></svg></span>
+      <span style="font-size: 14px; font-weight: 700">Office PC</span>
+    </div>
+    <div style="width: 66px; display: flex; align-items: center; justify-content: center; gap: 5px" aria-hidden="true">
+      <span style="width: 8px; height: 8px; border-radius: 50%; background: #AD4217"></span>
+      <span style="width: 8px; height: 8px; border-radius: 50%; background: #AD4217; opacity: 0.6"></span>
+      <span style="width: 8px; height: 8px; border-radius: 50%; background: #AD4217; opacity: 0.3"></span>
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#6A6157" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"></path></svg>
+    </div>
+    <div style="width: 96px; height: 118px; box-sizing: border-box; border-radius: 26px; background: #0B6B5F; box-shadow: 0 4px 0 #084F46; padding: 12px; display: flex; flex-direction: column; justify-content: space-between; color: #FFFFFF">
+      <span style="width: 36px; height: 36px; border-radius: 12px; background: #084F46; display: grid; place-items: center"><svg width="20" height="20" viewBox="0 0 24 24" fill="#FFFFFF" aria-hidden="true"><circle cx="12" cy="12" r="7"></circle></svg></span>
+      <span style="font-size: 14px; font-weight: 700; line-height: 1.2">This phone</span>
+    </div>
+  </div>
+
+  <h1 style="margin: 16px 0 0; font-family: Rubik, system-ui, sans-serif; font-size: 23px; line-height: 1.25; font-weight: 600; letter-spacing: -0.3px; text-align: center; text-wrap: balance">Office PC wants to see and control this phone</h1>
+  <p style="margin: 4px 0 0; font-size: 14px; color: #6A6157; text-align: center">Paired today · on Wi-Fi “Home-5G”</p>
+
+  <div style="margin-top: 14px; padding: 12px 16px; border-radius: 20px; background: #FFFCF7; border: 1px solid #E2D9CB; display: flex; flex-direction: column; gap: 4px">
+    <span style="font-size: 13px; color: #6A6157">Check this matches the code on your PC</span>
+    <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 19px; font-weight: 600; letter-spacing: 0.5px">4F2A-91C3-0B7E-55D1</span>
+  </div>
+
+  <fieldset style="margin: 10px 0 0; padding: 0 14px; border-radius: 20px; background: #FFFCF7; border: 1px solid #E2D9CB">
+    <legend style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">What Office PC can do</legend>
+    <div style="height: 52px; display: flex; align-items: center; gap: 12px">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#221E1A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+      <span style="flex: 1; font-size: 15px; font-weight: 700">See screen</span>
+      <span style="display: flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: 999px; background: #EBE4D8; font-size: 12px; font-weight: 700; color: #6A6157"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#6A6157" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>Always on</span>
+    </div>
+    <div style="height: 1px; background: #EFE8DC"></div>
+    <div style="height: 52px; display: flex; align-items: center; gap: 12px">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#221E1A" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M5 3l14 8-6 1.5L10 19Z"></path></svg>
+      <span style="flex: 1; font-size: 15px; font-weight: 700">Control<span style="display: block; font-size: 12.5px; font-weight: 500; color: #6A6157">Taps, typing and swipes</span></span>
+      <button role="switch" aria-checked="true" aria-label="Allow Control" style="width: 52px; height: 32px; box-sizing: border-box; border: none; border-radius: 999px; background: {{accent}}; padding: 4px; display: flex; justify-content: flex-end; cursor: pointer"><span style="width: 24px; height: 24px; border-radius: 50%; background: #FFFFFF"></span></button>
+    </div>
+    <div style="height: 1px; background: #EFE8DC"></div>
+    <div style="height: 52px; display: flex; align-items: center; gap: 12px">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#221E1A" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M4 6a2 2 0 0 1 2-2h4l2 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z"></path></svg>
+      <span style="flex: 1; font-size: 15px; font-weight: 700">Files<span style="display: block; font-size: 12.5px; font-weight: 500; color: #6A6157">Send and receive</span></span>
+      <button role="switch" aria-checked="true" aria-label="Allow Files" style="width: 52px; height: 32px; box-sizing: border-box; border: none; border-radius: 999px; background: {{accent}}; padding: 4px; display: flex; justify-content: flex-end; cursor: pointer"><span style="width: 24px; height: 24px; border-radius: 50%; background: #FFFFFF"></span></button>
+    </div>
+  </fieldset>
+
+  <div role="note" style="margin-top: 10px; padding: 12px 14px; border-radius: 18px; background: #FBEFD3; color: #6B4A00; display: flex; gap: 10px; align-items: flex-start">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#6B4A00" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex: none; margin-top: 1px" aria-hidden="true"><path d="M12 3 2.5 20h19Z"></path><path d="M12 10v4M12 17.5h.01"></path></svg>
+    <p style="margin: 0; font-size: 13px; line-height: 1.4"><strong>Only allow devices you own or fully trust.</strong> Never allow someone who called or messaged you asking for access.</p>
+  </div>
+
+  <div style="margin-top: auto; display: flex; flex-direction: column; gap: 10px">
+    <button style="height: 56px; border-radius: 18px; border: none; background: {{accent}}; box-shadow: 0 4px 0 {{accentLip}}; color: #FFFFFF; font-size: 16px; font-weight: 700; cursor: pointer">Allow</button>
+    <button style="height: 48px; border-radius: 16px; border: 1.5px solid #CFC4B3; background: #FFFCF7; box-shadow: 0 3px 0 #CFC4B3; color: #221E1A; font-size: 15px; font-weight: 700; cursor: pointer">Deny</button>
+    <p style="margin: 2px 0 0; font-size: 12.5px; color: #6A6157; text-align: center">Android will ask once more to start screen sharing.</p>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#3442C6","options":["#3442C6","#2B55B8","#4B3FB5","#1F5F7A"]},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const accent = this.props.accent ?? '#3442C6';
+    const mix = (a, b, t) => { const p = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); const x = p(a), y = p(b); return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, '0')).join(''); };
+    return { accent, accentLip: mix(accent, '#000000', 0.32) };
+  }
+}
+</script>
+</body>
+</html>

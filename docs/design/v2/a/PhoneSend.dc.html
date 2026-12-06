@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk send to PC</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400..700&family=JetBrains+Mono:wght@400..600&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#2B44EB}a:hover{color:#1F31B8}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; overflow: hidden; position: relative; background: #3A3E4C; color: #0D1020; font-family: 'Instrument Sans', 'Helvetica Neue', Arial, sans-serif">
+  <section role="dialog" aria-labelledby="sheet-title" style="position: absolute; left: 0; right: 0; bottom: 0; height: 712px; box-sizing: border-box; padding: 10px 20px 24px; border-radius: 28px 28px 0 0; background: #FFFFFF; display: flex; flex-direction: column">
+    <div style="align-self: center; width: 36px; height: 4px; border-radius: 2px; background: #C9CDD6"></div>
+    <div style="margin-top: 12px; display: flex; align-items: center; justify-content: space-between">
+      <div style="display: flex; align-items: center; gap: 9px">
+        <svg width="24" height="24" viewBox="0 0 40 40" fill="none" aria-hidden="true"><rect x="2" y="9" width="17" height="13" rx="2.5" stroke="#0D1020" stroke-width="2.6"></rect><path d="M7.5 27h6" stroke="#0D1020" stroke-width="2.6" stroke-linecap="round"></path><path d="M19 15.5h9" stroke="{{accent}}" stroke-width="2.6"></path><circle cx="23.5" cy="15.5" r="2.6" fill="{{accent}}"></circle><rect x="28" y="7" width="10" height="19" rx="2.5" fill="{{accent}}"></rect></svg>
+        <h1 id="sheet-title" style="margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.02em">Send with MyDesk</h1>
+      </div>
+      <button aria-label="Close" style="width: 44px; height: 44px; margin-right: -10px; border: none; background: transparent; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#4A5068" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+    </div>
+
+    <div style="margin-top: 14px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px">
+      <sc-for list="{{photos}}" as="p" hint-placeholder-count="3">
+        <div role="img" aria-label="{{p.label}}" style="height: 100px; border-radius: 14px; background: {{p.bg}}"></div>
+      </sc-for>
+    </div>
+    <p style="margin: 8px 0 0; font-size: 13px; color: #4A5068">3 photos selected</p>
+
+    <p style="margin: 22px 0 10px; font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #646A80">Send to</p>
+    <div role="radiogroup" aria-label="Send to" style="display: flex; flex-direction: column; gap: 8px">
+      <button role="radio" aria-checked="true" style="min-height: 70px; box-sizing: border-box; padding: 12px 14px; border-radius: 16px; border: 1.5px solid {{accent}}; background: {{soft}}; display: flex; align-items: center; gap: 12px; text-align: left">
+        <span style="width: 44px; height: 44px; border-radius: 13px; background: #F6ECFA; display: grid; place-items: center; flex: none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8E3BB0" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="{{P.desk}}"></path></svg></span>
+        <span style="flex: 1"><span style="display: block; font-size: 16px; font-weight: 600; color: #0D1020">Office PC</span><span style="display: flex; align-items: center; gap: 6px; margin-top: 2px; font-size: 13px; color: #14724A"><span style="width: 6px; height: 6px; border-radius: 50%; background: #13A05F"></span>Online · on this Wi-Fi</span></span>
+        <span style="width: 22px; height: 22px; box-sizing: border-box; border-radius: 50%; border: 6px solid {{accent}}; background: #FFFFFF"></span>
+      </button>
+      <button role="radio" aria-checked="false" aria-disabled="true" style="min-height: 70px; box-sizing: border-box; padding: 12px 14px; border-radius: 16px; border: 1px solid #E3E5EA; background: #FFFFFF; display: flex; align-items: center; gap: 12px; text-align: left">
+        <span style="width: 44px; height: 44px; box-sizing: border-box; border-radius: 13px; background: #FFFFFF; border: 1.5px dashed #9BB98C; display: grid; place-items: center; flex: none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#3F7D20" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{P.lap}}"></path></svg></span>
+        <span style="flex: 1"><span style="display: block; font-size: 16px; font-weight: 600; color: #4A5068">Living room laptop</span><span style="display: block; margin-top: 2px; font-size: 13px; color: #4A5068">Offline · last seen 3 days ago</span></span>
+        <span style="width: 22px; height: 22px; box-sizing: border-box; border-radius: 50%; border: 1.5px solid #C9CDD6; background: #F0F1F5"></span>
+      </button>
+    </div>
+
+    <div style="flex: 1"></div>
+
+    <sc-if value="{{sending}}" hint-placeholder-val="{{ true }}">
+      <div style="display: flex; flex-direction: column">
+      <div role="status" style="margin-bottom: 14px; padding: 16px; border-radius: 18px; border: 1px solid #E3E5EA; background: #FAFAFB; display: flex; flex-direction: column; gap: 14px">
+        <div role="img" aria-label="Photo 2 of 3 travelling from this phone to Office PC" style="display: flex; align-items: center">
+          <span style="width: 44px; height: 44px; border-radius: 13px; background: #FFF1E8; display: grid; place-items: center; flex: none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#C2410C" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="{{P.phone}}"></path></svg></span>
+          <span style="flex: 1; position: relative; height: 32px">
+            <span style="position: absolute; left: 6px; right: 6px; top: 15.5px; height: 1px; background: #8A90A4"></span>
+            <span style="position: absolute; left: 6px; width: 60%; top: 15px; height: 2px; background: linear-gradient(90deg, {{fade}}, {{accent}})"></span>
+            <span style="position: absolute; left: 8%; top: 7px; width: 18px; height: 18px; box-sizing: border-box; border-radius: 5px; border: 2px solid #FFFFFF; background: {{p3}}; box-shadow: 0 0 0 1px #E3E5EA"></span>
+            <span style="position: absolute; left: calc(60% - 8px); top: 2px; width: 28px; height: 28px; box-sizing: border-box; border-radius: 7px; border: 2px solid #FFFFFF; background: {{p2}}; box-shadow: 0 0 0 2px {{accent}}, 0 4px 10px rgba(13,16,32,0.18)"></span>
+          </span>
+          <span style="position: relative; width: 44px; height: 44px; border-radius: 13px; background: #F6ECFA; display: grid; place-items: center; flex: none"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#8E3BB0" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="{{P.desk}}"></path></svg><span style="position: absolute; right: -5px; top: -5px; min-width: 18px; height: 18px; border-radius: 9px; background: #14724A; color: #FFFFFF; font-size: 11px; font-weight: 700; display: grid; place-items: center; box-shadow: 0 0 0 2px #FAFAFB">1</span></span>
+        </div>
+        <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 12px">
+          <div><p style="margin: 0; font-size: 15px; font-weight: 600">Sending to Office PC</p><p style="margin: 2px 0 0; font-size: 12px; color: #4A5068">Saves to Downloads/MyDesk</p></div>
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; font-weight: 600; color: {{deep}}">2 of 3</span>
+        </div>
+      </div>
+      <button onClick="{{cancel}}" style="height: 52px; border-radius: 16px; border: 1px solid #C9CDD6; background: #FFFFFF; color: #0D1020; font-size: 16px; font-weight: 600">Cancel</button>
+      </div>
+    </sc-if>
+    <sc-if value="{{choosing}}" hint-placeholder-val="{{ false }}">
+      <button onClick="{{send}}" style="height: 56px; border-radius: 16px; border: none; background: {{accent}}; color: #FFFFFF; font-size: 16px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 10px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg>Send 3 photos</button>
+    </sc-if>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#2B44EB","options":["#2B44EB","#4F3BE8","#0A5BD6","#0D1020"]},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const D = '#2B44EB';
+    const A = /^#[0-9a-f]{6}$/i.test(this.props.accent || '') ? this.props.accent : D;
+    const h = (x) => [1, 3, 5].map((i) => parseInt(x.slice(i, i + 2), 16));
+    const mx = (x, y, w) => '#' + h(x).map((v, i) => Math.round(v * (1 - w) + h(y)[i] * w).toString(16).padStart(2, '0')).join('');
+    const soft = A === D ? '#EEF0FE' : mx(A, '#FFFFFF', 0.92);
+    const deep = A === D ? '#1F31B8' : mx(A, '#000000', 0.3);
+    const fade = 'rgba(' + h(A).join(',') + ',0.25)';
+    const P = {
+      phone: 'M9.2 2.5h5.6a2.2 2.2 0 0 1 2.2 2.2v14.6a2.2 2.2 0 0 1-2.2 2.2H9.2A2.2 2.2 0 0 1 7 19.3V4.7a2.2 2.2 0 0 1 2.2-2.2ZM10.5 18.5h3',
+      desk: 'M4.3 4h15.4a1.8 1.8 0 0 1 1.8 1.8v8.9a1.8 1.8 0 0 1-1.8 1.8H4.3a1.8 1.8 0 0 1-1.8-1.8V5.8A1.8 1.8 0 0 1 4.3 4ZM12 16.5v4M8.5 20.5h7',
+      lap: 'M6 5h12a1.5 1.5 0 0 1 1.5 1.5V15h-15V6.5A1.5 1.5 0 0 1 6 5ZM2.5 15h19l-1 3.2a1.2 1.2 0 0 1-1.1.8H4.6a1.2 1.2 0 0 1-1.1-.8Z'
+    };
+    const g = (a, b) => 'linear-gradient(160deg, ' + a + ', ' + b + ')';
+    const bgs = [g('#C9B8A6', '#8C7A6B'), g('#A9BCCB', '#6F8496'), g('#B7C4A4', '#7D8E68')];
+    const photos = bgs.map((bg, i) => ({ bg, label: 'Selected photo ' + (i + 1) }));
+    const sending = !(this.state && this.state.sending === false);
+    return {
+      accent: A, soft, deep, fade, P, photos, p2: bgs[1], p3: bgs[2],
+      sending, choosing: !sending,
+      send: () => this.setState({ sending: true }),
+      cancel: () => this.setState({ sending: false })
+    };
+  }
+}
+</script>
+</body>
+</html>

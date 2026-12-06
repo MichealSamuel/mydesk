@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk PC home</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Rubik:wght@500;600;700&display=swap" rel="stylesheet">
+<style>body{margin:0}a{color:#3442C6}a:hover{color:#232E95}button{font-family:inherit}</style>
+</helmet>
+<div style="min-height: 100vh; background: #F3EEE6; font-family: Figtree, system-ui, sans-serif; color: #221E1A; display: flex; flex-direction: column">
+  <header style="min-height: 72px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; padding: 12px 28px; box-sizing: border-box">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><rect x="1" y="10" width="18" height="16" rx="5" fill="{{accent}}"></rect><rect x="23" y="5" width="12" height="26" rx="4" fill="#221E1A"></rect><rect x="16" y="16" width="10" height="4" rx="2" fill="{{accent}}"></rect></svg>
+      <span style="font-family: Rubik, system-ui, sans-serif; font-weight: 600; font-size: 22px; letter-spacing: -0.3px">MyDesk</span>
+    </div>
+    <nav aria-label="Main" style="display: flex; gap: 4px; padding: 4px; border-radius: 16px; background: #EBE4D8">
+      <a href="#" aria-current="page" style="text-decoration: none; padding: 9px 18px; border-radius: 12px; background: #FFFCF7; box-shadow: 0 2px 0 #D6CCBC; color: #221E1A; font-weight: 600; font-size: 14px">Home</a>
+      <a href="#" style="text-decoration: none; padding: 9px 18px; border-radius: 12px; color: #6A6157; font-weight: 600; font-size: 14px">Transfers</a>
+      <a href="#" style="text-decoration: none; padding: 9px 18px; border-radius: 12px; color: #6A6157; font-weight: 600; font-size: 14px">Settings</a>
+    </nav>
+    <div style="display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px; border-radius: 999px; background: #E3F1E7; color: #1E5E39; font-size: 13px; font-weight: 600">
+      <span style="width: 8px; height: 8px; border-radius: 50%; background: #2E7D4F"></span>Local network · No internet needed
+    </div>
+  </header>
+
+  <main style="width: 100%; max-width: 1224px; margin: 0 auto; box-sizing: border-box; padding: 8px 28px 40px; display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start">
+
+    <section aria-labelledby="this-pc" style="flex: 1 1 340px; max-width: 392px; background: #FFFCF7; border: 1px solid #E2D9CB; border-radius: 28px; box-shadow: 0 4px 0 #E2D9CB; overflow: hidden">
+      <div style="background: #AD4217; color: #FFFFFF; padding: 20px 20px 20px 22px; display: flex; align-items: center; gap: 14px">
+        <div style="width: 56px; height: 56px; border-radius: 18px; background: #7F3010; display: grid; place-items: center; flex: none"><svg width="32" height="32" viewBox="0 0 24 24" fill="#FFFFFF" aria-hidden="true"><path d="M4 16.5a8 8 0 0 1 16 0Z"></path></svg></div>
+        <div style="flex: 1; min-width: 0">
+          <p style="margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; color: #FBE3D6">This PC · Persimmon</p>
+          <h1 id="this-pc" style="margin: 2px 0 0; font-family: Rubik, system-ui, sans-serif; font-size: 26px; font-weight: 600; letter-spacing: -0.4px">Office PC</h1>
+        </div>
+        <button aria-label="Rename this PC" style="width: 40px; height: 40px; border-radius: 14px; border: none; background: #7F3010; display: grid; place-items: center; cursor: pointer"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg></button>
+      </div>
+
+      <div style="padding: 22px 24px 24px; display: flex; flex-direction: column; gap: 16px">
+        <div style="align-self: center; padding: 12px; border-radius: 26px; border: 2px dashed #8F8374">
+          <div style="padding: 16px; border-radius: 16px; background: #FFFFFF; box-shadow: 0 3px 0 #E2D9CB">
+            <div role="img" aria-label="Pairing QR code" style="display: grid; grid-template-columns: repeat(25, 8px); grid-auto-rows: 8px; width: 200px">
+              <sc-for list="{{cells}}" as="c" hint-placeholder-count="625">
+                <sc-if value="{{c.on}}" hint-placeholder-val="{{ true }}"><div style="background: #221E1A; border-radius: 2px"></div></sc-if>
+                <sc-if value="{{c.off}}" hint-placeholder-val="{{ false }}"><div></div></sc-if>
+              </sc-for>
+            </div>
+          </div>
+        </div>
+        <div style="text-align: center; display: flex; flex-direction: column; gap: 3px">
+          <p style="margin: 0; font-size: 16px; font-weight: 700">Scan with MyDesk on your phone</p>
+          <p style="margin: 0; font-size: 13px; color: #6A6157">Your phone snaps into this seat · code refreshes in 4:32</p>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: 18px; background: #F3EEE6">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px">
+            <span style="font-size: 13px; color: #6A6157">Or type this code</span>
+            <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 20px; font-weight: 600; letter-spacing: 1px">28-604913</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px">
+            <span style="font-size: 13px; color: #6A6157">Fingerprint</span>
+            <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 13px; font-weight: 500">4F2A-91C3-0B7E-55D1</span>
+          </div>
+        </div>
+        <button style="height: 46px; border-radius: 14px; border: 1.5px solid #CFC4B3; background: #FFFCF7; box-shadow: 0 3px 0 #CFC4B3; font-size: 14px; font-weight: 700; color: #221E1A; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#221E1A" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path><path d="M21 3v5h-5"></path></svg>New code</button>
+      </div>
+    </section>
+
+    <div style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 28px">
+
+      <section aria-labelledby="yours" style="display: flex; flex-direction: column; gap: 14px">
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px">
+          <h2 id="yours" style="margin: 0; font-family: Rubik, system-ui, sans-serif; font-size: 20px; font-weight: 600">Your devices</h2>
+          <span style="font-size: 13px; color: #6A6157">Full colour when online · paired devices reconnect without a code</span>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 16px">
+          <div style="background: #0B6B5F; color: #FFFFFF; border-radius: 24px; box-shadow: 0 4px 0 #084F46; padding: 18px; display: flex; flex-direction: column; gap: 14px">
+            <div style="display: flex; justify-content: space-between; align-items: flex-start">
+              <div style="width: 48px; height: 48px; border-radius: 16px; background: #084F46; display: grid; place-items: center"><svg width="26" height="26" viewBox="0 0 24 24" fill="#FFFFFF" aria-hidden="true"><circle cx="12" cy="12" r="7"></circle></svg></div>
+              <span style="display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; background: #084F46; font-size: 12px; font-weight: 700"><span style="width: 7px; height: 7px; border-radius: 50%; background: #8FE3B8"></span>Online</span>
+            </div>
+            <div>
+              <p style="margin: 0; font-family: Rubik, system-ui, sans-serif; font-size: 20px; font-weight: 600">Galaxy S24</p>
+              <p style="margin: 2px 0 0; font-size: 13px; color: #D5EEE8">Android · on this Wi-Fi</p>
+            </div>
+            <div style="display: flex; gap: 8px">
+              <button style="flex: 1; height: 40px; border-radius: 13px; border: none; background: #FFFCF7; box-shadow: 0 3px 0 #084F46; color: #0B6B5F; font-size: 14px; font-weight: 700; cursor: pointer">Connect</button>
+              <button style="height: 40px; padding: 0 14px; border-radius: 13px; border: 1.5px solid #D5EEE8; background: transparent; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer">Send files</button>
+            </div>
+          </div>
+
+          <div style="background: #EEDFF2; color: #3E1F4A; border-radius: 24px; box-shadow: 0 4px 0 #DCC6E3; padding: 18px; display: flex; flex-direction: column; gap: 14px">
+            <div style="display: flex; justify-content: space-between; align-items: flex-start">
+              <div style="width: 48px; height: 48px; border-radius: 16px; background: #7A3F8F; display: grid; place-items: center"><svg width="26" height="26" viewBox="0 0 24 24" fill="#FFFFFF" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" transform="rotate(45 12 12)"></rect></svg></div>
+              <span style="height: 26px; padding: 0 10px; border-radius: 999px; background: #FFFCF7; display: flex; align-items: center; font-size: 12px; font-weight: 700; color: #5E2E70">Offline</span>
+            </div>
+            <div>
+              <p style="margin: 0; font-family: Rubik, system-ui, sans-serif; font-size: 20px; font-weight: 600">iPad Air</p>
+              <p style="margin: 2px 0 0; font-size: 13px; color: #5E2E70">Last seen yesterday · view only</p>
+            </div>
+            <div style="display: flex; gap: 8px">
+              <button style="flex: 1; height: 40px; border-radius: 13px; border: 1.5px solid #CDB3D6; background: #FFFCF7; box-shadow: 0 3px 0 #CDB3D6; color: #3E1F4A; font-size: 14px; font-weight: 700; cursor: pointer">Connect</button>
+              <button aria-label="More options for iPad Air" style="width: 40px; height: 40px; border-radius: 13px; border: 1.5px solid #CDB3D6; background: #FFFCF7; cursor: pointer; display: grid; place-items: center"><svg width="16" height="16" viewBox="0 0 24 24" fill="#5E2E70" aria-hidden="true"><circle cx="5" cy="12" r="2"></circle><circle cx="12" cy="12" r="2"></circle><circle cx="19" cy="12" r="2"></circle></svg></button>
+            </div>
+          </div>
+
+          <button style="min-height: 168px; border-radius: 24px; border: 2px dashed #8F8374; background: transparent; cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: #221E1A; font-size: 15px; font-weight: 700">
+            <span style="width: 44px; height: 44px; border-radius: 15px; background: #EBE4D8; display: grid; place-items: center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#221E1A" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></span>
+            Add a device
+            <span style="font-size: 13px; font-weight: 500; color: #6A6157">It gets its own colour</span>
+          </button>
+        </div>
+      </section>
+
+      <section aria-labelledby="nearby" style="background: #FFFCF7; border: 1px solid #E2D9CB; border-radius: 24px; box-shadow: 0 3px 0 #E2D9CB; padding: 18px 20px">
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px">
+          <h2 id="nearby" style="margin: 0; font-family: Rubik, system-ui, sans-serif; font-size: 17px; font-weight: 600">Nearby</h2>
+          <span style="font-size: 13px; color: #6A6157; display: flex; align-items: center; gap: 8px"><span style="width: 8px; height: 8px; border-radius: 50%; background: {{accent}}"></span>Looking on Wi-Fi “Home-5G”</span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 14px">
+          <div style="width: 48px; height: 48px; border-radius: 16px; border: 2px dashed #8F8374; box-sizing: border-box; display: grid; place-items: center; flex: none"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#6A6157" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="3"></rect></svg></div>
+          <div style="flex: 1; min-width: 0">
+            <p style="margin: 0; font-size: 15px; font-weight: 700">Pixel 8</p>
+            <p style="margin: 2px 0 0; font-size: 13px; color: #6A6157">Android · has MyDesk open · not paired yet</p>
+          </div>
+          <button style="height: 42px; padding: 0 22px; border-radius: 14px; border: none; background: {{accent}}; box-shadow: 0 3px 0 {{accentLip}}; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer">Pair</button>
+        </div>
+      </section>
+
+      <section aria-labelledby="recent" style="background: #FFFCF7; border: 1px solid #E2D9CB; border-radius: 24px; box-shadow: 0 3px 0 #E2D9CB; padding: 18px 20px 8px">
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px">
+          <h2 id="recent" style="margin: 0; font-family: Rubik, system-ui, sans-serif; font-size: 17px; font-weight: 600">Recent transfers</h2>
+          <a href="#" style="font-size: 13px; font-weight: 700; text-decoration: none">Open downloads folder</a>
+        </div>
+        <ul style="list-style: none; margin: 0; padding: 0">
+          <sc-for list="{{transfers}}" as="t" hint-placeholder-count="3">
+            <li style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 0; border-top: 1px solid #EFE8DC">
+              <span style="display: flex; align-items: center; gap: 4px; flex: none" aria-hidden="true">
+                <span style="width: 28px; height: 28px; border-radius: 10px; background: {{t.from}}"></span>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#6A6157" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h13M13 7l5 5-5 5"></path></svg>
+                <span style="width: 28px; height: 28px; border-radius: 10px; background: {{t.to}}"></span>
+              </span>
+              <span style="flex: 1 1 160px; min-width: 0; font-size: 14px; font-weight: 600">{{t.name}}</span>
+              <span style="font-size: 13px; color: #6A6157">{{t.meta}}</span>
+            </li>
+          </sc-for>
+        </ul>
+      </section>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#3442C6","options":["#3442C6","#2B55B8","#4B3FB5","#1F5F7A"]},"$preview":{"width":1280,"height":880}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const accent = this.props.accent ?? '#3442C6';
+    const mix = (a, b, t) => { const p = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); const x = p(a), y = p(b); return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, '0')).join(''); };
+    const n = 25;
+    const finder = (r, c) => {
+      const inBox = (r0, c0) => r >= r0 && r < r0 + 7 && c >= c0 && c < c0 + 7;
+      const box = inBox(0, 0) ? [0, 0] : inBox(0, n - 7) ? [0, n - 7] : inBox(n - 7, 0) ? [n - 7, 0] : null;
+      if (!box) return null;
+      const y = r - box[0], x = c - box[1];
+      return y === 0 || y === 6 || x === 0 || x === 6 || (y >= 2 && y <= 4 && x >= 2 && x <= 4);
+    };
+    let seed = 11;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    const cells = [];
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) {
+        const f = finder(r, c);
+        const near = (r < 8 && c < 8) || (r < 8 && c > n - 9) || (r > n - 9 && c < 8);
+        const on = f !== null ? f : near ? false : rnd() > 0.52;
+        cells.push({ on, off: !on });
+      }
+    }
+    const S = '#0B6B5F', P = '#AD4217', L = '#7A3F8F';
+    const transfers = [
+      { from: S, to: P, name: 'IMG_2041.jpg', meta: 'From Galaxy S24 · 3.2 MB · 2 min ago' },
+      { from: P, to: S, name: 'Quarterly report.pdf', meta: 'To Galaxy S24 · 840 KB · 10 min ago' },
+      { from: L, to: P, name: 'Screen recording.mp4', meta: 'From iPad Air · 48 MB · yesterday' }
+    ];
+    return { accent, accentLip: mix(accent, '#000000', 0.32), cells, transfers };
+  }
+}
+</script>
+</body>
+</html>

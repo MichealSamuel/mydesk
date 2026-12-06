@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk brand board, Warm Tactile</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Rubik:wght@500;600;700&display=swap" rel="stylesheet">
+<style>body{margin:0}a{color:#3442C6}a:hover{color:#232E95}button{font-family:inherit}</style>
+</helmet>
+<div style="width: 1280px; height: 900px; box-sizing: border-box; overflow: hidden; background: #F3EEE6; font-family: Figtree, system-ui, sans-serif; color: #221E1A; padding: 32px; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); grid-template-rows: 236px 286px 250px; gap: 20px">
+
+  <section aria-label="Logo" style="grid-column: span 3; border-radius: 28px; background: #221E1A; color: #F3EDE4; padding: 24px; display: flex; flex-direction: column; justify-content: space-between">
+    <p style="margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; color: #B5AA9C">Direction C · Warm Tactile</p>
+    <div style="display: flex; flex-direction: column; gap: 14px">
+      <svg width="60" height="60" viewBox="0 0 36 36" aria-hidden="true"><rect x="1" y="10" width="18" height="16" rx="5" fill="{{accentOnDark}}"></rect><rect x="23" y="5" width="12" height="26" rx="4" fill="#F3EDE4"></rect><rect x="16" y="16" width="10" height="4" rx="2" fill="{{accentOnDark}}"></rect></svg>
+      <span style="font-family: Rubik, system-ui, sans-serif; font-size: 44px; font-weight: 600; letter-spacing: -1px; line-height: 1">MyDesk</span>
+      <span style="font-size: 15px; color: #B5AA9C">Two devices that know each other.</span>
+    </div>
+  </section>
+
+  <section aria-labelledby="pl" style="grid-column: span 5; border-radius: 28px; background: #FFFCF7; border: 1px solid #E2D9CB; padding: 16px 16px 14px">
+    <h2 id="pl" style="margin: 0 0 10px; font-family: Rubik, system-ui, sans-serif; font-size: 15px; font-weight: 600">Palette · light</h2>
+    <div style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px 8px">
+      <sc-for list="{{light}}" as="s" hint-placeholder-count="10">
+        <div><div style="height: 32px; border-radius: 10px; border: 1px solid #E2D9CB; background: {{s.hex}}"></div><p style="margin: 4px 0 0; font-size: 12px; font-weight: 700">{{s.name}}</p><p style="margin: 0; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; color: #6A6157">{{s.hex}}</p><p style="margin: 0; font-size: 11px; color: #6A6157">{{s.role}}</p></div>
+      </sc-for>
+    </div>
+  </section>
+
+  <section aria-labelledby="pd" style="grid-column: span 4; border-radius: 28px; background: #1A1714; color: #F3EDE4; padding: 16px 16px 14px">
+    <h2 id="pd" style="margin: 0 0 10px; font-family: Rubik, system-ui, sans-serif; font-size: 15px; font-weight: 600">Palette · dark</h2>
+    <div style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px 8px">
+      <sc-for list="{{dark}}" as="s" hint-placeholder-count="10">
+        <div><div style="height: 32px; border-radius: 10px; border: 1px solid #3A342D; background: {{s.hex}}"></div><p style="margin: 4px 0 0; font-size: 12px; font-weight: 700">{{s.name}}</p><p style="margin: 0; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; color: #B5AA9C">{{s.hex}}</p><p style="margin: 0; font-size: 11px; color: #B5AA9C">{{s.role}}</p></div>
+      </sc-for>
+    </div>
+  </section>
+
+  <section aria-labelledby="ty" style="grid-column: span 4; border-radius: 28px; background: #FFFCF7; border: 1px solid #E2D9CB; padding: 16px 18px; display: flex; flex-direction: column; gap: 8px">
+    <h2 id="ty" style="margin: 0 0 2px; font-family: Rubik, system-ui, sans-serif; font-size: 15px; font-weight: 600">Type</h2>
+    <sc-for list="{{type}}" as="t" hint-placeholder-count="6">
+      <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 10px; border-bottom: 1px solid #EFE8DC; padding-bottom: 6px">
+        <span style="white-space: nowrap; font-family: {{t.family}}; font-size: {{t.size}}; font-weight: {{t.weight}}; letter-spacing: {{t.track}}; line-height: 1.15">{{t.sample}}</span>
+        <span style="font-size: 11px; color: #6A6157; white-space: nowrap">{{t.spec}}</span>
+      </div>
+    </sc-for>
+  </section>
+
+  <section aria-labelledby="bt" style="grid-column: span 4; border-radius: 28px; background: #FFFCF7; border: 1px solid #E2D9CB; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px">
+    <h2 id="bt" style="margin: 0; font-family: Rubik, system-ui, sans-serif; font-size: 15px; font-weight: 600">Buttons and chips</h2>
+    <div style="display: flex; gap: 8px; align-items: flex-start">
+      <button style="height: 46px; padding: 0 18px; border-radius: 15px; border: none; background: {{accent}}; box-shadow: 0 4px 0 {{accentLip}}; color: #FFFFFF; font-size: 14px; font-weight: 700">Connect</button>
+      <button style="height: 46px; padding: 0 16px; border-radius: 15px; border: 1.5px solid #CFC4B3; background: #FFFCF7; box-shadow: 0 4px 0 #CFC4B3; color: #221E1A; font-size: 14px; font-weight: 700">Type a code</button>
+      <button style="height: 46px; padding: 0 18px; border-radius: 15px; border: none; background: #B3261E; box-shadow: 0 4px 0 #7E1A15; color: #FFFFFF; font-size: 14px; font-weight: 700">Stop</button>
+    </div>
+    <div style="display: flex; gap: 8px; align-items: center">
+      <button style="height: 46px; padding: 0 18px; border-radius: 15px; border: none; background: {{accentPress}}; box-shadow: 0 1px 0 {{accentLip}}; transform: translateY(3px); color: #FFFFFF; font-size: 14px; font-weight: 700">Connect</button>
+      <span style="font-size: 12px; color: #6A6157; line-height: 1.35">Pressed: drops 3 px onto its lip,<br>fill darkens 8 %. 90 ms in, 160 ms out.</span>
+    </div>
+    <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px">
+      <sc-for list="{{chips}}" as="c" hint-placeholder-count="5"><span style="display: flex; align-items: center; height: 30px; padding: 0 12px; border-radius: 999px; background: {{c.bg}}; color: {{c.fg}}; font-size: 13px; font-weight: 700">{{c.label}}</span></sc-for>
+    </div>
+  </section>
+
+  <section aria-labelledby="cd" style="grid-column: span 4; border-radius: 28px; background: #EBE4D8; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px">
+    <h2 id="cd" style="margin: 0; font-family: Rubik, system-ui, sans-serif; font-size: 15px; font-weight: 600">Card · light and dark</h2>
+    <sc-for list="{{cards}}" as="c" hint-placeholder-count="2">
+      <div style="border-radius: 22px; background: {{c.bg}}; box-shadow: 0 4px 0 {{c.lip}}; padding: 14px; display: flex; flex-direction: column; gap: 10px; color: {{c.ink}}">
+        <div style="display: flex; justify-content: space-between; align-items: baseline"><span style="font-size: 14px; font-weight: 700">IMG_2087.mp4</span><span style="font-size: 12.5px; color: {{c.muted}}">Galaxy S24 to Office PC · 62%</span></div>
+        <div style="display: flex; align-items: center; gap: 6px" aria-hidden="true">
+          <span style="width: 22px; height: 22px; border-radius: 8px; background: {{c.from}}"></span>
+          <span style="flex: 1; height: 10px; border-radius: 5px; background: {{c.track}}; position: relative"><span style="position: absolute; left: 0; top: 0; bottom: 0; width: 62%; border-radius: 5px; background: {{c.from}}"></span></span>
+          <span style="width: 22px; height: 22px; border-radius: 8px; background: {{c.to}}"></span>
+        </div>
+      </div>
+    </sc-for>
+  </section>
+
+  <section aria-labelledby="dv" style="grid-column: span 7; border-radius: 28px; background: #FFFCF7; border: 1px solid #E2D9CB; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px">
+    <div style="display: flex; justify-content: space-between; align-items: baseline">
+      <h2 id="dv" style="margin: 0; font-family: Rubik, system-ui, sans-serif; font-size: 15px; font-weight: 600">Device colours and avatars</h2>
+      <span style="font-size: 12px; color: #6A6157">Assigned at pairing, in this order · white glyph on every colour passes AA</span>
+    </div>
+    <div style="display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px">
+      <sc-for list="{{devices}}" as="d" hint-placeholder-count="6">
+        <div><div style="height: 64px; border-radius: 20px; background: {{d.hex}}; box-shadow: 0 4px 0 {{d.lip}}; display: grid; place-items: center"><svg width="34" height="34" viewBox="0 0 24 24" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="0" stroke-linejoin="round" aria-hidden="true">
+          <sc-if value="{{d.sun}}" hint-placeholder-val="{{ false }}"><path d="M4 16.5a8 8 0 0 1 16 0Z"></path></sc-if>
+          <sc-if value="{{d.dot}}" hint-placeholder-val="{{ true }}"><circle cx="12" cy="12" r="7"></circle></sc-if>
+          <sc-if value="{{d.gem}}" hint-placeholder-val="{{ false }}"><rect x="7" y="7" width="10" height="10" rx="2" transform="rotate(45 12 12)"></rect></sc-if>
+          <sc-if value="{{d.tri}}" hint-placeholder-val="{{ false }}"><path d="M12 5.5 19 18H5Z" stroke-width="2"></path></sc-if>
+          <sc-if value="{{d.pill}}" hint-placeholder-val="{{ false }}"><rect x="4" y="8.5" width="16" height="7" rx="3.5"></rect></sc-if>
+          <sc-if value="{{d.clover}}" hint-placeholder-val="{{ false }}"><circle cx="12" cy="8.4" r="3.6"></circle><circle cx="15.6" cy="12" r="3.6"></circle><circle cx="12" cy="15.6" r="3.6"></circle><circle cx="8.4" cy="12" r="3.6"></circle></sc-if>
+        </svg></div><p style="margin: 9px 0 0; font-size: 12.5px; font-weight: 700">{{d.name}}</p><p style="margin: 0; font-size: 11px; color: #6A6157"><span style="font-family: 'JetBrains Mono', monospace">{{d.hex}}</span> · {{d.who}}</p></div>
+      </sc-for>
+    </div>
+    <div style="display: flex; gap: 10px; margin-top: 2px">
+      <span style="flex: 1; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 10px; border-radius: 14px; background: #0B6B5F; color: #FFFFFF; font-size: 12.5px; font-weight: 700">Online · full colour block</span>
+      <span style="flex: 1; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 10px; border-radius: 14px; background: #EEDFF2; color: #5E2E70; font-size: 12.5px; font-weight: 700">Offline · fades to its tint</span>
+      <span style="flex: 1; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 10px; border-radius: 14px; border: 2px dashed #8F8374; box-sizing: border-box; color: #6A6157; font-size: 12.5px; font-weight: 700">Not paired · no colour yet</span>
+    </div>
+  </section>
+
+  <section aria-labelledby="lk" style="grid-column: span 5; border-radius: 28px; background: #FFFCF7; border: 1px solid #E2D9CB; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px">
+    <h2 id="lk" style="margin: 0; font-family: Rubik, system-ui, sans-serif; font-size: 15px; font-weight: 600">The link: two blocks, one bridge</h2>
+    <div style="display: flex; align-items: center; gap: 14px">
+      <div style="width: 210px; display: flex; align-items: center" aria-hidden="true"><span style="width: 44px; height: 44px; border-radius: 14px; background: #AD4217"></span><span style="width: 22px; height: 12px; border-radius: 0 6px 6px 0; background: #AD4217"></span><span style="flex: 1; display: flex; justify-content: center"><span style="width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid #CFC4B3; box-sizing: border-box"></span></span><span style="width: 22px; height: 12px; border-radius: 6px 0 0 6px; background: #0B6B5F"></span><span style="width: 44px; height: 44px; border-radius: 14px; background: #0B6B5F"></span></div>
+      <span style="font-size: 13px"><strong>Meeting.</strong> <span style="color: #6A6157">Stubs reach out, the fingerprint sits between.</span></span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 14px">
+      <div style="width: 210px; display: flex; align-items: center" aria-hidden="true"><span style="width: 44px; height: 44px; border-radius: 14px; background: #AD4217"></span><span style="flex: 1; height: 12px; background: {{accent}}; display: flex; align-items: center; justify-content: space-evenly"><span style="width: 6px; height: 6px; border-radius: 50%; background: #FFFFFF"></span><span style="width: 6px; height: 6px; border-radius: 50%; background: #FFFFFF; opacity: 0.6"></span><span style="width: 6px; height: 6px; border-radius: 50%; background: #FFFFFF; opacity: 0.3"></span></span><span style="width: 44px; height: 44px; border-radius: 14px; background: #0B6B5F"></span></div>
+      <span style="font-size: 13px"><strong>Live.</strong> <span style="color: #6A6157">Snapped. Beads flow toward the device being controlled.</span></span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 14px">
+      <div style="width: 210px; display: flex; align-items: center" aria-hidden="true"><span style="width: 44px; height: 44px; border-radius: 14px; background: #0B6B5F"></span><span style="flex: 1; height: 8px; background: #E2D9CB; position: relative"><span style="position: absolute; left: 0; top: 0; bottom: 0; width: 55%; background: #0B6B5F"></span><span style="position: absolute; left: 55%; top: -11px; width: 24px; height: 30px; margin-left: -12px; border-radius: 7px; background: #FFFCF7; border: 2px solid #0B6B5F; box-sizing: border-box; transform: rotate(-6deg)"></span></span><span style="width: 44px; height: 44px; border-radius: 14px; background: #AD4217"></span></div>
+      <span style="font-size: 13px"><strong>Transfer.</strong> <span style="color: #6A6157">A card leaves the sender’s colour and lands in the receiver’s.</span></span>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#3442C6","options":["#3442C6","#2B55B8","#4B3FB5","#1F5F7A"]},"$preview":{"width":1280,"height":900}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const accent = this.props.accent ?? '#3442C6';
+    const mix = (a, b, t) => { const p = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); const x = p(a), y = p(b); return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, '0')).join(''); };
+    const sw = (name, hex, role) => ({ name, hex, role });
+    const R = "Rubik, system-ui, sans-serif", F = "Figtree, system-ui, sans-serif", M = "'JetBrains Mono', ui-monospace, monospace";
+    const ty = (sample, family, size, weight, track, spec) => ({ sample, family, size, weight, track, spec });
+    return {
+      accent,
+      accentLip: mix(accent, '#000000', 0.32),
+      accentPress: mix(accent, '#000000', 0.08),
+      accentOnDark: mix(accent, '#FFFFFF', 0.45),
+      light: [
+        sw('Sand', '#F3EEE6', 'ground'), sw('Paper', '#FFFCF7', 'surface'), sw('Oat', '#EBE4D8', 'inset'), sw('Linen', '#E2D9CB', 'border, lip'), sw('Espresso', '#221E1A', 'ink'),
+        sw('Walnut', '#6A6157', 'muted ink'), sw('Ultramarine', accent.toUpperCase(), 'accent'), sw('Fern', '#2E7D4F', 'online'), sw('Brick', '#B3261E', 'stop'), sw('Honey', '#FBEFD3', 'caution')
+      ],
+      dark: [
+        sw('Night', '#1A1714', 'ground'), sw('Hearth', '#24201C', 'surface'), sw('Ember', '#2E2924', 'inset'), sw('Seam', '#3A342D', 'border'), sw('Cream', '#F3EDE4', 'ink'),
+        sw('Fawn', '#B5AA9C', 'muted'), sw('Iris', '#8D98FF', 'accent'), sw('Mint', '#5DC48A', 'online'), sw('Coral', '#F0766B', 'stop'), sw('Amber', '#3A2E12', 'caution')
+      ],
+      type: [
+        ty('Galaxy S24', R, '34px', 600, '-0.7px', 'Rubik 600 · 34–40'),
+        ty('Your devices', R, '24px', 600, '-0.3px', 'Rubik 600 · 20–26'),
+        ty('Pair with a PC', F, '16px', 700, '0', 'Figtree 700 · 14–16'),
+        ty('Paired devices reconnect', F, '15px', 500, '0', 'Figtree 500 · 15'),
+        ty('Last seen yesterday', F, '13px', 500, '0', 'Figtree 500 · 13'),
+        ty('4F2A-91C3-0B7E-55D1', M, '16px', 600, '0.5px', 'JetBrains Mono 600 · 13–20')
+      ],
+      devices: [
+        ['Persimmon', '#AD4217', '#7F3010', 'Office PC', 'sun'], ['Sea', '#0B6B5F', '#084F46', 'Galaxy S24', 'dot'], ['Plum', '#7A3F8F', '#5A2D6A', 'iPad Air', 'gem'],
+        ['Ochre', '#8A5A00', '#664200', 'Laptop', 'tri'], ['Moss', '#4D6A1C', '#384E14', 'next', 'pill'], ['Berry', '#A3305C', '#792343', 'next', 'clover']
+      ].map(([name, hex, lip, who, shape]) => ({ name, hex, lip, who, [shape]: true })),
+      chips: [['Online', '#E3F1E7', '#1E5E39'], ['Control', mix(accent, '#FFFFFF', 0.87), mix(accent, '#000000', 0.4)], ['Always on', '#EBE4D8', '#6A6157'], ['Check fingerprint', '#FBEFD3', '#6B4A00'], ['In control', '#B3261E', '#FFFFFF']].map(([label, bg, fg]) => ({ label, bg, fg })),
+      cards: [
+        { bg: '#FFFCF7', lip: '#CFC4B3', ink: '#221E1A', muted: '#6A6157', track: '#E2D9CB', from: '#0B6B5F', to: '#AD4217' },
+        { bg: '#24201C', lip: '#0F0D0B', ink: '#F3EDE4', muted: '#B5AA9C', track: '#3A342D', from: '#3FB3A2', to: '#E58A5F' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

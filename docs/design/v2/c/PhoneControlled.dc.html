@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk phone being controlled</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Rubik:wght@500;600;700&display=swap" rel="stylesheet">
+<style>body{margin:0}a{color:#3442C6}a:hover{color:#232E95}button{font-family:inherit}</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; overflow: hidden; background: #F3EEE6; font-family: Figtree, system-ui, sans-serif; color: #221E1A; padding: 16px 20px 24px; display: flex; flex-direction: column">
+  <div role="status" style="height: 52px; box-sizing: border-box; border-radius: 999px; background: #B3261E; box-shadow: 0 4px 0 #7E1A15; padding: 6px 6px 6px 7px; display: flex; align-items: center; gap: 10px; color: #FFFFFF">
+    <span style="width: 38px; height: 38px; box-sizing: border-box; border-radius: 50%; background: #AD4217; border: 2.5px solid #FFFFFF; display: grid; place-items: center; flex: none" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="#FFFFFF"><path d="M4 16.5a8 8 0 0 1 16 0Z"></path></svg></span>
+    <span style="flex: 1; font-size: 15px; font-weight: 700">Office PC is in control</span>
+    <button style="height: 40px; padding: 0 18px; border-radius: 999px; border: none; background: #FFFFFF; color: #B3261E; font-size: 14px; font-weight: 700; cursor: pointer">Stop</button>
+  </div>
+
+  <section aria-label="Session" style="margin-top: 16px; background: #FFFCF7; border: 1px solid #E2D9CB; border-radius: 28px; box-shadow: 0 4px 0 #E2D9CB; padding: 16px; display: flex; flex-direction: column; gap: 14px">
+    <div style="display: flex; align-items: center" role="img" aria-label="Office PC linked to this phone">
+      <span style="flex: 1; height: 52px; box-sizing: border-box; border-radius: 18px; background: #AD4217; box-shadow: 0 3px 0 #7F3010; padding: 0 12px 0 8px; display: flex; align-items: center; gap: 8px; color: #FFFFFF; font-size: 14px; font-weight: 700"><span style="width: 36px; height: 36px; border-radius: 12px; background: #7F3010; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="#FFFFFF"><path d="M4 16.5a8 8 0 0 1 16 0Z"></path></svg></span>Office PC</span>
+      <span style="width: 34px; height: 10px; background: {{accent}}; display: flex; align-items: center; justify-content: space-evenly"><span style="width: 5px; height: 5px; border-radius: 50%; background: #FFFFFF"></span><span style="width: 5px; height: 5px; border-radius: 50%; background: #FFFFFF; opacity: 0.55"></span></span>
+      <span style="flex: 1; height: 52px; box-sizing: border-box; border-radius: 18px; background: #0B6B5F; box-shadow: 0 3px 0 #084F46; padding: 0 12px 0 8px; display: flex; align-items: center; gap: 8px; color: #FFFFFF; font-size: 14px; font-weight: 700"><span style="width: 36px; height: 36px; border-radius: 12px; background: #084F46; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="#FFFFFF"><circle cx="12" cy="12" r="7"></circle></svg></span>This phone</span>
+    </div>
+    <div style="display: flex; align-items: baseline; gap: 8px">
+      <span style="font-family: Rubik, system-ui, sans-serif; font-size: 30px; font-weight: 600; letter-spacing: -0.5px">12:41</span>
+      <span style="font-size: 14px; color: #6A6157">connected · direct Wi-Fi</span>
+    </div>
+    <ul aria-label="Allowed" style="list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px">
+      <sc-for list="{{perms}}" as="p" hint-placeholder-count="3">
+        <li style="display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; background: {{accentSoft}}; color: {{accentInk}}; font-size: 13px; font-weight: 700"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"></path></svg>{{p}}</li>
+      </sc-for>
+    </ul>
+    <button style="height: 48px; border-radius: 16px; border: 1.5px solid #CFC4B3; background: #FFFCF7; box-shadow: 0 3px 0 #CFC4B3; color: #221E1A; font-size: 15px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#221E1A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>Switch to view only</button>
+  </section>
+
+  <section aria-label="Incoming file" style="margin-top: 14px; position: relative">
+    <span style="display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px 0 6px; border-radius: 14px 14px 0 0; background: #AD4217; color: #FFFFFF; font-size: 12.5px; font-weight: 700"><span style="width: 20px; height: 20px; border-radius: 7px; background: #7F3010; display: grid; place-items: center"><svg width="12" height="12" viewBox="0 0 24 24" fill="#FFFFFF" aria-hidden="true"><path d="M4 16.5a8 8 0 0 1 16 0Z"></path></svg></span>From Office PC</span>
+    <div style="background: #FFFCF7; border: 2px solid #AD4217; border-radius: 0 24px 24px 24px; box-shadow: 0 4px 0 #E2D9CB; padding: 14px; display: flex; flex-direction: column; gap: 12px">
+      <div style="display: flex; align-items: center; gap: 12px">
+        <span style="width: 44px; height: 44px; border-radius: 14px; background: #FBE3D6; display: grid; place-items: center; flex: none"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#8A3212" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h8l4 4v14H6Z"></path><path d="M14 3v4h4M9 13h6M9 17h4"></path></svg></span>
+        <div style="flex: 1; min-width: 0">
+          <p style="margin: 0; font-size: 16px; font-weight: 700">Contract.pdf</p>
+          <p style="margin: 1px 0 0; font-size: 13px; color: #6A6157">2.1 MB · wants to land on this phone</p>
+        </div>
+      </div>
+      <div style="display: flex; gap: 8px">
+        <button style="flex: 1; height: 46px; border-radius: 15px; border: none; background: {{accent}}; box-shadow: 0 3px 0 {{accentLip}}; color: #FFFFFF; font-size: 14px; font-weight: 700; cursor: pointer">Save to Downloads</button>
+        <button style="height: 46px; padding: 0 18px; border-radius: 15px; border: 1.5px solid #CFC4B3; background: #FFFCF7; box-shadow: 0 3px 0 #CFC4B3; color: #221E1A; font-size: 14px; font-weight: 700; cursor: pointer">Decline</button>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="st-h" style="margin-top: 16px">
+    <h2 id="st-h" style="margin: 0 0 4px; font-size: 14px; font-weight: 700">This session</h2>
+    <ul style="list-style: none; margin: 0; padding: 0">
+      <sc-for list="{{transfers}}" as="t" hint-placeholder-count="2">
+        <li style="height: 52px; display: flex; align-items: center; gap: 12px; border-top: 1px solid #E2D9CB">
+          <span style="display: flex; align-items: center; gap: 3px; flex: none" aria-hidden="true"><span style="width: 18px; height: 18px; border-radius: 6px; background: {{t.from}}"></span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#6A6157" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h13M13 7l5 5-5 5"></path></svg><span style="width: 18px; height: 18px; border-radius: 6px; background: {{t.to}}"></span></span>
+          <span style="flex: 1; min-width: 0; font-size: 14px; font-weight: 600">{{t.name}}</span>
+          <span style="font-size: 13px; color: #6A6157">{{t.meta}}</span>
+        </li>
+      </sc-for>
+    </ul>
+  </section>
+
+  <button style="margin-top: auto; height: 58px; border-radius: 20px; border: none; background: #B3261E; box-shadow: 0 4px 0 #7E1A15; color: #FFFFFF; font-size: 17px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 10px; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="#FFFFFF" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3"></rect></svg>Stop sharing</button>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#3442C6","options":["#3442C6","#2B55B8","#4B3FB5","#1F5F7A"]},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const accent = this.props.accent ?? '#3442C6';
+    const mix = (a, b, t) => { const p = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); const x = p(a), y = p(b); return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, '0')).join(''); };
+    const P = '#AD4217', S = '#0B6B5F';
+    return {
+      accent,
+      accentLip: mix(accent, '#000000', 0.32),
+      accentSoft: mix(accent, '#FFFFFF', 0.87),
+      accentInk: mix(accent, '#000000', 0.4),
+      perms: ['See screen', 'Control', 'Files'],
+      transfers: [
+        { from: S, to: P, name: 'IMG_2041.jpg', meta: 'To Office PC · 3.2 MB' },
+        { from: P, to: S, name: 'Quarterly report.pdf', meta: 'Saved · 840 KB' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

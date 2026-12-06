@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MyDesk PC home</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>body{margin:0}a{color:#ECEEF3}a:hover{color:#FFFFFF}</style>
+</helmet>
+<div style="min-height: 100vh; background: #0B0D12; color: #ECEEF3; font-family: Geist, Inter, system-ui, sans-serif; display: flex; flex-direction: column">
+  <header style="min-height: 56px; background: #14171E; border-bottom: 1px solid #272C37; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; padding: 8px 24px; box-sizing: border-box; gap: 12px">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M11 6H7a3 3 0 0 0-3 3v14a3 3 0 0 0 3 3h4M21 6h4a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3h-4" stroke="#ECEEF3" stroke-width="2.6" stroke-linecap="round"></path><circle cx="16" cy="16" r="3.4" fill="{{accent}}"></circle></svg>
+      <span style="font-weight: 600; font-size: 17px; letter-spacing: -0.3px">MyDesk</span>
+    </div>
+    <nav aria-label="Main" style="display: flex; gap: 4px">
+      <a href="#" aria-current="page" style="text-decoration: none; padding: 7px 14px; border-radius: 8px; background: #252A35; font-weight: 600; font-size: 14px">Home</a>
+      <a href="#" style="text-decoration: none; padding: 7px 14px; border-radius: 8px; color: #A6AEBD; font-weight: 500; font-size: 14px">Transfers</a>
+      <a href="#" style="text-decoration: none; padding: 7px 14px; border-radius: 8px; color: #A6AEBD; font-weight: 500; font-size: 14px">Settings</a>
+    </nav>
+    <div style="display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; border: 1px solid #272C37; color: #A6AEBD; font-size: 13px">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#A6AEBD" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+      Local network only · <span style="font-family: 'Geist Mono', ui-monospace, monospace; color: #ECEEF3">Home-5G</span>
+    </div>
+  </header>
+
+  <main style="flex: 1; width: 100%; max-width: 1240px; margin: 0 auto; box-sizing: border-box; padding: 28px 24px 40px; display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start">
+
+    <section aria-labelledby="me" style="flex: 1 1 340px; max-width: 400px; background: #14171E; border: 1px solid #272C37; border-radius: 18px; padding: 22px; box-sizing: border-box; display: flex; flex-direction: column; gap: 16px">
+      <div style="display: flex; align-items: center; gap: 12px">
+        <div style="width: 48px; height: 48px; border-radius: 14px; background: #7CB4FF1F; border: 1px solid #7CB4FF59; display: grid; place-items: center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#7CB4FF" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg></div>
+        <div style="flex: 1">
+          <p style="margin: 0; font-size: 12px; font-weight: 600; letter-spacing: 0.8px; text-transform: uppercase; color: #A6AEBD">This PC</p>
+          <h1 id="me" style="margin: 2px 0 0; font-size: 22px; font-weight: 600; letter-spacing: -0.4px">Office PC</h1>
+        </div>
+        <button aria-label="Rename this PC" style="width: 36px; height: 36px; border-radius: 10px; border: 1px solid #383E4B; background: #1C2029; display: grid; place-items: center; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#A6AEBD" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg></button>
+      </div>
+
+      <div style="align-self: center; padding: 16px; border-radius: 16px; background: #FFFFFF">
+        <div role="img" aria-label="Pairing QR code" style="display: grid; grid-template-columns: repeat(25, 8px); grid-auto-rows: 8px; width: 200px">
+          <sc-for list="{{cells}}" as="c" hint-placeholder-count="625">
+            <sc-if value="{{c.on}}" hint-placeholder-val="{{ true }}"><div style="background: #0B0D12"></div></sc-if>
+            <sc-if value="{{c.off}}" hint-placeholder-val="{{ false }}"><div></div></sc-if>
+          </sc-for>
+        </div>
+      </div>
+      <div style="text-align: center">
+        <p style="margin: 0; font-size: 15px; font-weight: 600">Scan with MyDesk on your phone</p>
+        <p style="margin: 4px 0 0; font-size: 13px; color: #A6AEBD">Refreshes in <span style="font-family: 'Geist Mono', ui-monospace, monospace; color: #ECEEF3">4:32</span> · works once</p>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 14px; background: #0F1217; border: 1px solid #272C37">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px">
+          <span style="font-size: 13px; color: #A6AEBD">Or type this code</span>
+          <span style="font-family: 'Geist Mono', ui-monospace, monospace; font-size: 22px; font-weight: 500; letter-spacing: 1.5px">28-604913</span>
+        </div>
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px">
+          <span style="font-size: 13px; color: #A6AEBD">Fingerprint</span>
+          <span style="font-family: 'Geist Mono', ui-monospace, monospace; font-size: 13px">4F2A-91C3-0B7E-55D1</span>
+        </div>
+        <div style="display: flex; gap: 6px; height: 22px; padding-top: 4px; border-top: 1px solid #272C37" role="img" aria-label="This PC's half of the fingerprint keyline">
+          <sc-for list="{{half}}" as="k" hint-placeholder-count="16"><span style="flex: 1; height: {{k.t}}px; border-radius: 0 0 2px 2px; background: #7CB4FF"></span></sc-for>
+        </div>
+        <p style="margin: 0; font-size: 12px; color: #A6AEBD">Your phone draws the other half. They lock only if this code matches.</p>
+      </div>
+      <button style="height: 40px; border-radius: 10px; border: 1px solid #383E4B; background: #1C2029; color: #ECEEF3; font-family: inherit; font-size: 14px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#ECEEF3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path><path d="M21 3v5h-5"></path></svg>New code</button>
+    </section>
+
+    <div style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 20px">
+
+      <section aria-labelledby="mine" style="background: #14171E; border: 1px solid #272C37; border-radius: 18px; padding: 20px 22px">
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 14px">
+          <h2 id="mine" style="margin: 0; font-size: 17px; font-weight: 600">Your devices</h2>
+          <span style="font-size: 13px; color: #A6AEBD">Paired devices reconnect without a code</span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #A6AEBD; font-family: 'Geist Mono', ui-monospace, monospace"><span style="width: 10px; height: 10px; border-radius: 3px; background: #7CB4FF"></span>Office PC</div>
+        <div style="margin-left: 4px; border-left: 2px solid #383E4B; padding: 6px 0 0 0; display: flex; flex-direction: column; gap: 10px">
+          <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 12px">
+            <span style="width: 22px; height: 2px; background: #A6AEBD"></span>
+            <div style="flex: 1; min-width: 260px; display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 14px; background: #1C2029; border: 1px solid #272C37">
+              <div style="width: 40px; height: 40px; border-radius: 12px; background: #B39DFF1F; border: 1px solid #B39DFF59; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#B39DFF" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg></div>
+              <div style="flex: 1; min-width: 0"><p style="margin: 0; font-size: 15px; font-weight: 600">Galaxy S24</p><p style="margin: 2px 0 0; font-size: 13px; color: #A6AEBD; display: flex; align-items: center; gap: 6px"><span style="width: 7px; height: 7px; border-radius: 50%; background: {{accent}}; box-shadow: 0 0 8px {{glow}}"></span>Online · on this Wi-Fi</p></div>
+              <button style="height: 36px; padding: 0 16px; border-radius: 10px; border: none; background: #ECEEF3; color: #0B0D12; font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer">Connect</button>
+              <button style="height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid #383E4B; background: #252A35; color: #ECEEF3; font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer">Send files</button>
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 12px">
+            <span style="width: 22px; border-top: 2px dashed #6E7686"></span>
+            <div style="flex: 1; min-width: 260px; display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 14px; border: 1px solid #272C37">
+              <div style="width: 40px; height: 40px; border-radius: 12px; background: #F49CC214; border: 1px solid #F49CC240; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#F49CC2" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg></div>
+              <div style="flex: 1; min-width: 0"><p style="margin: 0; font-size: 15px; font-weight: 600">iPad Air</p><p style="margin: 2px 0 0; font-size: 13px; color: #A6AEBD">Last seen yesterday · view only</p></div>
+              <button style="height: 36px; padding: 0 16px; border-radius: 10px; border: 1px solid #383E4B; background: #1C2029; color: #ECEEF3; font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer">Connect</button>
+              <button aria-label="More options for iPad Air" style="width: 36px; height: 36px; border-radius: 10px; border: 1px solid #383E4B; background: #1C2029; display: grid; place-items: center; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="#A6AEBD" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="near" style="background: #14171E; border: 1px solid #272C37; border-radius: 18px; padding: 20px 22px">
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 12px">
+          <h2 id="near" style="margin: 0; font-size: 17px; font-weight: 600">Nearby</h2>
+          <span style="font-size: 13px; color: #A6AEBD">Looking on <span style="font-family: 'Geist Mono', ui-monospace, monospace; color: #ECEEF3">Home-5G</span></span>
+        </div>
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 14px; border: 1px dashed #383E4B">
+          <div style="width: 40px; height: 40px; box-sizing: border-box; border-radius: 12px; border: 1px dashed #6E7686; display: grid; place-items: center"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#A6AEBD" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg></div>
+          <div style="flex: 1; min-width: 200px"><p style="margin: 0; font-size: 15px; font-weight: 600">Pixel 8</p><p style="margin: 2px 0 0; font-size: 13px; color: #A6AEBD">Android · has MyDesk open · not paired, no colour yet</p></div>
+          <button style="height: 36px; padding: 0 18px; border-radius: 10px; border: none; background: #ECEEF3; color: #0B0D12; font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer">Pair</button>
+        </div>
+      </section>
+
+      <section aria-labelledby="recent" style="background: #14171E; border: 1px solid #272C37; border-radius: 18px; padding: 20px 22px 8px">
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px">
+          <h2 id="recent" style="margin: 0; font-size: 17px; font-weight: 600">Recent transfers</h2>
+          <a href="#" style="font-size: 13px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px">Open downloads folder</a>
+        </div>
+        <ul style="list-style: none; margin: 0; padding: 0">
+          <sc-for list="{{recent}}" as="r" hint-placeholder-count="3">
+            <li style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px 0; border-top: {{r.line}}">
+              <span style="flex: 1 1 180px; min-width: 0; font-size: 14px; font-weight: 500">{{r.name}}</span>
+              <span style="display: flex; align-items: center; gap: 6px; font-size: 13px; color: #A6AEBD"><span style="width: 8px; height: 8px; border-radius: 2px; background: {{r.from}}"></span>{{r.fromName}}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#A6AEBD" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg><span style="width: 8px; height: 8px; border-radius: 2px; background: {{r.to}}"></span>{{r.toName}}</span>
+              <span style="width: 150px; text-align: right; font-family: 'Geist Mono', ui-monospace, monospace; font-size: 12px; color: #A6AEBD">{{r.meta}}</span>
+            </li>
+          </sc-for>
+        </ul>
+      </section>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#5CE1C6","options":["#5CE1C6","#F2B85B","#8FB8FF","#C3A6FF"]},"$preview":{"width":1280,"height":880}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const raw = this.props.accent ?? '#5CE1C6';
+    const accent = /^#[0-9a-fA-F]{6}$/.test(raw) ? raw : '#5CE1C6';
+    const n = 25;
+    const finder = (r, c) => {
+      const inBox = (r0, c0) => r >= r0 && r < r0 + 7 && c >= c0 && c < c0 + 7;
+      const box = inBox(0, 0) ? [0, 0] : inBox(0, n - 7) ? [0, n - 7] : inBox(n - 7, 0) ? [n - 7, 0] : null;
+      if (!box) return null;
+      const y = r - box[0], x = c - box[1];
+      return y === 0 || y === 6 || x === 0 || x === 6 || (y >= 2 && y <= 4 && x >= 2 && x <= 4);
+    };
+    let seed = 28604913;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    const cells = [];
+    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+      const f = finder(r, c);
+      const near = (r < 8 && c < 8) || (r < 8 && c > n - 9) || (r > n - 9 && c < 8);
+      const on = f !== null ? f : near ? false : rnd() > 0.52;
+      cells.push({ on, off: !on });
+    }
+    const half = '4F2A91C30B7E55D1'.split('').map((ch) => ({ t: 3 + parseInt(ch, 16) }));
+    const S = '#7CB4FF', I = '#B39DFF', R = '#F49CC2';
+    return {
+      accent, glow: accent + '73', cells, half,
+      recent: [
+        { name: 'IMG_2041.jpg', from: I, fromName: 'Galaxy S24', to: S, toName: 'this PC', meta: '3.2 MB · 2 min ago', line: 'none' },
+        { name: 'Quarterly report.pdf', from: S, fromName: 'this PC', to: I, toName: 'Galaxy S24', meta: '840 KB · 10 min ago', line: '1px solid #272C37' },
+        { name: 'Screen recording.mp4', from: R, fromName: 'iPad Air', to: S, toName: 'this PC', meta: '48 MB · yesterday', line: '1px solid #272C37' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>
