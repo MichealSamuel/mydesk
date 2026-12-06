@@ -1,0 +1,28 @@
+[package]
+name = "mydesk-core"
+description = "MyDesk shared core: device identity, pairing, wire protocol and QUIC transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+postcard.workspace = true
+bytes.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tracing.workspace = true
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17"
+data-encoding = "2"
+percent-encoding = "2"
+if-addrs = "0.15"
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["fs", "io-util", "test-util"] }
+tempfile = "3"

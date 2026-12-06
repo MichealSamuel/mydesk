@@ -1,0 +1,484 @@
+//! Fake phone host for end-to-end tests.
+//!
+//! Scans (reads) a pairing URI, dials like the phone does, accepts the
+//! controller's SessionRequest, streams a synthetic H.264 test pattern with a
+//! frame counter, logs every received Input, and exchanges files.
+//!
+//! stdout lines (machine-readable): `INPUT <debug>`, `FILE_RECEIVED <path>
+//! <bytes> <sha256>`, `FILE_SENT <path> <bytes> <sha256>`, and a final JSON
+//! summary line.
+
+use std::io::{BufRead as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use clap::Parser;
+use mydesk_core::pairing::PairingOffer;
+use mydesk_core::proto::{frame_flags, ByeReason, Codec, Control, FrameHeader, Hello, Platform, PROTO_VERSION};
+use mydesk_core::{dial, Dial, Identity, Session, TrustStore};
+use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode, UsageType};
+use openh264::formats::YUVBuffer;
+use openh264::OpenH264API;
+use sha2::{Digest, Sha256};
+
+#[derive(Parser, Debug)]
+#[command(name = "mydesk-fakehost", about = "Acts like a MyDesk phone host, for tests")]
+struct Cli {
+    /// Pairing URI (`mydesk://p?...`). If omitted, read a `URI <uri>` line from stdin.
+    #[arg(long)]
+    uri: Option<String>,
+    /// Reconnect as an already-trusted device (Dial::Known) instead of pairing.
+    #[arg(long)]
+    reconnect: bool,
+    /// Identity and trust store directory.
+    #[arg(long, default_value_os_t = std::env::temp_dir().join("mydesk-fakehost"))]
+    config_dir: PathBuf,
+    #[arg(long, default_value = "Fake Pixel")]
+    name: String,
+    #[arg(long, default_value_t = 720)]
+    width: u32,
+    #[arg(long, default_value_t = 1280)]
+    height: u32,
+    #[arg(long, default_value_t = 30)]
+    fps: u32,
+    #[arg(long, default_value_t = 2500)]
+    bitrate_kbps: u32,
+    /// Where accepted files are written.
+    #[arg(long, default_value_os_t = std::env::temp_dir().join("mydesk-fakehost-downloads"))]
+    download_dir: PathBuf,
+    /// Send this file to the controller once the session is accepted.
+    #[arg(long)]
+    send_file: Option<PathBuf>,
+    /// Decline the session request (tests the controller's denied path).
+    #[arg(long)]
+    decline: bool,
+    /// Wait this long before "tapping Accept".
+    #[arg(long, default_value_t = 0)]
+    accept_delay_ms: u64,
+    /// This device's identity colour slot (0..=5), announced in `Hello.color`.
+    #[arg(long, default_value_t = 1)]
+    color: u8,
+    /// Wait this long after the session starts before sending `--send-file`.
+    #[arg(long, default_value_t = 0)]
+    send_file_delay_ms: u64,
+    /// Cap file transfers (both ways) at this rate, 0 = unlimited. Makes a
+    /// transfer slow enough to watch (screenshots, UI tests).
+    #[arg(long, default_value_t = 0)]
+    throttle_kbps: u64,
+    /// Exit after this many seconds even if the session is still running.
+    #[arg(long, default_value_t = 120)]
+    max_seconds: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    frames_sent: AtomicU64,
+    inputs: AtomicU64,
+    keyframe_requests: AtomicU64,
+    receiver_reports: AtomicU64,
+}
+
+fn sha256_file(path: &Path) -> (u64, String) {
+    match std::fs::read(path) {
+        Ok(d) => (d.len() as u64, Sha256::digest(&d).iter().map(|b| format!("{b:02x}")).collect()),
+        Err(_) => (0, String::new()),
+    }
+}
+
+fn out(line: impl AsRef<str>) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{}", line.as_ref());
+    let _ = o.flush();
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(std::io::stderr)
+        .init();
+    let cli = Cli::parse();
+    let code = match run(cli).await {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("fakehost: {e:#}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    let uri = match &cli.uri {
+        Some(u) => u.clone(),
+        None => read_uri_from_stdin()?,
+    };
+    let offer = PairingOffer::from_uri(uri.trim()).context("parsing pairing URI")?;
+    std::fs::create_dir_all(&cli.config_dir)?;
+    let identity = Identity::load_or_create(&cli.config_dir.join("identity.der"))?;
+    let trust = TrustStore::load(&cli.config_dir.join("trusted-devices.json"))?.shared();
+    let hello = Hello {
+        proto_version: PROTO_VERSION,
+        device_name: cli.name.clone(),
+        platform: Platform::Android,
+        can_share_screen: true,
+        can_inject_input: true,
+        decoders: vec![],
+        encoders: vec![Codec::H264],
+        color: cli.color % mydesk_core::proto::COLOR_SLOTS,
+    };
+    let target = if cli.reconnect {
+        Dial::Known { id: offer.listener, addrs: offer.addrs.clone() }
+    } else {
+        Dial::Pair(offer.clone())
+    };
+    eprintln!("fakehost {} dialing {} at {:?}", identity.device_id(), offer.name, offer.addrs);
+    let session = tokio::time::timeout(Duration::from_secs(15), dial(&identity, target, trust.clone(), hello))
+        .await
+        .context("dial timed out")??;
+    if let Err(e) = trust.lock().unwrap().save() {
+        eprintln!("warning: saving trust store: {e:#}");
+    }
+    eprintln!("connected to {} (newly paired: {})", session.peer_hello().device_name, session.newly_paired());
+
+    let counters = Arc::new(Counters::default());
+    let received: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let sent: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+
+    // Input log.
+    {
+        let (s, c) = (session.clone(), counters.clone());
+        tokio::spawn(async move {
+            while let Ok(ev) = s.recv_input().await {
+                c.inputs.fetch_add(1, Ordering::Relaxed);
+                out(format!("INPUT {ev:?}"));
+            }
+        });
+    }
+    // Accept every incoming file.
+    {
+        let (s, dir, rec, kbps) = (session.clone(), cli.download_dir.clone(), received.clone(), cli.throttle_kbps);
+        tokio::spawn(async move {
+            while let Ok(offer) = s.recv_file_offer().await {
+                eprintln!("file offer: {} ({} bytes)", offer.name, offer.size);
+                let _ = tokio::fs::create_dir_all(&dir).await;
+                let throttle = throttle(kbps);
+                match s.accept_file(&offer, &dir, &throttle).await {
+                    Ok(path) => {
+                        let (bytes, sha) = sha256_file(&path);
+                        out(format!("FILE_RECEIVED {} {bytes} {sha}", path.display()));
+                        rec.lock().unwrap().push(serde_json::json!({"path": path, "bytes": bytes, "sha256": sha}));
+                    }
+                    Err(e) => eprintln!("receiving {} failed: {e:#}", offer.name),
+                }
+            }
+        });
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let want_keyframe = Arc::new(AtomicBool::new(false));
+    let mut streaming = false;
+    let deadline = Instant::now() + Duration::from_secs(cli.max_seconds);
+    let end_reason: String = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let msg = match tokio::time::timeout(left, session.recv_control()).await {
+            Err(_) => {
+                session.close(ByeReason::UserStop).await;
+                break "max time reached".into();
+            }
+            Ok(Err(e)) => break format!("connection closed: {e}"),
+            Ok(Ok(m)) => m,
+        };
+        match msg {
+            Control::SessionRequest { role } => {
+                eprintln!("session request: {role:?}");
+                if cli.accept_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(cli.accept_delay_ms)).await;
+                }
+                if cli.decline {
+                    session
+                        .send_control(&Control::SessionDecision { accepted: false, granted: None, reason: "Declined on the phone".into() })
+                        .await?;
+                    continue;
+                }
+                session
+                    .send_control(&Control::SessionDecision { accepted: true, granted: Some(role), reason: String::new() })
+                    .await?;
+                if streaming {
+                    want_keyframe.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                streaming = true;
+                session
+                    .send_control(&Control::StreamConfig {
+                        codec: Codec::H264,
+                        width: cli.width,
+                        height: cli.height,
+                        fps: cli.fps,
+                        bitrate_kbps: cli.bitrate_kbps,
+                        rotation: 0,
+                    })
+                    .await?;
+                spawn_encoder(&cli, session.clone(), stop.clone(), want_keyframe.clone(), counters.clone());
+                if let Some(path) = cli.send_file.clone() {
+                    let (s, sent, kbps, delay) = (session.clone(), sent.clone(), cli.throttle_kbps, cli.send_file_delay_ms);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        let throttle = throttle(kbps);
+                        match s.send_file(&path, &throttle).await {
+                            Ok(()) => {
+                                let (bytes, sha) = sha256_file(&path);
+                                out(format!("FILE_SENT {} {bytes} {sha}", path.display()));
+                                sent.lock().unwrap().push(serde_json::json!({"path": path, "bytes": bytes, "sha256": sha}));
+                            }
+                            Err(e) => eprintln!("sending {} failed: {e:#}", path.display()),
+                        }
+                    });
+                }
+            }
+            Control::RequestKeyframe => {
+                counters.keyframe_requests.fetch_add(1, Ordering::Relaxed);
+                want_keyframe.store(true, Ordering::Relaxed);
+            }
+            Control::ReceiverReport { last_seq, decode_queue, dropped } => {
+                let n = counters.receiver_reports.fetch_add(1, Ordering::Relaxed);
+                if n % 25 == 0 {
+                    eprintln!("receiver report: last_seq {last_seq}, queue {decode_queue}, dropped {dropped}");
+                }
+            }
+            Control::Bye { reason } => break format!("bye: {reason:?}"),
+            other => eprintln!("control: {other:?}"),
+        }
+    };
+    stop.store(true, Ordering::Relaxed);
+    eprintln!("session over ({end_reason})");
+    // Let in-flight file writes finish.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let summary = serde_json::json!({
+        "end": end_reason,
+        "frames_sent": counters.frames_sent.load(Ordering::Relaxed),
+        "inputs": counters.inputs.load(Ordering::Relaxed),
+        "keyframe_requests": counters.keyframe_requests.load(Ordering::Relaxed),
+        "receiver_reports": counters.receiver_reports.load(Ordering::Relaxed),
+        "files_received": *received.lock().unwrap(),
+        "files_sent": *sent.lock().unwrap(),
+    });
+    out(summary.to_string());
+    Ok(())
+}
+
+/// A progress callback that blocks just long enough to hold the transfer at
+/// `kbps` (test tool: it briefly blocks a runtime worker, which is fine here).
+fn throttle(kbps: u64) -> impl Fn(u64) + Send + Sync {
+    // The clock starts with the data (the first call), not with the offer.
+    let start = std::sync::Mutex::new(None::<Instant>);
+    move |done: u64| {
+        if kbps == 0 {
+            return;
+        }
+        let start = *start.lock().unwrap().get_or_insert_with(Instant::now);
+        let due = Duration::from_secs_f64(done as f64 / (kbps as f64 * 1024.0));
+        if let Some(wait) = due.checked_sub(start.elapsed()) {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+fn read_uri_from_stdin() -> anyhow::Result<String> {
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        if let Some(uri) = line.trim().strip_prefix("URI ") {
+            return Ok(uri.to_string());
+        }
+        if line.trim().starts_with("mydesk://") {
+            return Ok(line.trim().to_string());
+        }
+    }
+    anyhow::bail!("no `URI <uri>` line on stdin")
+}
+
+/// Encoder thread: paces frames at `fps`, sends each access unit.
+fn spawn_encoder(cli: &Cli, session: Session, stop: Arc<AtomicBool>, want_kf: Arc<AtomicBool>, c: Arc<Counters>) {
+    let (w, h, fps, kbps) = (cli.width as usize, cli.height as usize, cli.fps.max(1), cli.bitrate_kbps);
+    let rt = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("fakehost-encode".into())
+        .spawn(move || {
+            let config = EncoderConfig::new()
+                .bitrate(BitRate::from_bps(kbps * 1000))
+                .max_frame_rate(FrameRate::from_hz(fps as f32))
+                .rate_control_mode(RateControlMode::Bitrate)
+                .usage_type(UsageType::ScreenContentRealTime)
+                .skip_frames(false);
+            let mut enc = match Encoder::with_api_config(OpenH264API::from_source(), config) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("encoder init failed: {e}");
+                    return;
+                }
+            };
+            let mut pattern = Pattern::new(w, h);
+            let start = Instant::now();
+            let interval = Duration::from_secs_f64(1.0 / fps as f64);
+            let mut seq: u32 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                if want_kf.swap(false, Ordering::Relaxed) {
+                    enc.force_intra_frame();
+                }
+                let yuv = pattern.frame(seq);
+                let (data, ftype) = match enc.encode(&yuv) {
+                    Ok(bs) => (bs.to_vec(), bs.frame_type()),
+                    Err(e) => {
+                        eprintln!("encode failed: {e}");
+                        break;
+                    }
+                };
+                if !data.is_empty() {
+                    let key = matches!(ftype, FrameType::IDR | FrameType::I);
+                    let header = FrameHeader {
+                        seq,
+                        pts_us: start.elapsed().as_micros() as u64,
+                        flags: if key { frame_flags::KEYFRAME } else { 0 },
+                        width: w as u16,
+                        height: h as u16,
+                        len: data.len() as u32,
+                    };
+                    if let Err(e) = rt.block_on(session.send_frame(&header, &data)) {
+                        eprintln!("send_frame failed: {e:#}");
+                        break;
+                    }
+                    c.frames_sent.fetch_add(1, Ordering::Relaxed);
+                }
+                seq = seq.wrapping_add(1);
+                let next = start + interval * seq;
+                if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+            }
+        })
+        .expect("spawn encoder");
+}
+
+/// Synthetic I420 test pattern: colour bars, a moving diagonal gradient, a
+/// bouncing box and a big frame counter.
+struct Pattern {
+    w: usize,
+    h: usize,
+    buf: Vec<u8>,
+}
+
+const DIGITS: [[u8; 7]; 10] = [
+    [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+    [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+    [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+    [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+    [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+    [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+    [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+    [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+    [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+];
+
+impl Pattern {
+    fn new(w: usize, h: usize) -> Self {
+        Self { w, h, buf: vec![0; w * h * 3 / 2] }
+    }
+
+    fn frame(&mut self, n: u32) -> YUVBuffer {
+        let (w, h) = (self.w, self.h);
+        let (y_plane, uv) = self.buf.split_at_mut(w * h);
+        let (u_plane, v_plane) = uv.split_at_mut(w * h / 4);
+        let t = n as usize;
+        for y in 0..h {
+            let row = &mut y_plane[y * w..(y + 1) * w];
+            for (x, px) in row.iter_mut().enumerate() {
+                *px = 16 + (((x + y + t * 6) / 3) % 200) as u8;
+            }
+        }
+        // Colour bars in chroma (8 vertical bars).
+        const BARS: [(u8, u8); 8] =
+            [(128, 128), (16, 146), (166, 16), (54, 34), (202, 222), (90, 240), (240, 110), (128, 128)];
+        let (cw, ch) = (w / 2, h / 2);
+        for y in 0..ch {
+            for x in 0..cw {
+                let (u, v) = BARS[x * 8 / cw];
+                u_plane[y * cw + x] = u;
+                v_plane[y * cw + x] = v;
+            }
+        }
+        // Bouncing box.
+        let bs = (w.min(h) / 5).max(8);
+        let span_x = (w - bs) * 2;
+        let span_y = (h - bs) * 2;
+        let bounce = |p: usize, span: usize| {
+            let p = p % span.max(1);
+            if p < span / 2 {
+                p
+            } else {
+                span - p
+            }
+        };
+        let (bx, by) = (bounce(t * 7, span_x), bounce(t * 11, span_y));
+        for y in by..(by + bs).min(h) {
+            y_plane[y * w + bx..y * w + (bx + bs).min(w)].fill(235);
+        }
+        // Frame counter, top-left on a dark plate.
+        let scale = (w / 60).max(2);
+        let text = n.to_string();
+        let plate_w = (text.len() * 6 + 2) * scale;
+        let plate_h = 9 * scale;
+        for y in 0..plate_h.min(h) {
+            y_plane[y * w..y * w + plate_w.min(w)].fill(16);
+        }
+        for (i, ch) in text.bytes().enumerate() {
+            let glyph = DIGITS[(ch - b'0') as usize];
+            for (gy, bits) in glyph.iter().enumerate() {
+                for gx in 0..5 {
+                    if bits & (0x10 >> gx) != 0 {
+                        let x0 = (1 + i * 6 + gx) * scale;
+                        let y0 = (1 + gy) * scale;
+                        for yy in y0..(y0 + scale).min(h) {
+                            let end = (x0 + scale).min(w);
+                            if x0 < end {
+                                y_plane[yy * w + x0..yy * w + end].fill(235);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        YUVBuffer::from_vec(self.buf.clone(), w, h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openh264::decoder::Decoder;
+    use openh264::formats::YUVSource;
+
+    #[test]
+    fn pattern_encodes_and_decodes() {
+        let (w, h) = (96, 160);
+        let mut p = Pattern::new(w, h);
+        let mut enc = Encoder::new().unwrap();
+        let mut dec = Decoder::new().unwrap();
+        let mut decoded = 0;
+        for n in 0..5 {
+            let bs = enc.encode(&p.frame(n)).unwrap();
+            if n == 0 {
+                assert!(matches!(bs.frame_type(), FrameType::IDR));
+            }
+            if let Some(img) = dec.decode(&bs.to_vec()).unwrap() {
+                assert_eq!(img.dimensions(), (w, h));
+                decoded += 1;
+            }
+        }
+        assert_eq!(decoded, 5);
+    }
+}

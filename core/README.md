@@ -1,0 +1,124 @@
+# mydesk-core
+
+Shared core for every MyDesk app: device identity, QR pairing, trust store,
+wire protocol and the QUIC transport. Roles and session flow are in
+`../CONTRACT.md`.
+
+```
+CARGO_TARGET_DIR=target-core cargo test -p mydesk-core
+```
+
+## Identity
+
+- Each device has one long-term **Ed25519** key (ring, PKCS#8). The prototype
+  stores it in a file written with mode 0600 (`Identity::load_or_create`).
+- **Device ID** = SHA-256 of the raw 32-byte public key. It is shown as a
+  fingerprint (`4F2A-91C3-0B7E-55D1`, the first 8 bytes) and written as
+  lowercase base32 (52 characters) in QR codes and the trust file.
+- The TLS certificate is self-signed (rcgen) with the **same key**, so the TLS
+  identity is the device identity.
+
+## Pairing (QR)
+
+The listener (Phase 0: the PC) shows
+`mydesk://p?v=1&id=<base32 id>&a=<ip:port>,<[v6]:port>&s=<base64url 16-byte secret>&n=<name>[&wifi=<ssid>:<psk>]`
+(name and Wi-Fi fields percent-encoded).
+
+1. The joiner (phone) dials one of the addresses. All addresses are tried in
+   parallel and the first handshake to finish wins. The joiner **pins** the
+   listener's key: the TLS handshake fails unless SHA-256 of the server
+   certificate key equals `id`.
+2. The joiner sends `PairProof { mac }` with
+   `mac = HMAC-SHA256(secret, "mydesk-pair-v1" || exporter || joiner_id || listener_id)`,
+   where `exporter` is 32 bytes of TLS exporter output (label
+   `EXPORTER-mydesk-pair-v1`, empty context). This binds the secret to this
+   TLS connection and both keys, so a relayed or replayed proof fails.
+3. The listener checks the MAC in constant time and answers `PairResult`.
+   The offer is **burned on the first attempt**, whether it succeeds or fails.
+   A wrong secret gets `PairResult { accepted: false }` and the connection is
+   closed.
+4. `Hello` both ways. Each side adds the other to its trust store (name from
+   `Hello`) and saves it.
+
+Reconnects (`Dial::Known`) pin the stored ID and need no secret. The listener
+accepts a connection only if the client key is in its trust store, or if the
+client sends a valid `PairProof` for the current offer **within 10 s** of the
+handshake.
+
+## Transport
+
+- QUIC (quinn) with rustls on the ring provider. **TLS 1.3 only**, ALPN
+  `mydesk/0`, **mutual TLS**, no CA and no hostname checks. Session
+  resumption is disabled so every connection checks the keys again.
+- Custom verifiers parse the certificate (strict DER), require an Ed25519 key
+  and a valid self-signature, and verify the TLS 1.3 `CertificateVerify`
+  signature with the ring provider's algorithms. Only `ed25519` is offered.
+- Keepalive 5 s, idle timeout 30 s, datagrams on.
+
+| Channel | Carries |
+| --- | --- |
+| Bidirectional stream (opened by the joiner) | `Control` messages: u32-LE length + postcard |
+| Uni stream, tag `0x01` | One video frame: 24-byte `FrameHeader` + payload |
+| Uni stream, tag `0x02` | Reliable input: length-prefixed postcard `(u32 seq, Input)`, one stream per session so events stay ordered |
+| Uni stream, tag `0x03` | File data: u64-LE file id, then the bytes |
+| Datagram | `(u32 seq, Input::Pointer)` moves, postcard |
+
+- **Frames:** the receiver returns frames in sequence order. It waits for a
+  frame whose payload is still arriving (up to 1 s) and for a gap with no
+  header yet (30 ms). It drops frames older than the last one delivered, and
+  stops their streams early. When it falls behind (the oldest buffered frame is
+  more than 200 ms old), it skips to the newest buffered keyframe. A keyframe
+  more than 1000 below the expected sequence number counts as a sender restart.
+- **Input:** pointer moves with unchanged buttons go as datagrams. Presses,
+  releases and all other events go on the reliable stream. The receiver
+  coalesces queued moves (latest wins) and uses `seq` to drop stale moves. A
+  late reliable press is delivered, and then the newest position is restored.
+- **Files:** `FileOffer`, then `FileAccept` or `FileReject`, then data on a
+  `0x03` stream. The sender sends `FileDone` and the receiver confirms with
+  `FileDone { ok }` after checking the size. `send_file` returns after that
+  confirmation. The receiver sanitises the name: it strips path components,
+  leading dots, and control and Windows-reserved characters, and prefixes
+  reserved names (`CON`, `NUL`…). It never overwrites a file; it appends
+  ` (1)`, ` (2)`… instead. Partial files are deleted on failure. File IDs are
+  random u64s.
+- **Bye:** `close()` sends `Bye`, waits up to 0.5 s for the peer to close,
+  then closes. When the peer receives `Bye`, `recv_control` returns it and the
+  connection closes. Dropping the last `Session` clone also closes the
+  connection.
+
+## Security model (Phase 0)
+
+- **Confidentiality and integrity:** always TLS 1.3 over QUIC. There is no
+  plaintext mode.
+- **Authentication:** pinned Ed25519 keys only. The first contact is
+  authenticated by the out-of-band QR code (key + 128-bit one-time secret).
+  Someone who can read the QR can pair while that offer is live. That is the
+  trust model: whoever sees the screen can pair. Each offer allows a single
+  attempt.
+- **Authorisation of sessions** (Accept prompt, view versus control) is the
+  apps' job through `SessionRequest` and `SessionDecision`. The core only
+  guarantees who the peer is.
+- A trusted peer is still treated as potentially buggy. Message sizes are
+  capped (1 MiB control and input, 32 MiB per frame), queues are bounded, and
+  unsolicited file streams are refused.
+
+## Not done yet / known gaps
+
+- **Typed-code pairing (PAKE)** for devices without a camera (Phase 1). Only
+  the QR path exists.
+- **OS keystore:** the private key is a 0600 PKCS#8 file. It should move to
+  Android Keystore, macOS Keychain, Windows DPAPI/CNG, or Secret Service.
+  Ed25519 support in those keystores varies, so this may need wrapping keys.
+- **Unaudited:** the custom rustls verifiers, the hand-written certificate DER
+  parser, the pairing protocol, and the file-name sanitiser have only been
+  unit tested, not reviewed externally or fuzzed. Do not rely on them beyond
+  the prototype until they have been audited.
+- Trust-store removal does not drop live sessions. The trust file is plain
+  JSON, without integrity protection against local tampering.
+- No rate limiting of connection attempts. Wi-Fi credentials in the offer
+  are parsed but not used yet (Phase 2). No 0-RTT, no connection migration
+  tuning, no congestion or bitrate feedback in the core (`ReceiverReport` is
+  for the apps).
+- `local_addresses` lists IPv4 and global or ULA IPv6 addresses. A listener
+  bound to `0.0.0.0` can only be reached on the IPv4 ones. Bind `[::]` for
+  dual-stack where the OS allows it.

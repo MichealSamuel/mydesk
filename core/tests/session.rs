@@ -1,0 +1,310 @@
+//! End-to-end tests over 127.0.0.1 (port 0): pairing, reconnect, rejection,
+//! pinning, and the session channels (control, frames, input, files).
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use mydesk_core::proto::{frame_flags, ByeReason, Codec, Control, FrameHeader, Hello, Input, Platform, Role};
+use mydesk_core::{dial, Dial, Identity, Listener, ListenerConfig, PairingOffer, Session, SharedTrust, TrustStore};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn hello(name: &str, platform: Platform) -> Hello {
+    Hello {
+        proto_version: mydesk_core::proto::PROTO_VERSION,
+        device_name: name.to_string(),
+        platform,
+        can_share_screen: platform == Platform::Android,
+        can_inject_input: platform == Platform::Android,
+        decoders: vec![Codec::H264],
+        encoders: vec![Codec::H264],
+        color: 2,
+    }
+}
+
+struct Pc {
+    id: Identity,
+    trust: SharedTrust,
+    listener: Listener,
+}
+
+async fn pc(trust_path: Option<&Path>, open_pairing: bool) -> (Pc, Option<PairingOffer>) {
+    let id = Identity::generate();
+    let trust = match trust_path {
+        Some(p) => TrustStore::load(p).unwrap(),
+        None => TrustStore::in_memory(),
+    }
+    .shared();
+    let listener = Listener::bind(
+        &id,
+        ListenerConfig { bind: "127.0.0.1:0".parse().unwrap(), pairing: None, trust: trust.clone(), hello: hello("Office PC", Platform::Linux) },
+    )
+    .await
+    .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let offer = open_pairing.then(|| {
+        let o = PairingOffer::new(id.device_id(), vec![addr], "Office PC");
+        // Exercise the QR path: what the phone gets is the parsed URI.
+        let scanned = PairingOffer::from_uri(&o.to_uri()).unwrap();
+        listener.set_pairing(Some(o));
+        scanned
+    });
+    (Pc { id, trust, listener }, offer)
+}
+
+/// Pair a fresh phone with `pc` using `offer`; returns (pc session, phone session).
+async fn pair(pc: &Pc, phone: &Identity, phone_trust: &SharedTrust, offer: PairingOffer) -> (Session, Session) {
+    let (accepted, dialed) = tokio::join!(
+        pc.listener.accept(),
+        dial(phone, Dial::Pair(offer), phone_trust.clone(), hello("Pixel 9", Platform::Android))
+    );
+    (accepted.unwrap(), dialed.unwrap())
+}
+
+async fn with_timeout<F: std::future::Future<Output = ()>>(f: F) {
+    tokio::time::timeout(TEST_TIMEOUT, f).await.expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_via_qr_updates_both_trust_stores() {
+    with_timeout(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (pc, offer) = pc(Some(&dir.path().join("pc-trust.json")), true).await;
+        let phone = Identity::generate();
+        let phone_trust_path = dir.path().join("phone-trust.json");
+        let phone_trust = TrustStore::load(&phone_trust_path).unwrap().shared();
+
+        let (pc_s, phone_s) = pair(&pc, &phone, &phone_trust, offer.unwrap()).await;
+        assert!(pc_s.newly_paired() && phone_s.newly_paired());
+        assert_eq!(pc_s.peer_id(), phone.device_id());
+        assert_eq!(phone_s.peer_id(), pc.id.device_id());
+        assert_eq!(pc_s.peer_hello().device_name, "Pixel 9");
+        assert_eq!(pc_s.peer_hello().platform, Platform::Android);
+        assert_eq!(phone_s.peer_hello().device_name, "Office PC");
+        assert!(pc_s.remote_addr().ip().is_loopback());
+
+        // In memory and on disk, on both sides.
+        assert_eq!(pc.trust.lock().unwrap().get(&phone.device_id()).unwrap().name, "Pixel 9");
+        assert_eq!(phone_trust.lock().unwrap().get(&pc.id.device_id()).unwrap().name, "Office PC");
+        let on_disk = TrustStore::load(&dir.path().join("pc-trust.json")).unwrap();
+        assert!(on_disk.contains(&phone.device_id()));
+        let on_disk = TrustStore::load(&phone_trust_path).unwrap();
+        assert!(on_disk.get(&pc.id.device_id()).unwrap().last_seen_unix.is_some());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_known_and_reject_unknown() {
+    with_timeout(async {
+        let (pc, offer) = pc(None, true).await;
+        let addr = pc.listener.local_addr().unwrap();
+        let phone = Identity::generate();
+        let phone_trust = TrustStore::in_memory().shared();
+        let (pc_s, phone_s) = pair(&pc, &phone, &phone_trust, offer.unwrap()).await;
+        phone_s.close(ByeReason::UserStop).await;
+        drop((pc_s, phone_s));
+        pc.listener.set_pairing(None);
+
+        // Known device, no offer: works without a QR.
+        let known = Dial::Known { id: pc.id.device_id(), addrs: vec![addr] };
+        let (accepted, dialed) =
+            tokio::join!(pc.listener.accept(), dial(&phone, known.clone(), phone_trust.clone(), hello("Pixel 9", Platform::Android)));
+        let (pc_s, phone_s) = (accepted.unwrap(), dialed.unwrap());
+        assert!(!pc_s.newly_paired() && !phone_s.newly_paired());
+        assert_eq!(pc_s.peer_id(), phone.device_id());
+
+        // Unknown device without an offer is rejected.
+        let stranger = Identity::generate();
+        let err = dial(&stranger, known.clone(), TrustStore::in_memory().shared(), hello("Stranger", Platform::Android))
+            .await
+            .err()
+            .expect("stranger must be rejected");
+        assert!(format!("{err:#}").contains("unknown device"), "{err:#}");
+        assert!(!pc.trust.lock().unwrap().contains(&stranger.device_id()));
+
+        // The rejected connection never surfaces from accept(); the next good one does.
+        let (accepted, dialed) =
+            tokio::join!(pc.listener.accept(), dial(&phone, known, phone_trust.clone(), hello("Pixel 9", Platform::Android)));
+        assert_eq!(accepted.unwrap().peer_id(), phone.device_id());
+        dialed.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_secret_rejected_and_offer_burned() {
+    with_timeout(async {
+        let (pc, offer) = pc(None, true).await;
+        let offer = offer.unwrap();
+        let phone = Identity::generate();
+        let phone_trust = TrustStore::in_memory().shared();
+
+        let mut wrong = offer.clone();
+        wrong.secret[0] ^= 0x55;
+        let err = dial(&phone, Dial::Pair(wrong), phone_trust.clone(), hello("Pixel 9", Platform::Android)).await.err().unwrap();
+        assert!(format!("{err:#}").contains("pairing rejected"), "{err:#}");
+
+        // The offer is burned: the right secret no longer works either.
+        let err = dial(&phone, Dial::Pair(offer), phone_trust.clone(), hello("Pixel 9", Platform::Android)).await.err().unwrap();
+        assert!(format!("{err:#}").contains("pairing rejected"), "{err:#}");
+
+        assert!(pc.trust.lock().unwrap().list().is_empty());
+        assert!(phone_trust.lock().unwrap().list().is_empty());
+
+        // A fresh offer works again.
+        let fresh = PairingOffer::new(pc.id.device_id(), vec![pc.listener.local_addr().unwrap()], "Office PC");
+        pc.listener.set_pairing(Some(fresh.clone()));
+        let (pc_s, _phone_s) = pair(&pc, &phone, &phone_trust, fresh).await;
+        assert!(pc_s.newly_paired());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joiner_rejects_wrong_listener_key() {
+    with_timeout(async {
+        let (pc, offer) = pc(None, true).await;
+        let mut offer = offer.unwrap();
+        let impostor_id = Identity::generate().device_id();
+        offer.listener = impostor_id;
+        let phone = Identity::generate();
+        let phone_trust = TrustStore::in_memory().shared();
+        assert!(dial(&phone, Dial::Pair(offer.clone()), phone_trust.clone(), hello("Pixel 9", Platform::Android)).await.is_err());
+        let known = Dial::Known { id: impostor_id, addrs: offer.addrs.clone() };
+        assert!(dial(&phone, known, phone_trust.clone(), hello("Pixel 9", Platform::Android)).await.is_err());
+        assert!(phone_trust.lock().unwrap().list().is_empty());
+        assert!(pc.trust.lock().unwrap().list().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_channels_round_trip() {
+    with_timeout(async {
+        let (pc, offer) = pc(None, true).await;
+        let phone = Identity::generate();
+        let phone_trust = TrustStore::in_memory().shared();
+        let (pc_s, phone_s) = pair(&pc, &phone, &phone_trust, offer.unwrap()).await;
+
+        // Control, both ways.
+        pc_s.send_control(&Control::SessionRequest { role: Role::Control }).await.unwrap();
+        assert_eq!(phone_s.recv_control().await.unwrap(), Control::SessionRequest { role: Role::Control });
+        let decision = Control::SessionDecision { accepted: true, granted: Some(Role::Control), reason: String::new() };
+        phone_s.send_control(&decision).await.unwrap();
+        assert_eq!(pc_s.recv_control().await.unwrap(), decision);
+        assert!(pc_s.rtt() > Duration::ZERO);
+
+        // 100 frames (phone hosts), in order, keyframe flag preserved.
+        let sender = phone_s.clone();
+        let send_frames = tokio::spawn(async move {
+            for seq in 0..100u32 {
+                let key = seq % 30 == 0;
+                let header = FrameHeader {
+                    seq,
+                    pts_us: seq as u64 * 16_666,
+                    flags: if key { frame_flags::KEYFRAME } else { 0 },
+                    width: 1080,
+                    height: 2400,
+                    len: 0,
+                };
+                let payload = vec![seq as u8; if key { 50_000 } else { 1_000 + seq as usize }];
+                sender.send_frame(&header, &payload).await.unwrap();
+            }
+        });
+        let mut last = None;
+        for _ in 0..100 {
+            let (h, data) = pc_s.recv_frame().await.unwrap();
+            if let Some(prev) = last {
+                assert!(h.seq > prev, "frame {} after {prev}", h.seq);
+            }
+            assert_eq!(h.is_keyframe(), h.seq % 30 == 0);
+            assert_eq!(h.len as usize, data.len());
+            assert_eq!(data.len(), if h.is_keyframe() { 50_000 } else { 1_000 + h.seq as usize });
+            assert!(data.iter().all(|b| *b == h.seq as u8));
+            assert_eq!((h.width, h.height), (1080, 2400));
+            last = Some(h.seq);
+        }
+        assert_eq!(last, Some(99));
+        send_frames.await.unwrap();
+
+        // Input (pc controls): pointer datagrams plus reliable key events.
+        pc_s.send_input(&Input::Pointer { x: 0, y: 0, buttons: 0 }).unwrap();
+        for i in 1..=50u16 {
+            pc_s.send_input(&Input::Pointer { x: i * 100, y: i * 50, buttons: 0 }).unwrap();
+        }
+        pc_s.send_input(&Input::Key { usage: 0x04, down: true, mods: 0 }).unwrap();
+        pc_s.send_input(&Input::Key { usage: 0x04, down: false, mods: 0 }).unwrap();
+        pc_s.send_input(&Input::Text("héllo".into())).unwrap();
+        let (mut keys, mut pointers, mut last_pointer, mut text) = (Vec::new(), 0, None, None);
+        while keys.len() < 2 || text.is_none() || last_pointer != Some((5000, 2500)) {
+            match tokio::time::timeout(Duration::from_secs(5), phone_s.recv_input()).await.expect("input timed out").unwrap() {
+                Input::Pointer { x, y, .. } => {
+                    pointers += 1;
+                    last_pointer = Some((x, y));
+                }
+                Input::Key { usage, down, .. } => keys.push((usage, down)),
+                Input::Text(t) => text = Some(t),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(keys, vec![(0x04, true), (0x04, false)]);
+        assert_eq!(text.as_deref(), Some("héllo"));
+        assert!(pointers >= 1);
+
+        // 5 MB file, phone -> pc, with progress and a name collision.
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("photo.bin");
+        let content: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &content).unwrap();
+        std::fs::write(dst_dir.path().join("photo.bin"), b"existing").unwrap();
+
+        let sent = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicU64::new(0));
+        let (s2, r2) = (sent.clone(), received.clone());
+        let send_progress = move |n| {
+            s2.fetch_max(n, Ordering::Relaxed);
+        };
+        let (send_result, saved) = tokio::join!(
+            phone_s.send_file(&src, &send_progress),
+            async {
+                let offer = pc_s.recv_file_offer().await.unwrap();
+                assert_eq!(offer.name, "photo.bin");
+                assert_eq!(offer.size, 5_000_000);
+                pc_s.accept_file(&offer, dst_dir.path(), &move |n| {
+                    r2.fetch_max(n, Ordering::Relaxed);
+                })
+                .await
+                .unwrap()
+            }
+        );
+        send_result.unwrap();
+        assert_eq!(saved, dst_dir.path().join("photo (1).bin"));
+        assert_eq!(std::fs::read(&saved).unwrap(), content);
+        assert_eq!(std::fs::read(dst_dir.path().join("photo.bin")).unwrap(), b"existing");
+        assert_eq!(sent.load(Ordering::Relaxed), 5_000_000);
+        assert_eq!(received.load(Ordering::Relaxed), 5_000_000);
+
+        // A rejected file surfaces the reason to the sender.
+        let (send_result, ()) = tokio::join!(phone_s.send_file(&src, &|_| {}), async {
+            let offer = pc_s.recv_file_offer().await.unwrap();
+            pc_s.reject_file(&offer, "no space").await.unwrap();
+        });
+        assert!(format!("{:#}", send_result.unwrap_err()).contains("no space"));
+
+        // Control messages still flow after the file traffic.
+        pc_s.send_control(&Control::RequestKeyframe).await.unwrap();
+        assert_eq!(phone_s.recv_control().await.unwrap(), Control::RequestKeyframe);
+
+        // Bye ends the session on both sides.
+        phone_s.close(ByeReason::UserStop).await;
+        assert_eq!(pc_s.recv_control().await.unwrap(), Control::Bye { reason: ByeReason::UserStop });
+        assert!(pc_s.recv_control().await.is_err());
+        assert!(pc_s.recv_frame().await.is_err());
+        assert!(phone_s.send_control(&Control::RequestKeyframe).await.is_err());
+    })
+    .await;
+}

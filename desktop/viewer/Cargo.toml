@@ -1,0 +1,26 @@
+[package]
+name = "mydesk-desktop"
+description = "MyDesk desktop app (Windows, macOS, Linux): pairing QR, viewer, controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mydesk"
+path = "src/main.rs"
+
+[dependencies]
+mydesk-core.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "io-std"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json = "1"
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
+openh264 = "0.9"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+sha2 = "0.10"

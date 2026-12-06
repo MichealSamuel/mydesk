@@ -1,0 +1,113 @@
+//! MyDesk desktop app (Windows, macOS, Linux). Phase 0: the PC shows the
+//! pairing QR, listens, and views / controls the phone.
+
+mod app;
+mod backend;
+mod config;
+mod headless;
+mod icons;
+mod input;
+mod qr;
+mod session;
+mod sig;
+mod theme;
+mod video;
+mod widgets;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+#[command(name = "mydesk", version, about = "MyDesk: see and control your phone from this computer, offline.")]
+struct Cli {
+    /// Run without a window (for tests): print `URI <uri>`, accept one session,
+    /// decode frames, exchange files, print a JSON summary.
+    #[arg(long)]
+    headless: bool,
+    /// Directory for identity, trusted devices and settings (default: OS config dir).
+    #[arg(long, env = "MYDESK_CONFIG_DIR")]
+    config_dir: Option<PathBuf>,
+    /// Address to listen on (default 0.0.0.0:47100, random port if busy).
+    #[arg(long)]
+    bind: Option<SocketAddr>,
+    /// Device name override.
+    #[arg(long)]
+    name: Option<String>,
+    /// GUI: print `URI <uri>` to stdout whenever the pairing code changes.
+    #[arg(long)]
+    print_uri: bool,
+    /// Headless: frames to decode before finishing.
+    #[arg(long, default_value_t = 120)]
+    frames: u64,
+    /// Headless: file to send once the session starts (repeatable).
+    #[arg(long = "send-file")]
+    send_file: Vec<PathBuf>,
+    /// Headless: where to save incoming files (default: settings / Downloads).
+    #[arg(long)]
+    download_dir: Option<PathBuf>,
+    /// Headless: number of incoming files to wait for.
+    #[arg(long, default_value_t = 0)]
+    expect_files: usize,
+    /// Headless: give up after this many seconds.
+    #[arg(long, default_value_t = 60)]
+    timeout: u64,
+    /// GUI: initial window size, e.g. 1280x840.
+    #[arg(long, default_value = "1280x840")]
+    size: String,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu=warn,winit=warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let paths = config::Paths::resolve(cli.config_dir.as_deref());
+
+    if cli.headless {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+        let code = rt.block_on(headless::run(headless::HeadlessArgs {
+            paths,
+            bind: cli.bind,
+            name: cli.name,
+            frames: cli.frames,
+            send_files: cli.send_file,
+            download_dir: cli.download_dir,
+            expect_files: cli.expect_files,
+            timeout: Duration::from_secs(cli.timeout),
+        }));
+        rt.shutdown_timeout(Duration::from_millis(200));
+        std::process::exit(code);
+    }
+
+    if let Some(name) = cli.name {
+        let mut s = config::Settings::load(&paths.settings());
+        s.device_name = name;
+        let _ = s.save(&paths.settings());
+    }
+    let (w, h) = cli
+        .size
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))
+        .unwrap_or((1280.0, 840.0));
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("MyDesk")
+            .with_app_id("mydesk")
+            .with_inner_size([w, h])
+            .with_min_inner_size([960.0, 640.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    let opts = app::Options { paths, bind: cli.bind, print_uri: cli.print_uri };
+    if let Err(e) = eframe::run_native("MyDesk", options, Box::new(|cc| Ok(Box::new(app::MyDeskApp::new(cc, opts))))) {
+        eprintln!("mydesk: {e}");
+        std::process::exit(1);
+    }
+}
