@@ -51,7 +51,22 @@ impl MyDeskApp {
             ui.set_width(w);
             Self::page_title(ui, t, "Transfers", "Everything sent or received on this PC, newest first.");
             let dl = self.settings.effective_download_dir();
-            super::home::section(ui, t, 1, "All transfers", |ui| {
+            // Transfers of the live session that haven't finished yet.
+            let running = self.transfers.iter().any(|tr| matches!(tr.state, super::TransferState::Running));
+            if let (true, Some(sv)) = (running, &self.session) {
+                let (peer, peer_av, me) = (sv.peer.name.clone(), Self::peer_avatar(&sv.peer, Presence::Online), self.me());
+                let reduce = self.settings.reduce_motion;
+                let transfers = &self.transfers;
+                super::home::section(ui, t, 1, "In progress", |_| {}, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    for tr in transfers.iter().rev().filter(|tr| matches!(tr.state, super::TransferState::Running)) {
+                        super::session_ui::transfer_row(ui, t, tr, &peer, peer_av, me, reduce);
+                    }
+                });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                ui.add_space(16.0);
+            }
+            super::home::section(ui, t, if running && self.session.is_some() { 2 } else { 1 }, "All transfers", |ui| {
                 if widgets::link(ui, t, "Open downloads folder").clicked() {
                     config::open_folder(&dl);
                 }
@@ -131,7 +146,25 @@ impl MyDeskApp {
                         self.backend.send(Cmd::SetDownloadDir(d));
                     }
                 });
-                widgets::secondary_caption(ui, t, "Files you accept from your phone are saved here.");
+                widgets::secondary_caption(ui, t, "Files from your phone are saved here.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let mut on = self.settings.auto_accept_files;
+                    if widgets::switch(ui, t, &mut on).changed() {
+                        self.settings.auto_accept_files = on;
+                        self.save_settings();
+                        self.backend.send(Cmd::SetAutoAccept(on));
+                    }
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(t.ty.row.rich("Automatically accept files from your devices", t.ink));
+                        ui.label(t.ty.caption.rich(
+                            "Files from paired devices go straight to the download folder. Turn off to approve each file.",
+                            t.ink2,
+                        ));
+                    });
+                });
                 ui.add_space(18.0);
                 widgets::rule(ui, t);
                 ui.add_space(12.0);

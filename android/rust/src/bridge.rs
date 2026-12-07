@@ -497,6 +497,42 @@ impl Bridge {
         Ok(())
     }
 
+    /// Send a file the app opened itself, e.g. from a Gallery content URI
+    /// (`ContentResolver.openFileDescriptor(uri, "r").detachFd()`), straight
+    /// from the descriptor: no copy into the cache first. Takes ownership of
+    /// `fd` and closes it when the transfer ends, on every path (including
+    /// errors returned here). `size` <= 0 means unknown: the descriptor's
+    /// length is used (0 for a pipe, which then fails: pass the size from
+    /// `OpenableColumns.SIZE` when the provider gives one). Events exactly as
+    /// for [`Bridge::send_file`]: `FileProgress` (outgoing, the first one once
+    /// the PC accepted), then `FileSent` or `FileFailed`.
+    #[cfg(unix)]
+    pub fn send_file_fd(self: &Arc<Self>, fd: i32, name: &str, size: i64) -> anyhow::Result<()> {
+        let file = owned_fd(fd).ok_or_else(|| anyhow!("invalid file descriptor {fd}"))?;
+        self.send_open_file(file, name, size)
+    }
+
+    /// [`Bridge::send_file_fd`] for an already wrapped file.
+    pub fn send_open_file(self: &Arc<Self>, file: std::fs::File, name: &str, size: i64) -> anyhow::Result<()> {
+        let session = self.session()?;
+        let total = match u64::try_from(size) {
+            Ok(n) if n > 0 => n,
+            _ => file.metadata().context("reading the file's size")?.len(),
+        };
+        let name = match name.trim() {
+            "" => "file".to_string(),
+            n => n.to_string(),
+        };
+        let me = Arc::clone(self);
+        spawn_file_task(self, None, name.clone(), true, async move {
+            let progress = progress_fn(Arc::clone(&me), None, name.clone(), total, true);
+            session.send_file_from(file, &name, total, &*progress).await?;
+            me.emit(Event::FileSent { name });
+            Ok(())
+        });
+        Ok(())
+    }
+
     pub fn accept_file(self: &Arc<Self>, id: u64, dir: &str) -> anyhow::Result<()> {
         let session = self.session()?;
         let offer = lock(&self.pending_files).remove(&id).ok_or_else(|| anyhow!("unknown file offer {id}"))?;
@@ -668,6 +704,16 @@ where
             me.emit(Event::FileFailed { id, name, outgoing, msg });
         }
     });
+}
+
+/// Take ownership of a raw descriptor handed over from Java (a detached
+/// `ParcelFileDescriptor`); dropping the result closes it. `None` if negative.
+#[cfg(unix)]
+pub fn owned_fd(fd: i32) -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd as _;
+    // SAFETY: the caller transfers a descriptor it owns and no longer uses
+    // (detachFd), so nothing else will close or reuse it.
+    (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 /// Clamp a colour slot announced by anyone into `0..COLOR_SLOTS` (the core wraps too).

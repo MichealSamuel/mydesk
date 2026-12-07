@@ -72,6 +72,7 @@ import app.mydesk.ui.RadioMark
 import app.mydesk.ui.SectionLabel
 import app.mydesk.ui.borderIf
 import app.mydesk.ui.identity
+import app.mydesk.ui.outgoingStatus
 import app.mydesk.ui.relativeDay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -98,7 +99,6 @@ private fun noun(items: List<SharedItem>): String {
 @Composable
 fun SendSheet(items: List<SharedItem>, onClose: () -> Unit) {
     val t = MyDeskTheme.tokens
-    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val trusted by MyDeskCore.trusted.collectAsState()
     val connection by MyDeskCore.connection.collectAsState()
@@ -113,7 +113,6 @@ fun SendSheet(items: List<SharedItem>, onClose: () -> Unit) {
         mutableStateOf(connectedId ?: trusted.firstOrNull { it.hasAddress }?.id)
     }
     var started by remember { mutableStateOf(false) }
-    var preparing by remember { mutableStateOf(false) }
     val selected = trusted.firstOrNull { it.id == selectedId && canSend(it) }
     val radius = t.shapes.sheet
 
@@ -192,11 +191,11 @@ fun SendSheet(items: List<SharedItem>, onClose: () -> Unit) {
             val batch = outgoing
             if (started && batch != null) {
                 val target = DeviceIdentity(batch.targetName, batch.targetColor, DeviceKind.Desktop)
+                val connecting = connection is Connection.Connecting
                 val title = when {
-                    batch.error != null -> "Couldn't send to ${batch.targetName}"
+                    batch.error != null -> "Could not send to ${batch.targetName}"
                     batch.finished -> "Sent to ${batch.targetName}"
-                    connection is Connection.Connecting -> "Connecting to ${batch.targetName}…"
-                    else -> "Sending to ${batch.targetName}"
+                    else -> "Sending to ${batch.targetName}…"
                 }
                 val shape = RoundedCornerShape(t.shapes.box + 4.dp)
                 Column(
@@ -218,11 +217,19 @@ fun SendSheet(items: List<SharedItem>, onClose: () -> Unit) {
                         Column(Modifier.weight(1f)) {
                             Text(title, style = t.type.bodyStrong, color = t.ink)
                             Text(
-                                batch.error ?: if (batch.finished) "Delivered over your local network." else "You can leave this screen; sending continues.",
+                                batch.error ?: if (batch.finished) "Delivered over your local network." else outgoingStatus(batch, connecting),
                                 style = t.type.small,
                                 color = if (batch.error != null) t.stopText else t.ink2,
                                 modifier = Modifier.padding(top = 2.dp),
                             )
+                            if (batch.error == null && !batch.finished) {
+                                Text(
+                                    "You can leave this screen; sending continues.",
+                                    style = t.type.small,
+                                    color = t.ink3,
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
+                            }
                         }
                         val shownIndex = (batch.done + if (batch.finished) 0 else 1).coerceAtMost(batch.total)
                         Text("$shownIndex of ${batch.total}", style = t.type.monoSmall.copy(fontSize = t.type.caption.fontSize), color = t.accentInk)
@@ -239,38 +246,18 @@ fun SendSheet(items: List<SharedItem>, onClose: () -> Unit) {
                 MdButton(
                     text = if (target != null) "Send ${noun(items)}" else "Choose a device",
                     onClick = {
-                        if (target == null || preparing) return@MdButton
-                        preparing = true
-                        val app = context.applicationContext
-                        Thread({
-                            val paths = importItems(app, items)
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                preparing = false
-                                if (paths.isEmpty()) {
-                                    MyDeskCore.say("Could not read the shared files")
-                                } else {
-                                    val before = MyDeskCore.outgoing.value
-                                    MyDeskCore.sendFiles(paths, target)
-                                    // A new batch means the core took the files (otherwise it said why).
-                                    started = MyDeskCore.outgoing.value !== before
-                                }
-                            }
-                        }, "mydesk-share").start()
+                        if (target == null || started) return@MdButton
+                        // Shows "Sending" at once; the files are opened (not copied) while
+                        // this activity still holds the URI grants. False: it said why.
+                        started = MyDeskCore.sendUris(items.mapNotNull { it.uri }, items.mapNotNull { it.text }, target)
                     },
-                    enabled = target != null && !preparing,
+                    enabled = target != null,
                     icon = MdIcons.ArrowRight,
                     iconSize = 18.dp,
                 )
             }
         }
     }
-}
-
-/** Copies the shared content into the cache (URI grants end with the activity). Background thread. */
-private fun importItems(ctx: Context, items: List<SharedItem>): List<String> {
-    val uris = items.mapNotNull { it.uri }
-    val texts = items.mapNotNull { it.text }
-    return FileSaver.importUris(ctx, uris) + texts.map { FileSaver.importText(ctx, it) }
 }
 
 @Composable

@@ -54,6 +54,9 @@ struct Cli {
     /// Headless: give up after this many seconds.
     #[arg(long, default_value_t = 60)]
     timeout: u64,
+    /// Headless: send an input probe every N ms (0 = off), for latency tests.
+    #[arg(long, default_value_t = 0)]
+    probe_input_ms: u64,
     /// GUI: initial window size, e.g. 1280x840.
     #[arg(long, default_value = "1280x840")]
     size: String,
@@ -81,6 +84,7 @@ fn main() {
             download_dir: cli.download_dir,
             expect_files: cli.expect_files,
             timeout: Duration::from_secs(cli.timeout),
+            probe_input_ms: cli.probe_input_ms,
         }));
         rt.shutdown_timeout(Duration::from_millis(200));
         std::process::exit(code);

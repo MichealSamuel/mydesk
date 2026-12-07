@@ -14,6 +14,11 @@
 //!   after a discontinuity and requests keyframes itself. New:
 //!   `Session::frame_stats`, `frames_lost`, `keyframes_requested`,
 //!   `request_keyframe`, and `FrameStats` (also at the crate root).
+//! - `Session::send_file_from(std::fs::File, name, size, progress)`: send an
+//!   open file (Android content-URI descriptors); `send_file` wraps it.
+//!   File transfers that stall for 60 s now fail instead of hanging.
+//! - `pairing::rank_interface`, `pairing::order_addresses`, `AddrRank`:
+//!   `local_addresses` lists real Wi-Fi/Ethernet first, drops virtual adapters.
 //!
 //! Behaviour notes for app authors: see `core/README.md` (receiving `Bye`
 //! closes the session; dropping the last `Session` clone closes the

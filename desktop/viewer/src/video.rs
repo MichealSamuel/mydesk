@@ -43,6 +43,8 @@ struct Timing {
     intervals: u64,
     /// Longest wait between two decoded pictures (a visible freeze).
     max_interval_s: f64,
+    /// Waits of 100 ms or more (a visible stutter at 30 fps).
+    slow_intervals: u64,
 }
 
 /// Counters shared between the network task, the worker and the UI.
@@ -71,6 +73,11 @@ impl VideoStats {
             _ => 0.0,
         };
         (fps, mean_ms)
+    }
+
+    /// How many intervals between decoded pictures were 100 ms or longer.
+    pub fn slow_frame_gaps(&self) -> u64 {
+        self.timing.lock().unwrap().slow_intervals
     }
 
     /// Longest interval between two decoded pictures so far, in ms,
@@ -150,6 +157,9 @@ impl VideoDecoder {
                                 t.interval_sum_s += dt;
                                 t.intervals += 1;
                                 t.max_interval_s = t.max_interval_s.max(dt);
+                                if dt >= 0.1 {
+                                    t.slow_intervals += 1;
+                                }
                             } else {
                                 t.first = Some(now);
                             }

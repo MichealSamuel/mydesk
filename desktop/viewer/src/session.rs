@@ -22,6 +22,8 @@ use tokio::task::AbortHandle;
 use crate::video::{VideoDecoder, VideoStats};
 
 pub const REPORT_INTERVAL: Duration = Duration::from_millis(200);
+/// Minimum time between two `FileProgress` events of one transfer.
+pub const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 /// Receiver reports per video stats log line (one line a second).
 const REPORTS_PER_LOG: u32 = 5;
 
@@ -37,7 +39,11 @@ pub enum SessionEvent {
     StreamConfig { width: u32, height: u32, fps: u32 },
     Rtt(Duration),
     FileOffer { id: u64, name: String, size: u64 },
+    /// A transfer was registered. Outgoing ones then wait for the peer to
+    /// accept (see `FileAccepted`); incoming ones start at once.
     FileStarted { xfer: XferId, name: String, total: u64 },
+    /// The peer accepted our offer; data starts flowing.
+    FileAccepted { xfer: XferId },
     FileProgress { xfer: XferId, done: u64, total: u64 },
     /// `Ok(Some(path))` for a received file, `Ok(None)` for a sent one.
     FileDone { xfer: XferId, result: Result<Option<PathBuf>, String> },
@@ -293,7 +299,15 @@ impl ActiveSession {
             let total = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
             sink(SessionEvent::FileStarted { xfer, name, total });
             let progress = throttled_progress(xfer, total, sink.clone());
-            let result = s.send_file(&path, &progress).await.map(|()| None).map_err(|e| e.to_string());
+            // The core calls `progress(0)` once the peer has accepted.
+            let accepted = AtomicBool::new(false);
+            let progress = |done: u64| {
+                if !accepted.swap(true, Ordering::Relaxed) {
+                    sink(SessionEvent::FileAccepted { xfer });
+                }
+                progress(done);
+            };
+            let result = s.send_file(&path, &progress).await.map(|()| None).map_err(|e| format!("{e:#}"));
             sink(SessionEvent::FileDone { xfer, result });
         });
         self.tasks.lock().unwrap().push(h.abort_handle());
@@ -316,7 +330,7 @@ impl ActiveSession {
             }
             .await
             .map(Some)
-            .map_err(|e| e.to_string());
+            .map_err(|e| format!("{e:#}"));
             sink(SessionEvent::FileDone { xfer, result });
         });
         self.tasks.lock().unwrap().push(h.abort_handle());
@@ -389,14 +403,18 @@ impl StatsLog {
     }
 }
 
-/// Progress callback that reports at most ~100 times per transfer.
+/// Progress callback for the UI: at most one event every [`PROGRESS_EVERY`]
+/// (enough for a live MB/s and time-left), plus the first and the last.
 fn throttled_progress(xfer: XferId, total: u64, sink: Sink) -> impl Fn(u64) + Send + Sync {
-    let last = AtomicU64::new(0);
-    let step = (total / 100).max(64 * 1024);
+    let start = Instant::now();
+    // Milliseconds since `start` of the last event; u64::MAX = none yet.
+    let last_at = AtomicU64::new(u64::MAX);
     move |done: u64| {
-        let prev = last.load(Ordering::Relaxed);
-        if done >= total || done.saturating_sub(prev) >= step {
-            last.store(done, Ordering::Relaxed);
+        let now = start.elapsed().as_millis() as u64;
+        let prev = last_at.load(Ordering::Relaxed);
+        let due = prev == u64::MAX || now.saturating_sub(prev) >= PROGRESS_EVERY.as_millis() as u64;
+        if done >= total || due {
+            last_at.store(now, Ordering::Relaxed);
             sink(SessionEvent::FileProgress { xfer, done, total });
         }
     }

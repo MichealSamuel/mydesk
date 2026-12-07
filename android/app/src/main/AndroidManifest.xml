@@ -92,6 +92,11 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Save / Decline on the incoming file notification. -->
+        <receiver
+            android:name=".files.FileOfferReceiver"
+            android:exported="false" />
+
         <service
             android:name=".control.ControlService"
             android:exported="true"

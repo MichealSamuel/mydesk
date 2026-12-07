@@ -70,6 +70,8 @@ pub struct Settings {
     pub reduce_motion: bool,
     /// `None` = the OS Downloads folder.
     pub download_dir: Option<PathBuf>,
+    /// Save files offered by paired devices without asking (default on).
+    pub auto_accept_files: bool,
     /// Last addresses each trusted device was seen at, keyed by base32 device id.
     /// Used by "Connect" (the trust store does not keep addresses).
     pub known_addrs: BTreeMap<String, Vec<SocketAddr>>,
@@ -103,6 +105,7 @@ impl Default for Settings {
             color: None,
             reduce_motion: false,
             download_dir: None,
+            auto_accept_files: true,
             known_addrs: BTreeMap::new(),
             recent: Vec::new(),
         }
@@ -238,6 +241,7 @@ mod tests {
         assert_eq!(l.theme, ThemePref::PrecisionLight);
         assert!(!l.device_name.is_empty());
         assert_eq!(l.color, None);
+        assert!(l.auto_accept_files, "settings files from before the toggle auto-accept");
         std::fs::write(&p, br#"{"theme":"Dark","recent":[{"name":"a","incoming":true,"peer":"P","bytes":1,"unix":2,"path":null}]}"#).unwrap();
         let l = Settings::load(&p);
         assert_eq!(l.theme, ThemePref::NightStudio);

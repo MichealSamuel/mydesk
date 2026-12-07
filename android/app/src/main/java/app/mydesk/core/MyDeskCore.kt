@@ -1,6 +1,7 @@
 package app.mydesk.core
 
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -12,6 +13,7 @@ import app.mydesk.Notifications
 import app.mydesk.capture.ScreenCaptureService
 import app.mydesk.control.ControlService
 import app.mydesk.files.FileSaver
+import app.mydesk.files.OpenedFile
 import app.mydesk.files.TransferService
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,7 +45,9 @@ data class SessionItem(val name: String, val outgoing: Boolean, val size: Long)
 
 /**
  * Files sent together from the share sheet or the picker. [done] counts
- * delivered files; [current] is the latest progress of the one in flight.
+ * delivered files; [current] is the latest progress of the one in flight and
+ * [rate] its speed. [preparing]: the files are still being opened (the batch
+ * shows as "Sending" from the tap on).
  */
 data class OutgoingBatch(
     val targetId: String?,
@@ -53,6 +57,8 @@ data class OutgoingBatch(
     val done: Int = 0,
     val current: CoreEvent.FileProgress? = null,
     val error: String? = null,
+    val preparing: Boolean = false,
+    val rate: Rate? = null,
 ) {
     val finished: Boolean get() = done >= total
     val progress: Float
@@ -69,6 +75,22 @@ data class TransferSummary(val title: String, val text: String, val percent: Int
 private class IncomingFile(val name: String, val size: Long) {
     var bytes = 0L
     var saving = false
+}
+
+/** A file waiting to be sent: a real file by path, or an opened descriptor. */
+private sealed interface OutgoingItem {
+    val name: String
+    val size: Long
+
+    class Path(val path: String) : OutgoingItem {
+        override val name: String get() = File(path).name
+        override val size: Long get() = File(path).length()
+    }
+
+    class Fd(val file: OpenedFile) : OutgoingItem {
+        override val name: String get() = file.name
+        override val size: Long get() = file.size
+    }
 }
 
 /** "Connect" on a paired PC: dials again with backoff until [deadline] (elapsedRealtime). */
@@ -126,6 +148,12 @@ object MyDeskCore {
     private val _transfer = MutableStateFlow<CoreEvent.FileProgress?>(null)
     val transfer: StateFlow<CoreEvent.FileProgress?> = _transfer
 
+    /** Speed and time left of [transfer]. */
+    private val _incomingRate = MutableStateFlow<Rate?>(null)
+    val incomingRate: StateFlow<Rate?> = _incomingRate
+    private val incomingMeter = RateMeter()
+    private val outgoingMeter = RateMeter()
+
     private val _sessionLog = MutableStateFlow<List<SessionItem>>(emptyList())
     val sessionLog: StateFlow<List<SessionItem>> = _sessionLog
 
@@ -141,18 +169,17 @@ object MyDeskCore {
     val messages: SharedFlow<String> = _messages
 
     /** Files waiting for a connection (from the share sheet). Main thread only. */
-    private val pendingOutgoing = ArrayList<String>()
+    private val pendingOutgoing = ArrayList<OutgoingItem>()
     private var pendingTarget: String? = null
+
+    /** Bumped for every new outgoing batch, so files opened for an old one are closed. */
+    private var batchSeq = 0
 
     /** Sizes for the "This session" list (main thread only). */
     private val sentSizes = HashMap<String, Long>()
 
     /** Accepted incoming files by offer id, until saved or failed (main thread only). */
     private val incoming = LinkedHashMap<Long, IncomingFile>()
-
-    /** Cache copies of the files being sent, deleted once all of them ended (main thread only). */
-    private val outgoingCopies = ArrayList<String>()
-    private var outgoingLeft = 0
 
     private var reconnect: Reconnect? = null
     private val retryDial = Runnable { retryNow() }
@@ -236,20 +263,17 @@ object MyDeskCore {
                 val c = _connection.value
                 if (c is Connection.Sharing && c.control) ControlService.instance?.onRemoteInput(e.input)
             }
-            is CoreEvent.FileOffer -> {
-                val c = _connection.value
-                if (c is Connection.Sharing && !c.files) {
-                    if (handle != 0L) NativeBridge.rejectFile(handle, e.id)
-                    return
-                }
-                _fileOffers.value = _fileOffers.value + e
-                if (!uiVisible) Notifications.showFileOffer(app, currentPeer()?.name ?: "Your PC", e.name)
-            }
+            is CoreEvent.FileOffer -> onFileOffer(e)
             is CoreEvent.FileProgress -> {
+                val now = SystemClock.elapsedRealtime()
                 if (e.outgoing) {
-                    _outgoing.value = _outgoing.value?.copy(current = e)
+                    val rate = outgoingMeter.update(e.name, e.bytes, e.total, now)
+                    _outgoing.value = _outgoing.value?.copy(current = e, rate = rate)
                 } else {
-                    _transfer.value = if (e.total > 0 && e.bytes >= e.total) null else e
+                    val finished = e.total > 0 && e.bytes >= e.total
+                    val rate = incomingMeter.update(e.id, e.bytes, e.total, now)
+                    _transfer.value = if (finished) null else e
+                    _incomingRate.value = if (finished) null else rate
                     e.id?.let { incoming[it]?.bytes = e.bytes }
                 }
                 TransferService.refresh()
@@ -258,20 +282,24 @@ object MyDeskCore {
             is CoreEvent.FileSent -> {
                 _sessionLog.value = _sessionLog.value + SessionItem(e.name, outgoing = true, size = sentSizes.remove(e.name) ?: 0L)
                 val batch = _outgoing.value
+                outgoingMeter.reset()
                 if (batch != null && !batch.finished) {
-                    _outgoing.value = batch.copy(done = batch.done + 1, current = null)
+                    _outgoing.value = batch.copy(done = batch.done + 1, current = null, rate = null)
                 } else {
                     say("Sent ${e.name}")
                 }
-                outgoingEnded()
+                TransferService.refresh()
             }
             is CoreEvent.FileFailed -> {
                 if (e.outgoing) {
                     failBatch("Could not send ${e.name}: ${e.msg}")
-                    outgoingEnded()
                 } else {
                     e.id?.let { incoming.remove(it) }
-                    if (_transfer.value?.id == e.id) _transfer.value = null
+                    if (_transfer.value?.id == e.id) {
+                        _transfer.value = null
+                        _incomingRate.value = null
+                    }
+                    if (!uiVisible) Notifications.showFileProblem(app, "Could not receive ${e.name}", e.msg)
                     TransferService.refresh()
                 }
                 Log.w(TAG, "transfer of ${e.name} failed: ${e.msg}")
@@ -289,16 +317,12 @@ object MyDeskCore {
                     val who = reconnect?.device?.name
                     reconnect = null
                     _connection.value = Connection.Idle
-                    pendingOutgoing.clear()
+                    dropPending()
                     failBatch(e.msg)
-                    outgoingEnded(0)
                     say(if (who != null) "Could not reach $who. Check that MyDesk is open on it and that both are on the same Wi-Fi." else e.msg)
                     return
                 }
-                if (e.msg.startsWith("Send file")) {
-                    failBatch(e.msg)
-                    outgoingEnded()
-                }
+                if (e.msg.startsWith("Send file")) failBatch(e.msg)
                 if (e.msg.startsWith("Accept file")) {
                     // Accepting failed before any byte arrived (session gone, offer unknown).
                     incoming.entries.removeAll { !it.value.saving && it.value.bytes == 0L }
@@ -320,8 +344,10 @@ object MyDeskCore {
         val wasWaiting = _connection.value is Connection.Connected && _request.value == null
         _request.value = null
         earlyRequest = null
+        _fileOffers.value.forEach { Notifications.cancelFileOffer(app, it.id) }
         _fileOffers.value = emptyList()
         _transfer.value = null
+        _incomingRate.value = null
         // Transfers die with the connection; the core reports each as FileFailed too.
         incoming.entries.removeAll { !it.value.saving }
         Notifications.cancelSessionRequest(app)
@@ -336,9 +362,8 @@ object MyDeskCore {
         main.removeCallbacks(retryDial)
         _connection.value = Connection.Idle
         _sessionLog.value = emptyList()
-        pendingOutgoing.clear()
+        dropPending()
         failBatch(reason)
-        outgoingEnded(0)
         say(reason)
     }
 
@@ -368,35 +393,31 @@ object MyDeskCore {
     fun cancelConnect() {
         reconnect = null
         main.removeCallbacks(retryDial)
-        pendingOutgoing.clear()
+        dropPending()
         failBatch("Cancelled")
-        outgoingEnded(0)
         if (handle != 0L) NativeBridge.stop(handle, StopReason.USER_STOP)
         if (_connection.value is Connection.Connecting) _connection.value = Connection.Idle
     }
 
     private fun failBatch(reason: String) {
         val b = _outgoing.value ?: return
-        if (!b.finished && b.error == null) _outgoing.value = b.copy(error = reason)
+        if (!b.finished && b.error == null) _outgoing.value = b.copy(error = reason, preparing = false, rate = null)
+        outgoingMeter.reset()
         TransferService.refresh()
     }
 
-    /**
-     * [count] outgoing files ended (sent or failed; 0 when queued files were
-     * dropped). Once none is in flight, the cache copies are deleted.
-     */
-    private fun outgoingEnded(count: Int = 1) {
-        outgoingLeft = (outgoingLeft - count).coerceAtLeast(0)
-        if (outgoingLeft == 0 && outgoingCopies.isNotEmpty()) {
-            val copies = outgoingCopies.toList()
-            outgoingCopies.clear()
-            Thread({ FileSaver.deleteCopies(app, copies) }, "mydesk-clean").start()
-        }
-        TransferService.refresh()
+    /** Forgets the files waiting for a connection, closing their descriptors. */
+    private fun dropPending() {
+        pendingOutgoing.forEach { if (it is OutgoingItem.Fd) FileSaver.closeFd(it.file.fd) }
+        pendingOutgoing.clear()
+        pendingTarget = null
     }
 
     private fun onFileSaved(e: CoreEvent.FileSaved) {
-        if (_transfer.value?.id == e.id) _transfer.value = null
+        if (_transfer.value?.id == e.id) {
+            _transfer.value = null
+            _incomingRate.value = null
+        }
         incoming[e.id]?.let {
             it.saving = true
             it.bytes = it.size
@@ -441,25 +462,23 @@ object MyDeskCore {
             if (inc.saving) return TransferSummary("Saving ${inc.name}$more", "Moving it to Downloads/MyDesk", -1)
             val pct = if (inc.size > 0) ((inc.bytes * 100) / inc.size).toInt().coerceIn(0, 100) else -1
             val from = currentPeer()?.name ?: "your PC"
-            return TransferSummary("Receiving ${inc.name}$more", "${sizeText(inc.bytes)} of ${sizeText(inc.size)} from $from", pct)
+            val rate = _incomingRate.value.takeIf { _transfer.value?.id == incoming.keys.firstOrNull() }
+            return TransferSummary("Receiving ${inc.name}$more from $from", TransferText.progress(inc.bytes, inc.size, rate), pct)
         }
         val out = _outgoing.value?.takeIf { !it.finished && it.error == null } ?: return null
         val cur = out.current
         val title = if (out.total > 1) "Sending ${out.done + 1} of ${out.total} to ${out.targetName}" else "Sending to ${out.targetName}"
         val text = when {
+            out.preparing -> "Opening the files…"
             _connection.value is Connection.Connecting -> "Connecting…"
-            cur != null && cur.total > 0 -> "${cur.name} · ${sizeText(cur.bytes)} of ${sizeText(cur.total)}"
+            cur != null -> "${cur.name} · ${TransferText.progress(cur.bytes, cur.total, out.rate)}"
             else -> "Waiting for ${out.targetName} to accept"
         }
-        return TransferSummary(title, text, (out.progress * 100).toInt().coerceIn(0, 100))
+        val pct = if (out.preparing || (cur == null && out.done == 0)) -1 else (out.progress * 100).toInt().coerceIn(0, 100)
+        return TransferSummary(title, text, pct)
     }
 
-    private fun sizeText(bytes: Long): String = when {
-        bytes >= 1L shl 30 -> String.format(java.util.Locale.US, "%.2f GB", bytes / (1024.0 * 1024 * 1024))
-        bytes >= 1L shl 20 -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024))
-        bytes >= 1L shl 10 -> "${bytes shr 10} KB"
-        else -> "$bytes B"
-    }
+    private fun sizeText(bytes: Long): String = TransferText.size(bytes)
 
     /** The peer of the current connection, if any. */
     fun currentPeer(): Peer? = when (val c = _connection.value) {
@@ -564,6 +583,35 @@ object MyDeskCore {
     }
 
     /**
+     * An offer from the PC. With "Automatically accept files from your
+     * devices" on (the default) a paired device's file is saved at once,
+     * after the free space check. Otherwise it waits for Save or Decline on
+     * a card in the app and in a heads-up notification (always both, so an
+     * offer is never missed).
+     */
+    private fun onFileOffer(e: CoreEvent.FileOffer) {
+        val c = _connection.value
+        if (c is Connection.Sharing && !c.files) {
+            if (handle != 0L) NativeBridge.rejectFile(handle, e.id)
+            return
+        }
+        val peer = currentPeer()
+        if (AppSettings.autoAcceptFiles.value && peer != null && isPaired(peer)) {
+            acceptFile(e)
+            return
+        }
+        _fileOffers.value = _fileOffers.value + e
+        Notifications.showFileOffer(app, peer?.name ?: "Your PC", e)
+    }
+
+    /** True if [peer] is in the trust store (every Phase 0 connection is, after pairing). */
+    private fun isPaired(peer: Peer): Boolean {
+        if (_trusted.value.any { it.id == peer.id }) return true
+        refreshTrusted()
+        return _trusted.value.any { it.id == peer.id }
+    }
+
+    /**
      * Save to Downloads. The file streams straight into Downloads/MyDesk when
      * the phone allows it (Android 11+, or 8-9 with the storage permission),
      * otherwise into the cache and is then copied. Checks the free space
@@ -571,23 +619,42 @@ object MyDeskCore {
      */
     fun acceptFile(offer: CoreEvent.FileOffer) {
         _fileOffers.value = _fileOffers.value.filter { it.id != offer.id }
+        Notifications.cancelFileOffer(app, offer.id)
         if (handle == 0L) return
         val target = FileSaver.receiveDir(app)
         val need = offer.size * (if (target.direct) 1 else 2) + FileSaver.SPACE_MARGIN
         val free = FileSaver.freeBytes(target.dir)
         if (free < need) {
             NativeBridge.rejectFile(handle, offer.id)
-            say("Not enough space for ${offer.name}: it needs ${sizeText(need)}, ${sizeText(free)} is free")
+            val msg = "It needs ${sizeText(need)}, ${sizeText(free)} is free"
+            say("Not enough space for ${offer.name}. $msg")
+            if (!uiVisible) Notifications.showFileProblem(app, "Not enough space for ${offer.name}", msg)
             return
         }
         incoming[offer.id] = IncomingFile(offer.name, offer.size)
         NativeBridge.acceptFile(handle, offer.id, target.dir.absolutePath)
         TransferService.start(app)
+        TransferService.refresh()
     }
 
     fun rejectFile(offer: CoreEvent.FileOffer) {
         _fileOffers.value = _fileOffers.value.filter { it.id != offer.id }
+        Notifications.cancelFileOffer(app, offer.id)
         if (handle != 0L) NativeBridge.rejectFile(handle, offer.id)
+    }
+
+    /** Save from the offer notification. False if the offer is gone (answered, or the PC left). */
+    fun acceptFileById(id: Long): Boolean {
+        val offer = _fileOffers.value.firstOrNull { it.id == id } ?: return false
+        acceptFile(offer)
+        return true
+    }
+
+    /** Decline from the offer notification. False if the offer is gone. */
+    fun rejectFileById(id: Long): Boolean {
+        val offer = _fileOffers.value.firstOrNull { it.id == id } ?: return false
+        rejectFile(offer)
+        return true
     }
 
     fun forget(device: TrustedDevice) {
@@ -598,52 +665,137 @@ object MyDeskCore {
     }
 
     /**
-     * Send files (absolute paths in the cache) to [target], or to the
-     * connected PC, or to the most recent reachable one. Reconnects first if
-     * needed. Progress is reported in [outgoing].
+     * Send content URIs (document picker, share sheet) and shared [texts] to
+     * [target], or to the connected PC, or to the most recent reachable one.
+     * Nothing is copied: each URI is opened as a file descriptor on a
+     * background thread and handed to the core ([NativeBridge.sendFileFd]).
+     * The batch shows as "Sending" at once; a reconnect, if needed, runs while
+     * the files open. Progress is reported in [outgoing].
+     *
+     * Call it while the caller still holds the URI grants (the share sheet's
+     * activity is open). True if a batch started; otherwise it [say]s why.
      */
-    fun sendFiles(paths: List<String>, target: TrustedDevice? = null) {
-        if (paths.isEmpty()) return
-        // Copies made from content URIs; deleted once nothing is in flight.
-        outgoingCopies.addAll(paths.filter { FileSaver.isCacheCopy(app, it) })
-        val h = handle.takeIf { it != 0L }
-        if (h == null) {
-            outgoingEnded(0)
-            return say("MyDesk core is not running")
+    fun sendUris(uris: List<Uri>, texts: List<String> = emptyList(), target: TrustedDevice? = null): Boolean {
+        val count = uris.size + texts.size
+        if (count == 0) return false
+        val batch = startBatch(count, target) ?: return false
+        val seq = batchSeq
+        val ctx = app
+        Thread({
+            val opened = ArrayList<OpenedFile>(count)
+            val failed = ArrayList<String>()
+            uris.forEach { uri ->
+                val f = FileSaver.openForSending(ctx, uri)
+                if (f != null) opened += f else failed += (FileSaver.displayName(ctx, uri) ?: "a file")
+            }
+            texts.forEach { text ->
+                val f = FileSaver.openText(ctx, text)
+                if (f != null) opened += f else failed += "the shared text"
+            }
+            main.post { onFilesOpened(seq, batch.targetId, opened, failed) }
+        }, "mydesk-open").start()
+        return true
+    }
+
+    /**
+     * Send real files by path (the core reads them itself), like [sendUris].
+     * True if a batch started.
+     */
+    fun sendFiles(paths: List<String>, target: TrustedDevice? = null): Boolean {
+        if (paths.isEmpty()) return false
+        val batch = startBatch(paths.size, target) ?: return false
+        _outgoing.value = batch.copy(preparing = false)
+        queueOrSend(paths.map { OutgoingItem.Path(it) })
+        return true
+    }
+
+    /**
+     * Picks the destination, publishes a new "Sending" batch of [count] files
+     * and reconnects if needed. Null (after saying why) if it can't send.
+     */
+    private fun startBatch(count: Int, target: TrustedDevice?): OutgoingBatch? {
+        if (handle == 0L) {
+            say("MyDesk core is not running")
+            return null
         }
         val peer = currentPeer()
+        val batch: OutgoingBatch
+        var dial: TrustedDevice? = null
         if (peer != null && (target == null || target.id == peer.id)) {
-            _outgoing.value = OutgoingBatch(peer.id, peer.name, peer.color, paths.size)
-            startSending(h, paths)
-            TransferService.start(app)
-            return
-        }
-        if (peer != null && _connection.value is Connection.Sharing) {
-            outgoingEnded(0)
+            batch = OutgoingBatch(peer.id, peer.name, peer.color, count, preparing = true)
+        } else if (peer != null && _connection.value is Connection.Sharing) {
             say("Stop sharing with ${peer.name} first, then send")
-            return
+            return null
+        } else {
+            val to = target ?: _trusted.value.filter { it.hasAddress }.maxByOrNull { it.lastSeenUnix ?: it.addedUnix }
+            if (to == null || !to.hasAddress) {
+                say("Pair with a PC first: open MyDesk and scan the code on your PC")
+                return null
+            }
+            batch = OutgoingBatch(to.id, to.name, to.color, count, preparing = true)
+            dial = to
         }
-        val to = target ?: _trusted.value.filter { it.hasAddress }.maxByOrNull { it.lastSeenUnix ?: it.addedUnix }
-        if (to == null || !to.hasAddress) {
-            outgoingEnded(0)
-            say("Pair with a PC first: open MyDesk and scan the code on your PC")
-            return
-        }
-        _outgoing.value = OutgoingBatch(to.id, to.name, to.color, paths.size)
-        pendingOutgoing.clear()
-        pendingOutgoing.addAll(paths)
-        pendingTarget = to.id
+        // A new batch replaces the files still waiting from an older one.
+        dropPending()
+        batchSeq++
+        outgoingMeter.reset()
+        _outgoing.value = batch
+        pendingTarget = batch.targetId
         TransferService.start(app)
         // Dialling replaces any idle connection to another device (the bridge
         // closes it without a Disconnected event).
-        if (_connection.value !is Connection.Connecting) dialKnown(to)
+        if (dial != null && _connection.value !is Connection.Connecting) dialKnown(dial)
+        return batch
     }
 
-    private fun startSending(h: Long, paths: List<String>) {
-        outgoingLeft += paths.size
-        paths.forEach { path ->
-            sentSizes[File(path).name] = File(path).length()
-            NativeBridge.sendFile(h, path)
+    /** Main thread: the files of batch [seq] are open (or could not be). */
+    private fun onFilesOpened(seq: Int, targetId: String?, opened: List<OpenedFile>, failed: List<String>) {
+        val batch = _outgoing.value
+        if (seq != batchSeq || batch == null || batch.targetId != targetId || batch.error != null) {
+            // Cancelled, failed or replaced meanwhile.
+            opened.forEach { FileSaver.closeFd(it.fd) }
+            return
+        }
+        failed.forEach { say("Could not read $it") }
+        if (opened.isEmpty()) {
+            failBatch(if (failed.size == 1) "Could not read ${failed[0]}" else "Could not read the files")
+            return
+        }
+        _outgoing.value = batch.copy(total = opened.size, preparing = false)
+        queueOrSend(opened.map { OutgoingItem.Fd(it) })
+    }
+
+    /** Sends now if connected to the batch's device, else waits for Connected ([flushOutgoing]). */
+    private fun queueOrSend(items: List<OutgoingItem>) {
+        val h = handle
+        val peer = currentPeer()
+        if (h != 0L && peer != null && (pendingTarget == null || pendingTarget == peer.id)) {
+            startSending(h, items)
+        } else {
+            pendingOutgoing.addAll(items)
+        }
+        TransferService.refresh()
+    }
+
+    private fun startSending(h: Long, items: List<OutgoingItem>) {
+        items.forEach { item ->
+            sentSizes[item.name] = item.size.coerceAtLeast(0L)
+            when (item) {
+                is OutgoingItem.Path -> NativeBridge.sendFile(h, item.path)
+                is OutgoingItem.Fd -> sendFd(h, item.file)
+            }
+        }
+    }
+
+    /** Hands [f]'s descriptor to the core, which owns (and closes) it from here on. */
+    private fun sendFd(h: Long, f: OpenedFile) {
+        try {
+            NativeBridge.sendFileFd(h, f.fd, f.name, f.size)
+        } catch (e: UnsatisfiedLinkError) {
+            // An older native library without sendFileFd: the fd is still ours.
+            Log.e(TAG, "sendFileFd missing from the native library", e)
+            FileSaver.closeFd(f.fd)
+            failBatch("This MyDesk build cannot send files yet: its native library is too old")
         }
     }
 
@@ -653,8 +805,8 @@ object MyDeskCore {
         if (pendingTarget != null && pendingTarget != peer.id) return
         val files = pendingOutgoing.toList()
         pendingOutgoing.clear()
-        pendingTarget = null
         startSending(handle, files)
+        TransferService.refresh()
     }
 
     fun refreshTrusted() {

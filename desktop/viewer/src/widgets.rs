@@ -271,6 +271,29 @@ pub fn human_bytes(n: u64) -> String {
     }
 }
 
+/// Transfer speed, same units as [`human_bytes`]: "12.3 MB/s", "850 KB/s".
+pub fn human_rate(bytes_per_s: f64) -> String {
+    let mb = bytes_per_s / (1024.0 * 1024.0);
+    if mb >= 100.0 {
+        format!("{mb:.0} MB/s")
+    } else if mb >= 1.0 {
+        format!("{mb:.1} MB/s")
+    } else {
+        format!("{:.0} KB/s", bytes_per_s / 1024.0)
+    }
+}
+
+/// "8 s left", "3 min 10 s left", "1 h 5 min left".
+pub fn human_time_left(secs: f64) -> String {
+    let s = secs.max(0.0).ceil() as u64;
+    match s {
+        0..=59 => format!("{} s left", s.max(1)),
+        60..=599 => format!("{} min {} s left", s / 60, s % 60),
+        600..=3599 => format!("{} min left", (s + 30) / 60),
+        _ => format!("{} h {} min left", s / 3600, s % 3600 / 60),
+    }
+}
+
 /// "just now", "5 min ago", "2 h ago", "yesterday", "4 days ago".
 pub fn ago(unix: u64, now: u64) -> String {
     let d = now.saturating_sub(unix);
@@ -295,6 +318,14 @@ mod tests {
         assert_eq!(ago(1000, 1030), "just now");
         assert_eq!(ago(1000, 1000 + 7200), "2 h ago");
         assert_eq!(ago(0, 100_000), "yesterday");
+        assert_eq!(human_rate(12.3 * 1024.0 * 1024.0), "12.3 MB/s");
+        assert_eq!(human_rate(850.0 * 1024.0), "850 KB/s");
+        assert_eq!(human_rate(250.0 * 1024.0 * 1024.0), "250 MB/s");
+        assert_eq!(human_time_left(0.2), "1 s left");
+        assert_eq!(human_time_left(42.0), "42 s left");
+        assert_eq!(human_time_left(190.0), "3 min 10 s left");
+        assert_eq!(human_time_left(1234.0), "21 min left");
+        assert_eq!(human_time_left(3900.0), "1 h 5 min left");
     }
 
     #[test]

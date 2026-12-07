@@ -25,7 +25,12 @@ The listener (Phase 0: the PC) shows
 (name and Wi-Fi fields percent-encoded).
 
 1. The joiner (phone) dials one of the addresses. All addresses are tried in
-   parallel and the first handshake to finish wins. The joiner **pins** the
+   parallel and the first handshake to finish wins; the other attempts are
+   dropped. The listener lists its addresses best first
+   (`pairing::local_addresses`): Wi-Fi, then Ethernet, then VPNs; virtual
+   adapters (VirtualBox host-only 192.168.56.0/24, Hyper-V, WSL, Docker,
+   VMware, link-local) are left out unless nothing else exists. Interfaces
+   are classified by name (`pairing::rank_interface`) and well-known subnets. The joiner **pins** the
    listener's key: the TLS handshake fails unless SHA-256 of the server
    certificate key equals `id`.
 2. The joiner sends `PairProof { mac }` with
@@ -54,6 +59,21 @@ handshake.
   and a valid self-signature, and verify the TLS 1.3 `CertificateVerify`
   signature with the ring provider's algorithms. Only `ed25519` is offered.
 - Keepalive 5 s, idle timeout 30 s, datagrams on.
+- **Flow control** (tuned for LAN speeds): 16 MB per stream, 48 MB per
+  connection, 64 MB send buffer. quinn's 1.25 MB default capped one stream
+  at 1.25 MB per round trip. The send buffer stays well above the stream
+  window, so file data can never fill it and block `send_frame`.
+- **Send priorities** (`SendStream::set_priority`, higher goes first, default
+  0): control 3, input 2, video frames 1, file data -1. Buffered data of a
+  higher priority is always sent before lower priorities, so files only use
+  what control, input and video leave.
+- **File pacing:** priorities can't help once file data sits in a bloated
+  Wi-Fi queue (a phone hotspot can buffer a second of traffic), so file
+  senders share a rate that follows the queueing delay seen in the RTT
+  (LEDBAT-like "scavenger" traffic): it starts at 1 MB/s, grows while the
+  RTT stays within 12 ms of its minimum, and backs off when it rises 25 ms
+  above it. Without this the larger windows let a transfer fill the queue
+  and freeze video for over a second (`tools/bigfile.sh`).
 
 | Channel | Carries |
 | --- | --- |
@@ -88,7 +108,14 @@ handshake.
 - **Files:** `FileOffer`, then `FileAccept` or `FileReject`, then data on a
   `0x03` stream. The sender sends `FileDone` and the receiver confirms with
   `FileDone { ok }` after checking the size. `send_file` returns after that
-  confirmation. The receiver sanitises the name: it strips path components,
+  confirmation. `send_file_from(std::fs::File, name, size, progress)` sends an
+  already open file (Android: a content-URI descriptor, no copy first);
+  `send_file(path)` wraps it. The sender waits for the accept with no time
+  limit (a person decides); `progress(0)` marks the accept, so apps can show
+  "Waiting for … to accept" until then. A transfer that makes no progress
+  for 60 s fails with a "transfer stalled" error on either side (the sender
+  can't write, or the receiver gets no bytes) instead of hanging; a dead
+  peer is caught sooner by the idle timeout. The receiver sanitises the name: it strips path components,
   leading dots, and control and Windows-reserved characters, and prefixes
   reserved names (`CON`, `NUL`…). It never overwrites a file; it appends
   ` (1)`, ` (2)`… instead. Partial files are deleted on failure. File IDs are

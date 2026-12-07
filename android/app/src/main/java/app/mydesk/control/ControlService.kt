@@ -6,7 +6,6 @@ import android.accessibilityservice.InputMethod
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Path
-import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.media.AudioManager
 import android.os.Build
@@ -17,12 +16,9 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.util.Log
-import android.util.TypedValue
-import android.view.Gravity
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
-import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
@@ -41,8 +37,8 @@ import kotlin.math.sign
 
 /**
  * "MyDesk control": turns controller input into gestures, keys and text, and
- * shows the red "<PC> is in control [Stop]" pill as an accessibility overlay
- * (TYPE_ACCESSIBILITY_OVERLAY needs no SYSTEM_ALERT_WINDOW).
+ * shows the red "<PC> is in control · Stop" indicator in the status bar as an
+ * accessibility overlay (TYPE_ACCESSIBILITY_OVERLAY needs no SYSTEM_ALERT_WINDOW).
  *
  * Pointer input is streamed, never waiting for gesture callbacks: a press
  * dispatches a held stroke at once (willContinue), moves are coalesced into
@@ -104,8 +100,8 @@ class ControlService : AccessibilityService() {
         flushTypedFallback()
     }
 
-    private var pill: View? = null
-    private var pillKey: String? = null
+    /** The status bar pill / dot (ControlPill.kt). */
+    private var overlay: ControlOverlay? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -120,6 +116,7 @@ class ControlService : AccessibilityService() {
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         screen = null
+        overlay?.relayout()
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
@@ -138,7 +135,8 @@ class ControlService : AccessibilityService() {
         main.removeCallbacks(startTask)
         main.removeCallbacks(wheelTask)
         main.removeCallbacks(typingTask)
-        hidePill()
+        overlay?.hide()
+        overlay = null
     }
 
     // ---- input ---------------------------------------------------------------
@@ -640,54 +638,16 @@ class ControlService : AccessibilityService() {
         }
     }
 
-    // ---- "being controlled" pill --------------------------------------------
+    // ---- "being controlled" indicator -----------------------------------------
 
-    /** Show the pill for [peer], or hide it when null. */
+    /** Show the indicator for [peer], or hide it when null. */
     fun setControlled(peer: Peer?) {
-        if (peer == null) hidePill() else showPill(peer)
-    }
-
-    private fun dp(v: Float): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
-
-    private fun showPill(peer: Peer) {
-        val theme = AppSettings.currentThemeId(this)
-        val key = "${peer.id}/${peer.name}/${peer.color}/$theme"
-        if (pill != null && pillKey == key) return
-        hidePill()
-        val wm = getSystemService(WindowManager::class.java) ?: return
-        val style = PillStyle.of(theme)
-        val row = ControlPill.build(this, style, peer.name, peer.color) { MyDeskCore.stopSession() }
-        val width = (resources.displayMetrics.widthPixels - dp(32f)).coerceAtMost(dp(480f))
-        val lp = WindowManager.LayoutParams(
-            width,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            // Below the status bar / camera cutout.
-            y = dp(36f)
+        if (peer == null) {
+            overlay?.hide()
+            return
         }
-        try {
-            wm.addView(row, lp)
-            pill = row
-            pillKey = key
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "could not show overlay", e)
-        }
-    }
-
-    private fun hidePill() {
-        val v = pill ?: return
-        try {
-            getSystemService(WindowManager::class.java)?.removeView(v)
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "could not remove overlay", e)
-        }
-        pill = null
-        pillKey = null
+        val o = overlay ?: ControlOverlay(this) { MyDeskCore.stopSession() }.also { overlay = it }
+        o.show(peer.id, peer.name, peer.color, AppSettings.currentThemeId(this))
     }
 
     companion object {

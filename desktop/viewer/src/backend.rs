@@ -119,6 +119,8 @@ pub enum Cmd {
     Input(Input),
     Quality(Quality),
     SetDownloadDir(PathBuf),
+    /// Settings: save files from paired devices without asking.
+    SetAutoAccept(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +175,7 @@ pub struct BackendConfig {
     pub name: String,
     pub color: u8,
     pub download_dir: PathBuf,
+    pub auto_accept: bool,
     pub known_addrs: BTreeMap<String, Vec<SocketAddr>>,
     pub bind: Option<SocketAddr>,
 }
@@ -237,6 +240,7 @@ struct Manager {
     hello: Hello,
     addrs: Vec<SocketAddr>,
     download_dir: PathBuf,
+    auto_accept: bool,
     known_addrs: BTreeMap<String, Vec<SocketAddr>>,
     tx: EventTx,
     itx: mpsc::UnboundedSender<Internal>,
@@ -293,6 +297,7 @@ async fn run(cfg: BackendConfig, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>, tx: E
         hello,
         addrs,
         download_dir: cfg.download_dir,
+        auto_accept: cfg.auto_accept,
         known_addrs: cfg.known_addrs,
         tx,
         itx,
@@ -353,6 +358,7 @@ impl Manager {
                 self.hello.color = c % COLOR_SLOTS;
             }
             Cmd::SetDownloadDir(dir) => self.download_dir = dir,
+            Cmd::SetAutoAccept(on) => self.auto_accept = on,
             Cmd::Forget(id) => {
                 let removed = self.trust.lock().unwrap().remove(&id);
                 if removed {
@@ -557,6 +563,16 @@ impl Manager {
                 }
                 if let SessionEvent::Ended { .. } = &ev {
                     self.active = None;
+                }
+                if let (SessionEvent::FileOffer { id, name, .. }, Some(a)) = (&ev, &self.active) {
+                    // Only devices in the trust store (a live session outlives "Forget").
+                    let paired = self.trust.lock().unwrap().contains(&a.session.peer_id());
+                    if self.auto_accept && paired {
+                        tracing::info!("auto-accepting {name} into {}", self.download_dir.display());
+                        // FileStarted follows; the UI shows the transfer from there.
+                        a.accept_file(*id, &self.download_dir);
+                        return;
+                    }
                 }
                 self.tx.send(UiEvent::Session(ev));
             }

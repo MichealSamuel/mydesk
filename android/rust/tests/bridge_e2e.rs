@@ -174,6 +174,48 @@ fn full_session_over_loopback() {
     assert_eq!(std::fs::read(saved).unwrap().len(), 300_000);
     assert_eq!(next(&phone, 10), Event::FileSent { name: "photo.jpg".into() });
 
+    // Phone -> PC from a file descriptor (Gallery content URI path): no copy,
+    // the name comes from the app, size -1 = take it from the descriptor.
+    #[cfg(unix)]
+    {
+        use std::os::fd::IntoRawFd as _;
+        let clip = work.join("content-cache-name.tmp");
+        let video: Vec<u8> = (0..3_000_000u32).map(|i| (i % 249) as u8).collect();
+        std::fs::write(&clip, &video).unwrap();
+        let fd = std::fs::File::open(&clip).unwrap().into_raw_fd();
+        phone.send_file_fd(fd, "VID_20241207.mp4", -1).unwrap();
+        let offer_in = rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), pc.recv_file_offer()).await }).unwrap().unwrap();
+        assert_eq!((offer_in.name.as_str(), offer_in.size, offer_in.mime.as_str()), ("VID_20241207.mp4", 3_000_000, "video/mp4"));
+        // Nothing is reported as progress until the PC accepts.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(phone.events.pop(Duration::ZERO).is_none(), "event before the PC accepted");
+        let saved = rt.block_on(pc.accept_file(&offer_in, &work.join("pc-in"), &|_| {})).unwrap();
+        assert_eq!(std::fs::read(saved).unwrap(), video);
+        // Progress events (outgoing, ending at the total), then FileSent.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last = None;
+        loop {
+            match phone.events.pop(deadline.saturating_duration_since(Instant::now())).expect("no FileSent") {
+                Event::FileProgress { id, name, bytes, total, outgoing } => {
+                    assert_eq!((id, name.as_str(), total, outgoing), (None, "VID_20241207.mp4", 3_000_000, true));
+                    assert!(last.is_none_or(|l| bytes >= l));
+                    last = Some(bytes);
+                }
+                Event::FileSent { name } => {
+                    assert_eq!(name, "VID_20241207.mp4");
+                    break;
+                }
+                e => panic!("unexpected {e:?}"),
+            }
+        }
+        assert_eq!(last, Some(3_000_000));
+        // The descriptor was closed when the transfer ended.
+        assert!(!std::path::Path::new(&format!("/proc/self/fd/{fd}")).exists() || std::fs::read_link(format!("/proc/self/fd/{fd}")).ok() != Some(clip.clone()));
+
+        // A bad descriptor or an unknown size on a non-file is an error, not a hang.
+        assert!(phone.send_file_fd(-1, "x", 10).is_err());
+    }
+
     // PC ends the session.
     rt.block_on(pc.send_control(&Control::Bye { reason: ByeReason::UserStop })).unwrap();
     match next(&phone, 10) {

@@ -334,3 +334,142 @@ async fn session_channels_round_trip() {
     })
     .await;
 }
+
+/// The joiner dials every address at once: dead ones (a port that never
+/// answers, an unroutable address) must not delay the live one, and only
+/// one connection reaches the listener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_tries_all_addresses_in_parallel() {
+    with_timeout(async {
+        let (pc, offer) = pc(None, true).await;
+        let mut offer = offer.unwrap();
+        let live = offer.addrs[0];
+        // Bound but never read: a QUIC handshake there hangs until the 10 s connect timeout.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        offer.addrs = vec![silent.local_addr().unwrap(), "192.0.2.1:47100".parse().unwrap(), live];
+        let phone = Identity::generate();
+        let phone_trust = TrustStore::in_memory().shared();
+        let t0 = std::time::Instant::now();
+        let (pc_s, phone_s) = pair(&pc, &phone, &phone_trust, offer.clone()).await;
+        assert!(t0.elapsed() < Duration::from_secs(3), "dialling took {:?}: addresses were tried one by one", t0.elapsed());
+        assert_eq!(phone_s.remote_addr(), live);
+        assert_eq!(pc_s.peer_id(), phone.device_id());
+        // The losing attempts were cancelled: no second session shows up.
+        assert!(tokio::time::timeout(Duration::from_millis(500), pc.listener.accept()).await.is_err());
+
+        // Reconnect by id with the dead addresses first: same.
+        let t0 = std::time::Instant::now();
+        let (accepted, dialed) = tokio::join!(
+            pc.listener.accept(),
+            dial(&phone, Dial::Known { id: pc.id.device_id(), addrs: offer.addrs.clone() }, phone_trust.clone(), hello("Pixel 9", Platform::Android))
+        );
+        assert!(!accepted.unwrap().newly_paired() && !dialed.unwrap().newly_paired());
+        assert!(t0.elapsed() < Duration::from_secs(3), "reconnect took {:?}", t0.elapsed());
+    })
+    .await;
+}
+
+/// `send_file_from` sends an already open file (as Android hands over a
+/// content-URI descriptor) under a chosen name, from its current position,
+/// while video frames keep flowing; `progress(0)` marks the peer's accept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_file_from_open_file_alongside_video() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    with_timeout(async {
+        let (pc, offer) = pc(None, true).await;
+        let phone = Identity::generate();
+        let phone_trust = TrustStore::in_memory().shared();
+        let (pc_s, phone_s) = pair(&pc, &phone, &phone_trust, offer.unwrap()).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let content: Vec<u8> = (0..24_000_000u32).map(|i| (i % 253) as u8).collect();
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(b"HEADER").unwrap();
+        f.write_all(&content).unwrap();
+        f.seek(SeekFrom::Start(6)).unwrap();
+
+        // Video keeps going during the transfer.
+        let sender = phone_s.clone();
+        let video = tokio::spawn(async move {
+            for seq in 0..60u32 {
+                let h = FrameHeader { seq, pts_us: 0, flags: if seq % 30 == 0 { frame_flags::KEYFRAME } else { 0 }, width: 720, height: 1280, len: 0 };
+                sender.send_frame(&h, &vec![7u8; if seq % 30 == 0 { 60_000 } else { 8_000 }]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        });
+        let receiver = pc_s.clone();
+        let frames = tokio::spawn(async move {
+            let mut n = 0;
+            while n < 60 {
+                receiver.recv_frame().await.unwrap();
+                n += 1;
+            }
+            n
+        });
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (c2, a2) = (calls.clone(), accepted.clone());
+        let progress = move |n: u64| {
+            if c2.fetch_add(1, Ordering::Relaxed) == 0 {
+                assert_eq!(n, 0, "the first progress call marks the accept");
+                assert!(a2.load(Ordering::Relaxed), "progress before the peer accepted");
+            }
+        };
+        let (sent, saved) = tokio::join!(phone_s.send_file_from(f, "VID_2024.mp4", content.len() as u64, &progress), async {
+            let offer = pc_s.recv_file_offer().await.unwrap();
+            assert_eq!((offer.name.as_str(), offer.size, offer.mime.as_str()), ("VID_2024.mp4", 24_000_000, "video/mp4"));
+            // Someone takes a moment to tap Accept: the sender just waits.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            accepted.store(true, Ordering::Relaxed);
+            pc_s.accept_file(&offer, dir.path(), &|_| {}).await.unwrap()
+        });
+        sent.unwrap();
+        assert!(calls.load(Ordering::Relaxed) > 1);
+        assert_eq!(std::fs::read(&saved).unwrap(), content);
+        assert_eq!(frames.await.unwrap(), 60);
+        video.await.unwrap();
+
+        // A size that doesn't match the data fails on both sides, nothing is kept.
+        let mut short = tempfile::tempfile().unwrap();
+        short.write_all(&[1u8; 1000]).unwrap();
+        short.seek(SeekFrom::Start(0)).unwrap();
+        let (sent, got) = tokio::join!(phone_s.send_file_from(short, "short.bin", 5000, &|_| {}), async {
+            let offer = pc_s.recv_file_offer().await.unwrap();
+            pc_s.accept_file(&offer, dir.path(), &|_| {}).await
+        });
+        assert!(format!("{:#}", sent.unwrap_err()).contains("shrank"));
+        assert!(got.is_err());
+        assert!(!dir.path().join("short.bin").exists());
+    })
+    .await;
+}
+
+/// A peer that answers `FileAccept` but never takes the data (here: it
+/// accepts on the control stream without `accept_file`) makes the transfer
+/// fail at once instead of hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_file_data_fails_the_sender_instead_of_hanging() {
+    with_timeout(async {
+        let (pc, offer) = pc(None, true).await;
+        let phone = Identity::generate();
+        let phone_trust = TrustStore::in_memory().shared();
+        let (pc_s, phone_s) = pair(&pc, &phone, &phone_trust, offer.unwrap()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.bin");
+        std::fs::write(&src, vec![3u8; 4_000_000]).unwrap();
+        let (sent, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(20), phone_s.send_file(&src, &|_| {})),
+            async {
+                let offer = pc_s.recv_file_offer().await.unwrap();
+                pc_s.send_control(&Control::FileAccept { id: offer.id }).await.unwrap();
+            }
+        );
+        let err = sent.expect("send_file hung").unwrap_err();
+        assert!(format!("{err:#}").contains("stopped"), "{err:#}");
+        // The session is still usable.
+        pc_s.send_control(&Control::RequestKeyframe).await.unwrap();
+        assert_eq!(phone_s.recv_control().await.unwrap(), Control::RequestKeyframe);
+    })
+    .await;
+}

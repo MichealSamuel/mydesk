@@ -84,8 +84,13 @@ mydesk --config-dir /tmp/md     # use a separate identity / trust store
 Phone flow: open MyDesk on the phone, tap **Scan PC code**, and scan the QR on
 the Home screen. Allow the session on the phone. The phone's screen then
 appears in the window. Click, scroll and type to control it. Drop files on the
-window to send them. Files from the phone show a toast with **Accept**, and
-are saved to your Downloads folder (you can change this in Settings).
+window to send them. Files from your paired phone are saved straight to your
+Downloads folder (you can change the folder in Settings). Turn off Settings →
+**Automatically accept files from your devices** to get a toast with
+**Accept** for each file instead. While a file you sent waits for the phone,
+the Files panel shows "Waiting for … to accept…"; transfers in flight show
+their speed (MB/s) and the time left, and say so when no data has arrived
+for 5 s.
 
 State lives in the OS config dir (`~/.config/MyDesk`,
 `%APPDATA%\MyDesk`, or `~/Library/Application Support/MyDesk`):
@@ -143,6 +148,15 @@ reconnect), and checks frames, input and SHA-256 of files both ways:
 ```sh
 tools/e2e.sh                    # PROFILE=debug, FRAMES=…, KEEP=1 are supported
 ```
+
+`tools/bigfile.sh` sends a 500 MB file from the fake phone while it streams
+video (8 Mbit/s) and the PC sends input probes every 20 ms, plus 20 MB the
+other way, through `mydesk-netsim`: a UDP relay that behaves like a phone
+hotspot (30 Mbit/s shared, 1 MB buffer, dips to 15 Mbit/s 2 s in every 6).
+It asserts the longest video gap (< 180 ms; typically 110-150 ms, the old
+core froze for 0.7-1.5 s) and input latency (p95 < 50 ms
+pointer, < 100 ms keys), and prints the file throughput. `NETSIM=0` runs on
+plain loopback; see the script header for the other knobs.
 
 To try the GUI without a phone, run `mydesk --print-uri`, then pipe its
 stdout to `mydesk-fakehost`.

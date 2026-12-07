@@ -33,7 +33,8 @@ fun ThemeChoice.resolve(systemDark: Boolean): ThemeId = when (this) {
 
 /**
  * Per-device settings, stored in SharedPreferences: theme, this device's
- * identity colour slot (random at first run) and an optional name override.
+ * identity colour slot (random at first run), an optional name override and
+ * whether files from paired devices are accepted automatically.
  * Values are exposed as StateFlows so the UI and the core switch live.
  */
 object AppSettings {
@@ -44,6 +45,7 @@ object AppSettings {
     private const val KEY_THEME = "theme"
     private const val KEY_COLOR = "device_color"
     private const val KEY_NAME = "device_name"
+    private const val KEY_AUTO_ACCEPT = "auto_accept_files"
 
     private var prefs: SharedPreferences? = null
 
@@ -58,6 +60,11 @@ object AppSettings {
     /** The name the user typed in Settings, or null to use the system device name. */
     val deviceNameOverride: StateFlow<String?> = _deviceName
 
+    private val _autoAcceptFiles = MutableStateFlow(true)
+
+    /** Settings > Files: "Automatically accept files from your devices" (default on). */
+    val autoAcceptFiles: StateFlow<Boolean> = _autoAcceptFiles
+
     fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -69,6 +76,12 @@ object AppSettings {
         }
         _deviceColor.value = p.getInt(KEY_COLOR, 0).mod(COLOR_SLOTS)
         _deviceName.value = p.getString(KEY_NAME, null)?.takeIf { it.isNotBlank() }
+        _autoAcceptFiles.value = p.getBoolean(KEY_AUTO_ACCEPT, true)
+    }
+
+    fun setAutoAcceptFiles(on: Boolean) {
+        _autoAcceptFiles.value = on
+        prefs?.edit()?.putBoolean(KEY_AUTO_ACCEPT, on)?.apply()
     }
 
     fun setTheme(choice: ThemeChoice) {

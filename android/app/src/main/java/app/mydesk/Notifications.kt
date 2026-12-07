@@ -14,7 +14,10 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import app.mydesk.capture.ScreenCaptureService
+import app.mydesk.core.CoreEvent
 import app.mydesk.core.TransferSummary
+import app.mydesk.core.TransferText
+import app.mydesk.files.FileOfferReceiver
 import app.mydesk.ui.MainActivity
 
 object Notifications {
@@ -23,10 +26,16 @@ object Notifications {
     const val CHANNEL_FILES = "files"
     const val CHANNEL_TRANSFERS = "transfers"
 
+    /** Heads-up offers with Save / Decline (a new channel: an existing one's importance can't be raised). */
+    const val CHANNEL_FILE_OFFERS = "file_offers"
+
     const val ID_SHARING = 1
     private const val ID_REQUEST = 2
     private const val ID_FILES = 3
     const val ID_TRANSFER = 4
+
+    /** Offer notifications are 1000 + (offer id mod 100000), one per offer. */
+    private const val ID_OFFER_BASE = 1000
 
     /** Notification channels exist on every supported version (minSdk 26). */
     fun createChannels(ctx: Context) {
@@ -39,6 +48,11 @@ object Notifications {
         )
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_FILES, ctx.getString(R.string.channel_files), NotificationManager.IMPORTANCE_DEFAULT),
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_FILE_OFFERS, "Incoming files", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "A paired device wants to send you a file: Save or Decline"
+            },
         )
         // Silent: progress updates every second must not buzz.
         nm.createNotificationChannel(
@@ -88,13 +102,19 @@ object Notifications {
             .build()
     }
 
-    /** Ongoing notification of TransferService: what moves, with a progress bar. */
-    fun transfer(ctx: Context, summary: TransferSummary?): Notification {
+    /**
+     * Notification of TransferService: what moves, with a progress bar, the
+     * speed and the time left. [ongoing] is false for the plain fallback
+     * posted when the service could not start in the foreground.
+     */
+    fun transfer(ctx: Context, summary: TransferSummary?, ongoing: Boolean = true): Notification {
+        val text = summary?.text ?: "Finishing…"
         val b = NotificationCompat.Builder(ctx, CHANNEL_TRANSFERS)
             .setSmallIcon(R.drawable.ic_stat_mydesk)
             .setContentTitle(summary?.title ?: "MyDesk file transfer")
-            .setContentText(summary?.text ?: "Finishing…")
-            .setOngoing(true)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setOngoing(ongoing)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
@@ -103,6 +123,15 @@ object Notifications {
         val pct = summary?.percent ?: -1
         b.setProgress(100, pct.coerceAtLeast(0), pct < 0)
         return b.build()
+    }
+
+    /** The transfer progress as a plain notification (TransferService could not start). */
+    fun postTransfer(ctx: Context, summary: TransferSummary) {
+        post(ctx, ID_TRANSFER, transfer(ctx, summary, ongoing = false))
+    }
+
+    fun cancelTransfer(ctx: Context) {
+        NotificationManagerCompat.from(ctx).cancel(ID_TRANSFER)
     }
 
     fun showSessionRequest(ctx: Context, peerName: String, control: Boolean) {
@@ -122,11 +151,46 @@ object Notifications {
         NotificationManagerCompat.from(ctx).cancel(ID_REQUEST)
     }
 
-    fun showFileOffer(ctx: Context, peerName: String, fileName: String) {
-        val n = NotificationCompat.Builder(ctx, CHANNEL_FILES)
+    private fun offerId(id: Long): Int = ID_OFFER_BASE + id.mod(100_000L).toInt()
+
+    /**
+     * Heads-up "<PC> wants to send you a file" with Save and Decline, shown
+     * whether or not the app is visible (the in-app card shows too).
+     */
+    fun showFileOffer(ctx: Context, peerName: String, offer: CoreEvent.FileOffer) {
+        val nid = offerId(offer.id)
+        fun button(action: String, code: Int): PendingIntent = PendingIntent.getBroadcast(
+            ctx,
+            nid * 2 + code,
+            Intent(ctx, FileOfferReceiver::class.java)
+                .setAction(action)
+                .putExtra(FileOfferReceiver.EXTRA_OFFER_ID, offer.id),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val n = NotificationCompat.Builder(ctx, CHANNEL_FILE_OFFERS)
             .setSmallIcon(R.drawable.ic_stat_mydesk)
             .setContentTitle("$peerName wants to send you a file")
-            .setContentText("$fileName — open MyDesk to accept")
+            .setContentText("${offer.name} · ${TransferText.size(offer.size)}")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent(ctx))
+            .addAction(0, "Save", button(FileOfferReceiver.ACTION_SAVE, 0))
+            .addAction(0, "Decline", button(FileOfferReceiver.ACTION_DECLINE, 1))
+            .build()
+        post(ctx, nid, n)
+    }
+
+    fun cancelFileOffer(ctx: Context, id: Long) {
+        NotificationManagerCompat.from(ctx).cancel(offerId(id))
+    }
+
+    /** A file could not be received while the app was in the background. */
+    fun showFileProblem(ctx: Context, title: String, text: String) {
+        val n = NotificationCompat.Builder(ctx, CHANNEL_FILES)
+            .setSmallIcon(R.drawable.ic_stat_mydesk)
+            .setContentTitle(title)
+            .setContentText(text)
             .setAutoCancel(true)
             .setContentIntent(openAppIntent(ctx))
             .build()

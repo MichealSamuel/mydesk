@@ -71,10 +71,25 @@ const MAX_QUEUED_INPUTS: usize = 4096;
 /// A keyframe this far below the expected sequence number is a sender restart.
 const SEQ_RESET_GAP: u32 = 1000;
 const FILE_CHUNK: usize = 64 << 10;
-/// After the last byte, how long the sender waits for the receiver's `FileDone`.
-const FILE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+/// After the peer has received every byte, how long the sender waits for its
+/// `FileDone` (the receiver drains its buffer to disk and syncs first).
+const FILE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 /// After `FileAccept`, how long the receiver waits for the data stream to start.
-const FILE_START_TIMEOUT: Duration = Duration::from_secs(30);
+const FILE_START_TIMEOUT: Duration = Duration::from_secs(60);
+/// A transfer that makes no progress for this long fails with a "stalled"
+/// error instead of hanging: the sender can't write (the receiver stopped
+/// reading) or the receiver gets no bytes. A dead peer is caught sooner by
+/// the QUIC idle timeout. There is deliberately no limit on waiting for the
+/// peer to *accept* an offer: a person decides that.
+const FILE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Send priorities (quinn: higher is sent first; the default is 0). Locally
+/// buffered data of a higher-priority stream always goes before lower ones,
+/// so file data only uses capacity that control, input and video leave.
+const PRIO_CONTROL: i32 = 3;
+const PRIO_INPUT: i32 = 2;
+const PRIO_FRAME: i32 = 1;
+const PRIO_FILE: i32 = -1;
 
 const KIND_FRAME: u8 = 0x01;
 const KIND_INPUT: u8 = 0x02;
@@ -442,6 +457,8 @@ struct FrameQueue {
     consumer: AsyncMutex<()>,
     /// How long to wait for a missing frame, in µs (0 = [`FRAME_REORDER_WAIT`]).
     reorder_wait_us: AtomicU64,
+    /// When the last frame arrived (drives [`video_live`]).
+    last_push: StdMutex<Option<Instant>>,
 }
 
 #[derive(Default)]
@@ -563,6 +580,7 @@ impl FrameQueue {
     }
 
     fn push(&self, header: FrameHeader, data: Vec<u8>) {
+        *lock(&self.last_push) = Some(Instant::now());
         let mut st = lock(&self.state);
         st.inflight.remove(&header.seq);
         if st.is_stale(&header) {
@@ -804,6 +822,125 @@ impl InputQueue {
     }
 }
 
+/// Paces file data so a transfer only uses spare capacity ("scavenger"
+/// traffic, in the spirit of LEDBAT, RFC 6817).
+///
+/// Stream priorities order what leaves *this* device first, but once file
+/// data sits in a bloated Wi-Fi queue, video and input wait behind it (a
+/// phone hotspot can buffer hundreds of ms). So file senders share a rate
+/// that follows the queueing delay seen in the RTT: it grows while the RTT
+/// stays near its minimum and backs off as soon as a queue builds, keeping
+/// the added delay around [`PACER_TARGET`]. Both directions share a Wi-Fi
+/// channel, so a file going the other way also backs off for the video.
+struct FilePacer {
+    state: StdMutex<PacerState>,
+    /// When this side last sent a video frame (drives [`video_live`]).
+    last_video_sent: StdMutex<Option<Instant>>,
+}
+
+/// Video counts as live if a frame went either way this recently. Hosts
+/// repeat the last frame about every 100 ms on a still screen, so a live
+/// session never looks idle.
+const VIDEO_LIVE_WINDOW: Duration = Duration::from_secs(1);
+
+/// Files are paced only while video is live: with no screen being shared
+/// (just sending files) they go at the full speed of the link.
+fn video_live(pacer: &FilePacer, frames: &FrameQueue, now: Instant) -> bool {
+    let recent = |t: &StdMutex<Option<Instant>>| lock(t).is_some_and(|at| now.saturating_duration_since(at) < VIDEO_LIVE_WINDOW);
+    recent(&pacer.last_video_sent) || recent(&frames.last_push)
+}
+
+/// Queueing delay (RTT above its minimum) the file traffic may cause.
+const PACER_TARGET: Duration = Duration::from_millis(25);
+const PACER_ADJUST_EVERY: Duration = Duration::from_millis(25);
+const PACER_START_RATE: f64 = 1024.0 * 1024.0;
+const PACER_MIN_RATE: f64 = 128.0 * 1024.0;
+const PACER_MAX_RATE: f64 = 4.0 * 1024.0 * 1024.0 * 1024.0;
+/// The minimum RTT is the smallest sample of the last one to two windows,
+/// so it follows a route change.
+const PACER_BASE_WINDOW: Duration = Duration::from_secs(10);
+
+struct PacerState {
+    rate: f64,
+    tokens: f64,
+    refilled: Instant,
+    adjusted: Instant,
+    /// A sender had to wait for tokens since the last adjustment (the rate,
+    /// not the link or the receiver, was the limit), so it may grow.
+    limited: bool,
+    /// (min RTT of the current window, of the previous one, window start)
+    base: (Duration, Duration, Instant),
+}
+
+impl FilePacer {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            state: StdMutex::new(PacerState {
+                rate: PACER_START_RATE,
+                tokens: 0.0,
+                refilled: now,
+                adjusted: now,
+                limited: false,
+                base: (Duration::MAX, Duration::MAX, now),
+            }),
+            last_video_sent: StdMutex::new(None),
+        }
+    }
+
+    /// Feed an RTT sample (at most every [`PACER_ADJUST_EVERY`]) and return
+    /// how long to wait before sending `bytes`.
+    fn reserve(&self, bytes: usize, rtt: Duration, now: Instant) -> Duration {
+        let mut st = lock(&self.state);
+        st.observe(rtt, now);
+        // At most ~10 ms of data at once, so a burst can't build a queue.
+        let burst = (st.rate * 0.01).max(FILE_CHUNK as f64);
+        let elapsed = now.saturating_duration_since(st.refilled).as_secs_f64();
+        st.tokens = (st.tokens + elapsed * st.rate).min(burst);
+        st.refilled = now;
+        st.tokens -= bytes as f64;
+        if st.tokens >= 0.0 {
+            return Duration::ZERO;
+        }
+        st.limited = true;
+        Duration::from_secs_f64(-st.tokens / st.rate)
+    }
+
+    #[cfg(test)]
+    fn rate(&self) -> f64 {
+        lock(&self.state).rate
+    }
+}
+
+impl PacerState {
+    fn observe(&mut self, rtt: Duration, now: Instant) {
+        if rtt.is_zero() {
+            return;
+        }
+        let (cur, prev, start) = &mut self.base;
+        if now.saturating_duration_since(*start) >= PACER_BASE_WINDOW {
+            (*prev, *cur, *start) = (*cur, rtt, now);
+        } else {
+            *cur = (*cur).min(rtt);
+        }
+        if now.saturating_duration_since(self.adjusted) < PACER_ADJUST_EVERY {
+            return;
+        }
+        self.adjusted = now;
+        let base = (*cur).min(*prev);
+        let queue = rtt.saturating_sub(base);
+        let target = PACER_TARGET;
+        if queue > target {
+            // Back off harder the further over the target, at most halving.
+            let over = queue.as_secs_f64() / target.as_secs_f64();
+            self.rate = (self.rate * (1.0 - 0.15 * over).max(0.5)).max(PACER_MIN_RATE);
+        } else if queue < target / 2 && std::mem::take(&mut self.limited) {
+            self.rate = (self.rate * 1.08 + 64.0 * 1024.0).min(PACER_MAX_RATE);
+        }
+        self.limited = false;
+    }
+}
+
 /// Pending file-transfer handshakes, keyed by file id.
 #[derive(Default)]
 struct FileState {
@@ -875,6 +1012,7 @@ struct SessionInner {
     frames: Arc<FrameQueue>,
     inputs: Arc<InputQueue>,
     files: Arc<FileState>,
+    pacer: FilePacer,
     reliable_input: mpsc::UnboundedSender<(u32, Input)>,
     /// (input sequence counter, buttons of the last pointer event sent)
     input_state: StdMutex<(u32, Option<u8>)>,
@@ -892,6 +1030,7 @@ impl Drop for SessionInner {
 
 impl Session {
     fn start(conn: quinn::Connection, endpoint: quinn::Endpoint, auth: Authenticated) -> Self {
+        let _ = auth.send.set_priority(PRIO_CONTROL);
         let frames = Arc::new(FrameQueue::default());
         let inputs = Arc::new(InputQueue::default());
         let files = Arc::new(FileState::default());
@@ -917,6 +1056,7 @@ impl Session {
                 frames,
                 inputs,
                 files,
+                pacer: FilePacer::new(),
                 reliable_input: input_tx,
                 input_state: StdMutex::new((0, None)),
                 tasks,
@@ -974,7 +1114,9 @@ impl Session {
     pub async fn send_frame(&self, header: &FrameHeader, data: &[u8]) -> crate::Result<()> {
         let len = u32::try_from(data.len()).ok().filter(|l| *l <= MAX_FRAME_LEN).context("frame too large")?;
         let header = FrameHeader { len, ..*header };
+        *lock(&self.inner.pacer.last_video_sent) = Some(Instant::now());
         let mut stream = self.inner.conn.open_uni().await.map_err(|_| self.closed_err())?;
+        let _ = stream.set_priority(PRIO_FRAME);
         let mut head = [0u8; 1 + FRAME_HEADER_LEN];
         head[0] = KIND_FRAME;
         head[1..].copy_from_slice(&header.encode());
@@ -1083,18 +1225,42 @@ impl Session {
     }
 
     /// Offer and, if the peer accepts, send a file. Returns when done.
-    /// `progress` is called with bytes sent so far.
+    /// `progress` is called with bytes sent so far. Same as
+    /// [`Session::send_file_from`] with the file's name and size.
     pub async fn send_file(
         &self,
         path: &std::path::Path,
         progress: &(dyn Fn(u64) + Send + Sync),
     ) -> crate::Result<()> {
-        let meta = tokio::fs::metadata(path).await.with_context(|| format!("reading {}", path.display()))?;
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let meta = file.metadata().with_context(|| format!("reading {}", path.display()))?;
         ensure!(meta.is_file(), "{} is not a file", path.display());
-        let size = meta.len();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+        self.send_file_from(file, &name, meta.len(), progress).await
+    }
+
+    /// Offer and, if the peer accepts, send the contents of an open file
+    /// (read from its current position), e.g. a file descriptor handed over
+    /// by Android's content resolver, so nothing is copied first. `name` is
+    /// what the peer sees (it sanitises it); `size` must be the exact number
+    /// of bytes that will be read: a file that ends early or has more data
+    /// fails the transfer.
+    ///
+    /// Waits as long as it takes for the peer to accept or decline (a person
+    /// decides; there is no timeout). `progress(0)` is called once the peer
+    /// has accepted, then with the bytes sent so far. Returns after the peer
+    /// confirms it saved the file. A transfer that makes no progress for 60 s
+    /// fails with a "stalled" error.
+    pub async fn send_file_from(
+        &self,
+        file: std::fs::File,
+        name: &str,
+        size: u64,
+        progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> crate::Result<()> {
+        let mut file = tokio::fs::File::from_std(file);
+        let name = if name.trim().is_empty() { "file".to_string() } else { name.to_string() };
         let mime = guess_mime(&name).to_string();
-        let mut file = tokio::fs::File::open(path).await.with_context(|| format!("opening {}", path.display()))?;
 
         let files = &self.inner.files;
         let id = random_u64();
@@ -1114,11 +1280,13 @@ impl Session {
                 Err(_) => return Err(self.closed_err()),
             }
             let mut stream = self.inner.conn.open_uni().await.map_err(|_| self.closed_err())?;
+            // Before any data is queued: the priority applies from the first byte.
+            let _ = stream.set_priority(PRIO_FILE);
             let sent = async {
                 let mut head = [0u8; 9];
                 head[0] = KIND_FILE;
                 head[1..].copy_from_slice(&id.to_le_bytes());
-                stream.write_all(&head).await?;
+                stall_guard(stream.write_all(&head)).await?;
                 let mut buf = vec![0u8; FILE_CHUNK];
                 let mut sent = 0u64;
                 progress(0);
@@ -1128,19 +1296,41 @@ impl Session {
                         break;
                     }
                     ensure!(sent + n as u64 <= size, "file grew while sending");
-                    stream.write_all(&buf[..n]).await?;
+                    let now = Instant::now();
+                    let wait = if video_live(&self.inner.pacer, &self.inner.frames, now) {
+                        self.inner.pacer.reserve(n, self.inner.conn.rtt(), now)
+                    } else {
+                        Duration::ZERO
+                    };
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    stall_guard(stream.write_all(&buf[..n])).await?;
                     sent += n as u64;
                     progress(sent);
                 }
                 ensure!(sent == size, "file shrank while sending ({sent} of {size} bytes)");
                 stream.finish()?;
-                Ok(())
+                // Until the peer has every byte (up to a flow-control window
+                // is still buffered here). Bounded like the writes above: the
+                // window drains at least this fast unless the link is dead.
+                let buffered = size.min(tls::STREAM_WINDOW);
+                let drain = FILE_STALL_TIMEOUT + Duration::from_secs(buffered / (256 << 10));
+                match tokio::time::timeout(drain, stream.stopped()).await {
+                    Ok(Ok(None)) => Ok(()),
+                    Ok(Ok(Some(code))) => bail!("peer stopped the transfer (code {code})"),
+                    Ok(Err(e)) => Err(anyhow!(e).context("sending file")),
+                    Err(_) => bail!("transfer stalled: the last {} were not delivered", human_size(buffered)),
+                }
             }
             .await;
             if let Err(e) = sent {
                 let _ = stream.reset(STREAM_ABORTED.into());
                 let _ = self.send_control(&Control::FileDone { id, ok: false }).await;
-                return Err(e);
+                return Err(match self.inner.conn.close_reason() {
+                    Some(_) => self.closed_err(),
+                    None => e,
+                });
             }
             self.send_control(&Control::FileDone { id, ok: true }).await?;
             match tokio::time::timeout(FILE_CONFIRM_TIMEOUT, confirm).await {
@@ -1189,16 +1379,29 @@ impl Session {
                 Ok(Err(_)) => return Err(self.closed_err()),
                 Err(_) => bail!("timed out waiting for file data"),
             };
-            let mut buf = vec![0u8; FILE_CHUNK];
             let mut written = 0u64;
             progress(0);
-            while let Some(n) = stream.read(&mut buf).await? {
-                if written + n as u64 > offer.size {
+            loop {
+                let chunk = match tokio::time::timeout(FILE_STALL_TIMEOUT, stream.read_chunk(FILE_CHUNK, true)).await {
+                    Ok(r) => r?,
+                    Err(_) => {
+                        let _ = stream.stop(STREAM_ABORTED.into());
+                        bail!(
+                            "transfer stalled: no data for {} s ({} of {})",
+                            FILE_STALL_TIMEOUT.as_secs(),
+                            human_size(written),
+                            human_size(offer.size)
+                        );
+                    }
+                };
+                let Some(chunk) = chunk else { break };
+                let n = chunk.bytes.len() as u64;
+                if written + n > offer.size {
                     let _ = stream.stop(STREAM_ABORTED.into());
                     bail!("peer sent more data than offered");
                 }
-                file.write_all(&buf[..n]).await?;
-                written += n as u64;
+                file.write_all(&chunk.bytes).await?;
+                written += n;
                 progress(written);
             }
             ensure!(written == offer.size, "file incomplete: {written} of {} bytes", offer.size);
@@ -1391,6 +1594,7 @@ async fn input_writer(conn: quinn::Connection, mut events: mpsc::UnboundedReceiv
         };
         if stream.is_none() {
             let Ok(mut s) = conn.open_uni().await else { return };
+            let _ = s.set_priority(PRIO_INPUT);
             if s.write_all(&[KIND_INPUT]).await.is_err() {
                 return;
             }
@@ -1407,6 +1611,29 @@ async fn input_writer(conn: quinn::Connection, mut events: mpsc::UnboundedReceiv
 
 // ---------------------------------------------------------------------------
 // File helpers
+
+/// A file-data write that may block on flow control: fail instead of
+/// hanging when the receiver stops taking data.
+async fn stall_guard<F>(write: F) -> crate::Result<()>
+where
+    F: std::future::Future<Output = Result<(), quinn::WriteError>>,
+{
+    match tokio::time::timeout(FILE_STALL_TIMEOUT, write).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(quinn::WriteError::Stopped(code))) => bail!("peer stopped the transfer (code {code})"),
+        Ok(Err(e)) => Err(anyhow!(e).context("sending file")),
+        Err(_) => bail!("transfer stalled: the peer took no data for {} s", FILE_STALL_TIMEOUT.as_secs()),
+    }
+}
+
+/// "12.3 MB" (decimal), for error messages.
+fn human_size(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1} MB", n as f64 / 1e6)
+    } else {
+        format!("{:.1} KB", n as f64 / 1e3)
+    }
+}
 
 fn random_u64() -> u64 {
     let mut b = [0u8; 8];
@@ -1675,6 +1902,58 @@ mod tests {
         });
         assert_eq!(got.unwrap().0.seq, 8);
         assert_eq!(asked.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
+    fn file_pacer_follows_queueing_delay() {
+        let p = FilePacer::new();
+        let ms = |n: u64| Duration::from_millis(n);
+        let base = ms(6);
+        let mut now = Instant::now();
+        // A sender that writes `chunk` bytes, sleeping as told, for `secs`
+        // with the given RTT; returns the bytes sent.
+        let run = |chunk: usize, rtt: Duration, secs: u64, now: &mut Instant| {
+            let end = *now + Duration::from_secs(secs);
+            let mut sent = 0u64;
+            while *now < end {
+                *now += p.reserve(chunk, rtt, *now).max(ms(1));
+                sent += chunk as u64;
+            }
+            sent
+        };
+        // No queue: the rate grows from 1 MB/s to LAN speed within ~2 s.
+        run(64 << 10, base, 2, &mut now);
+        let fast = p.rate();
+        assert!(fast > 50.0 * PACER_START_RATE, "rate {fast} should grow on an empty link");
+        let sent = run(64 << 10, base, 1, &mut now);
+        assert!(sent as f64 > 0.5 * fast, "{sent} bytes in 1 s at {fast}");
+        // A queue builds (RTT 60 ms over its minimum): back off to the floor.
+        run(64 << 10, base + ms(60), 3, &mut now);
+        assert_eq!(p.rate(), PACER_MIN_RATE);
+        // Within the target band: hold.
+        run(64 << 10, base + PACER_TARGET * 3 / 4, 3, &mut now);
+        assert_eq!(p.rate(), PACER_MIN_RATE);
+        // Idle sender (a few bytes now and then): no growth while not limited.
+        now += Duration::from_secs(5);
+        p.reserve(1, base, now);
+        let idle = p.rate();
+        for _ in 0..20 {
+            now += PACER_ADJUST_EVERY;
+            assert_eq!(p.reserve(1, base, now), Duration::ZERO);
+        }
+        assert_eq!(p.rate(), idle);
+        // Waits match the rate.
+        now += Duration::from_secs(5);
+        let r = p.rate();
+        let w1 = p.reserve(64 << 10, base + PACER_TARGET * 3 / 4, now);
+        let w2 = p.reserve(64 << 10, base + PACER_TARGET * 3 / 4, now);
+        let step = (w2 - w1).as_secs_f64();
+        assert!((step - (64 << 10) as f64 / r).abs() < 1e-3, "{w1:?} {w2:?} at {r}");
+        // The minimum RTT follows a route change: a higher but steady RTT is
+        // not a queue once the old minimum has aged out.
+        now += w2;
+        run(64 << 10, ms(40), 3 * PACER_BASE_WINDOW.as_secs(), &mut now);
+        assert!(p.rate() > 10.0 * PACER_MIN_RATE, "rate {}", p.rate());
     }
 
     #[tokio::test]

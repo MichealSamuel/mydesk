@@ -89,7 +89,17 @@ object NativeBridge {
 
     @JvmStatic external fun isConnected(handle: Long): Boolean
 
+    /** Sends a real file by path. Result: FileProgress (outgoing), then FileSent or FileFailed. */
     @JvmStatic external fun sendFile(handle: Long, path: String)
+
+    /**
+     * Sends a file from an open, readable descriptor (a content URI opened
+     * with `openFileDescriptor(uri, "r")` and `detachFd()`), without a copy.
+     * The core takes ownership of [fd] and closes it, also on error. [name]
+     * is what the PC saves it as; [size] in bytes, or -1 if unknown. Results
+     * as for [sendFile].
+     */
+    @JvmStatic external fun sendFileFd(handle: Long, fd: Int, name: String, size: Long)
 
     @JvmStatic external fun acceptFile(handle: Long, id: Long, dir: String)
 

@@ -46,7 +46,9 @@ import app.mydesk.core.Connection
 import app.mydesk.core.CoreEvent
 import app.mydesk.core.MyDeskCore
 import app.mydesk.core.OutgoingBatch
+import app.mydesk.core.Rate
 import app.mydesk.core.SessionItem
+import app.mydesk.core.TransferText
 import kotlinx.coroutines.delay
 
 /** Link quality sampled once a second while sharing. */
@@ -67,6 +69,7 @@ fun SessionScreen(
     controlServiceOn: Boolean,
     offers: List<CoreEvent.FileOffer>,
     transfer: CoreEvent.FileProgress?,
+    incomingRate: Rate?,
     outgoing: OutgoingBatch?,
     log: List<SessionItem>,
     onViewOnly: () -> Unit,
@@ -175,28 +178,10 @@ fun SessionScreen(
                 IncomingFileCard(o, peer.name, peer.color, onAccept = { onAcceptFile(o) }, onDecline = { onRejectFile(o) })
             }
 
-            if (transfer != null) {
-                MdCard(spacing = 12.dp) {
-                    SectionLabel("Receiving ${transfer.name}")
-                    val p = if (transfer.total > 0) (transfer.bytes.toFloat() / transfer.total).coerceIn(0f, 1f) else 0f
-                    LinkRenderer(LinkState.Transfer(p, LinkEnd.Start), start = myself, end = pc)
-                    Text(
-                        "${formatSize(transfer.bytes)} of ${formatSize(transfer.total)} · saving to Downloads/MyDesk",
-                        style = t.type.small,
-                        color = t.ink2,
-                    )
-                }
-            }
+            if (transfer != null) ReceivingCard(transfer, incomingRate, myself, pc)
 
             if (outgoing != null && outgoing.targetId == peer.id && !outgoing.finished && outgoing.error == null) {
-                MdCard(spacing = 12.dp) {
-                    SectionLabel(outgoing.current?.let { "Sending ${it.name}" } ?: "Sending to ${peer.name}")
-                    LinkRenderer(
-                        LinkState.Transfer(outgoing.progress, LinkEnd.End, "${outgoing.done + 1} of ${outgoing.total}"),
-                        start = myself,
-                        end = pc,
-                    )
-                }
+                SendingCard(outgoing, connecting = false, myself = myself, target = pc)
             }
 
             if (log.isNotEmpty()) {
@@ -214,6 +199,47 @@ fun SessionScreen(
                 leading = { Box(Modifier.size(12.dp).clip(RoundedCornerShape(3.dp)).background(t.onStop)) },
             )
         }
+    }
+}
+
+/** A file arriving from the PC: the link fills toward this phone, with size, speed and time left. */
+@Composable
+fun ReceivingCard(transfer: CoreEvent.FileProgress, rate: Rate?, myself: DeviceIdentity, from: DeviceIdentity) {
+    val t = MyDeskTheme.tokens
+    MdCard(spacing = 12.dp) {
+        SectionLabel("Receiving ${transfer.name}")
+        val p = if (transfer.total > 0) (transfer.bytes.toFloat() / transfer.total).coerceIn(0f, 1f) else 0f
+        LinkRenderer(LinkState.Transfer(p, LinkEnd.Start), start = myself, end = from)
+        Column(Modifier.semantics(mergeDescendants = true) { }) {
+            Text(TransferText.progress(transfer.bytes, transfer.total, rate), style = t.type.small, color = t.ink)
+            Text("Saving to Downloads/MyDesk", style = t.type.small, color = t.ink2)
+        }
+    }
+}
+
+/** Files on their way to [target]: "Sending" from the tap on, then size, speed and time left. */
+@Composable
+fun SendingCard(batch: OutgoingBatch, connecting: Boolean, myself: DeviceIdentity, target: DeviceIdentity) {
+    val t = MyDeskTheme.tokens
+    MdCard(spacing = 12.dp) {
+        SectionLabel(batch.current?.let { "Sending ${it.name}" } ?: "Sending to ${batch.targetName}")
+        LinkRenderer(
+            LinkState.Transfer(batch.progress, LinkEnd.End, "${(batch.done + 1).coerceAtMost(batch.total)} of ${batch.total}"),
+            start = myself,
+            end = target,
+        )
+        Text(outgoingStatus(batch, connecting), style = t.type.small, color = t.ink2)
+    }
+}
+
+/** "Opening the files…", "Waiting for Office PC to accept", or "12 MB of 1.20 GB · 8.4 MB/s · 2 min left". */
+fun outgoingStatus(batch: OutgoingBatch, connecting: Boolean): String {
+    val cur = batch.current
+    return when {
+        batch.preparing -> "Opening the files…"
+        connecting -> "Connecting to ${batch.targetName}…"
+        cur != null -> TransferText.progress(cur.bytes, cur.total, batch.rate)
+        else -> "Waiting for ${batch.targetName} to accept"
     }
 }
 

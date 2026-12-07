@@ -32,8 +32,24 @@ fn cert_and_key(identity: &Identity) -> crate::Result<(CertificateDer<'static>, 
     Ok((CertificateDer::from(cert), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key))))
 }
 
+/// Flow-control window per stream: how far a sender may get ahead of the
+/// receiving app on one stream. quinn's default (1.25 MB) caps one stream at
+/// 1.25 MB per round trip, about 12 MB/s at a 100 ms Wi-Fi RTT under load;
+/// 16 MB allows LAN speeds even with a bloated Wi-Fi queue.
+pub(crate) const STREAM_WINDOW: u64 = 16 << 20;
+/// Flow-control window for the whole connection: the file stream's window
+/// plus room for video frames, so a file never blocks frames at the receiver.
+const CONN_WINDOW: u64 = 48 << 20;
+/// Bytes the sender may hold unacknowledged across all streams. Must stay
+/// well above `STREAM_WINDOW`: if file data could fill it, `send_frame`
+/// would block behind the file however high the frame's priority.
+const SEND_WINDOW: u64 = 64 << 20;
+
 fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
+    t.stream_receive_window(quinn::VarInt::from_u64(STREAM_WINDOW).expect("window in range"));
+    t.receive_window(quinn::VarInt::from_u64(CONN_WINDOW).expect("window in range"));
+    t.send_window(SEND_WINDOW);
     t.keep_alive_interval(Some(KEEPALIVE));
     t.max_idle_timeout(Some(quinn::IdleTimeout::try_from(IDLE_TIMEOUT).expect("idle timeout in range")));
     t.max_concurrent_uni_streams(256u32.into());

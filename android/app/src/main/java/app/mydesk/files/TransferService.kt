@@ -15,6 +15,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import app.mydesk.Notifications
 import app.mydesk.core.MyDeskCore
+import app.mydesk.core.TransferSummary
 
 /**
  * Keeps file transfers alive: a foreground service (type dataSync) with a
@@ -23,9 +24,13 @@ import app.mydesk.core.MyDeskCore
  * screen-sharing session dies when the app goes to the background (cached
  * app freezer, Doze) or the screen turns off.
  *
- * Started from user actions only (Save, Send), while the app is visible, as
- * Android 12+ requires; MyDeskCore calls [refresh] on every change and the
- * service stops itself when nothing is left. Main thread.
+ * Started when a transfer starts (Save, Send, or an automatically accepted
+ * file); MyDeskCore calls [refresh] on every change and the service stops
+ * itself when nothing is left. Android 12+ refuses a foreground start from
+ * the background unless an exemption applies (a notification action, the
+ * bound accessibility service, no battery optimisation); then the same
+ * progress is posted as a plain notification instead, so it still shows.
+ * Main thread.
  */
 class TransferService : Service() {
 
@@ -41,6 +46,8 @@ class TransferService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         starting = false
+        fallback = false
+        fallbackHandler.removeCallbacks(fallbackTask)
         // startForegroundService() obliges us to call startForeground(), even if
         // the transfer has already ended.
         val summary = MyDeskCore.transferSummary()
@@ -57,6 +64,7 @@ class TransferService : Service() {
             // transfer still runs, only less protected.
             Log.w(TAG, "could not start the transfer service in the foreground", e)
             stopSelf()
+            useFallback(this)
             return START_NOT_STICKY
         }
         instance = this
@@ -154,7 +162,15 @@ class TransferService : Service() {
         private var starting = false
         private var startingAt = 0L
 
-        /** A transfer started (user action, app visible): make sure the service runs. */
+        /** The service could not run: progress goes to a plain notification. */
+        private var fallback = false
+        private var fallbackCtx: Context? = null
+        private var fallbackAt = 0L
+        private var fallbackShown: TransferSummary? = null
+        private val fallbackHandler = Handler(Looper.getMainLooper())
+        private val fallbackTask = Runnable { postFallback(force = true) }
+
+        /** A transfer started: make sure the service runs (or the fallback notification shows). */
         fun start(ctx: Context) {
             if (instance != null) {
                 refresh()
@@ -169,13 +185,47 @@ class TransferService : Service() {
             } catch (e: RuntimeException) {
                 // ForegroundServiceStartNotAllowedException (an IllegalStateException) on 12+.
                 Log.w(TAG, "could not start the transfer service", e)
+                useFallback(ctx)
             }
         }
 
         /** Transfers changed: update the notification, or stop when none is left. */
         fun refresh() {
-            val s = instance ?: return
-            if (!MyDeskCore.hasActiveTransfers()) s.stopNow() else s.postProgress(force = false)
+            val s = instance
+            if (s != null) {
+                if (!MyDeskCore.hasActiveTransfers()) s.stopNow() else s.postProgress(force = false)
+            } else if (fallback) {
+                postFallback(force = false)
+            }
+        }
+
+        private fun useFallback(ctx: Context) {
+            fallback = true
+            fallbackCtx = ctx.applicationContext
+            postFallback(force = true)
+        }
+
+        /** The plain progress notification: at most one update a second, removed when done. */
+        private fun postFallback(force: Boolean) {
+            val ctx = fallbackCtx ?: return
+            val summary = if (MyDeskCore.hasActiveTransfers()) MyDeskCore.transferSummary() else null
+            if (summary == null) {
+                fallback = false
+                fallbackShown = null
+                fallbackHandler.removeCallbacks(fallbackTask)
+                Notifications.cancelTransfer(ctx)
+                return
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (!force && now - fallbackAt < UPDATE_MS) {
+                fallbackHandler.removeCallbacks(fallbackTask)
+                fallbackHandler.postDelayed(fallbackTask, UPDATE_MS - (now - fallbackAt))
+                return
+            }
+            if (summary == fallbackShown) return
+            fallbackShown = summary
+            fallbackAt = now
+            Notifications.postTransfer(ctx, summary)
         }
     }
 }

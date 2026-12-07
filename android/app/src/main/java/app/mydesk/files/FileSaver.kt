@@ -8,17 +8,22 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
-import app.mydesk.core.MyDeskCore
 import java.io.File
 import java.io.IOException
 
+/** A file opened for sending: a detached descriptor the core takes over, its name and size (-1 = unknown). */
+class OpenedFile(val fd: Int, val name: String, val size: Long)
+
 object FileSaver {
+    private const val TAG = "FileSaver"
     private const val SUBDIR = "MyDesk"
     private const val COPY_BUFFER = 1 shl 20
 
@@ -91,19 +96,10 @@ object FileSaver {
         return f == d || f.startsWith(d + File.separator)
     }
 
-    /** True for copies [importUris] made (safe to delete once sent). */
-    fun isCacheCopy(ctx: Context, path: String): Boolean = isUnder(File(path), File(ctx.cacheDir, "outgoing"))
-
-    /** Deletes copies made by [importUris] and their folders. Background thread. */
-    fun deleteCopies(ctx: Context, paths: List<String>) {
-        paths.filter { isCacheCopy(ctx, it) }.forEach { p ->
-            val f = File(p)
-            f.delete()
-            f.parentFile?.delete()
-        }
-    }
-
-    /** At process start nothing is in flight: clear what a killed process left. Background thread. */
+    /**
+     * At process start nothing is in flight: clear what a killed process left
+     * ("outgoing" holds copies made by versions before fd sending). Background thread.
+     */
     fun clearCacheLeftovers(ctx: Context) {
         File(ctx.cacheDir, "outgoing").deleteRecursively()
         File(ctx.cacheDir, "incoming").deleteRecursively()
@@ -191,49 +187,63 @@ object FileSaver {
     }
 
     /**
-     * Copies content URIs (share sheet, document picker) into the cache so the
-     * core can read them by path. Returns absolute paths. Background thread.
+     * Opens a content URI (share sheet, document picker) for sending, without
+     * copying it: the descriptor is detached and handed to the core, which
+     * reads it and closes it. Name and size come from OpenableColumns (size
+     * -1 when unknown). Null if it can't be opened. Background thread: a
+     * provider may block (a cloud file being fetched).
      */
-    fun importUris(ctx: Context, uris: List<Uri>): List<String> {
-        val root = File(ctx.cacheDir, "outgoing").apply { mkdirs() }
-        return uris.mapNotNull { uri ->
-            val name = sanitize(displayName(ctx, uri) ?: "shared-file")
-            val size = sizeOf(ctx, uri)
-            if (size != null && size + SPACE_MARGIN > freeBytes(root)) {
-                MyDeskCore.say("Not enough free space to prepare $name for sending")
-                return@mapNotNull null
-            }
-            val dir = File(root, System.nanoTime().toString())
-            try {
-                dir.mkdirs()
-                val dest = File(dir, name)
-                val input = ctx.contentResolver.openInputStream(uri) ?: return@mapNotNull null
-                input.use { i -> dest.outputStream().use { i.copyTo(it, COPY_BUFFER) } }
-                dest.absolutePath
-            } catch (e: Exception) {
-                // No half-copied file left behind (a full disk, a revoked URI).
-                dir.deleteRecursively()
-                MyDeskCore.say("Could not read $name")
-                null
-            }
+    fun openForSending(ctx: Context, uri: Uri): OpenedFile? {
+        val name = sanitize(displayName(ctx, uri) ?: "shared-file")
+        val pfd: ParcelFileDescriptor = try {
+            ctx.contentResolver.openFileDescriptor(uri, "r")
+        } catch (e: Exception) {
+            // FileNotFoundException, SecurityException (grant gone), provider crash.
+            Log.w(TAG, "cannot open $uri", e)
+            null
+        } ?: return null
+        val size = sizeOf(ctx, uri) ?: pfd.statSize.takeIf { it >= 0 } ?: -1L
+        return OpenedFile(pfd.detachFd(), name, size)
+    }
+
+    /**
+     * Shared plain text (no stream) becomes a small .txt file: written to the
+     * cache, opened, then deleted at once (the open descriptor still reads
+     * it), so nothing is left to clean up. Background thread.
+     */
+    fun openText(ctx: Context, text: String): OpenedFile? {
+        var f: File? = null
+        return try {
+            val tmp = File.createTempFile("shared-text", ".txt", ctx.cacheDir)
+            f = tmp
+            tmp.writeText(text)
+            val size = tmp.length()
+            val pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
+            OpenedFile(pfd.detachFd(), "shared-text.txt", size)
+        } catch (e: IOException) {
+            Log.w(TAG, "cannot prepare shared text", e)
+            null
+        } finally {
+            f?.delete()
+        }
+    }
+
+    /** Closes a detached descriptor that was never handed to the core. */
+    fun closeFd(fd: Int) {
+        try {
+            ParcelFileDescriptor.adoptFd(fd).close()
+        } catch (e: IOException) {
+            Log.w(TAG, "close fd failed", e)
         }
     }
 
     /** The size of a content URI (OpenableColumns.SIZE), or null. */
-    private fun sizeOf(ctx: Context, uri: Uri): Long? = try {
+    fun sizeOf(ctx: Context, uri: Uri): Long? = try {
         ctx.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
-            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
+            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0).takeIf { it >= 0 } else null
         }
     } catch (e: Exception) {
         null
-    }
-
-    /** Shared plain text (no stream) becomes a small .txt file. */
-    fun importText(ctx: Context, text: String): String {
-        val dir = File(File(ctx.cacheDir, "outgoing"), System.nanoTime().toString()).apply { mkdirs() }
-        val f = File(dir, "shared-text.txt")
-        f.writeText(text)
-        return f.absolutePath
     }
 
     /** The name of a content URI (OpenableColumns.DISPLAY_NAME), or null. */

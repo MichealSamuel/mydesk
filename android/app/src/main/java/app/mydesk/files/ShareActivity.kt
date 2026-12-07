@@ -17,9 +17,10 @@ import app.mydesk.ui.MyDeskTheme
 
 /**
  * Share sheet target "Send to PC with MyDesk". Shows the Send sheet over the
- * app that shared: pick a device, Send, watch the file travel. The content is
- * copied into the cache on Send, while this activity still holds the URI
- * grants; the core then sends it even if the sheet is closed.
+ * app that shared: pick a device, Send, watch the file travel. The files are
+ * opened on Send, while this activity still holds the URI grants, and their
+ * descriptors go to the core, which streams them (no copy) even if the
+ * sheet is closed.
  */
 class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {

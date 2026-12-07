@@ -567,6 +567,10 @@ fn files_panel(ui: &mut egui::Ui, t: &Theme, peer: &str, peer_av: Avatar, me: Av
             transfer_row(ui, t, tr, peer, peer_av, me, reduce);
         }
     });
+    if transfers.iter().any(|tr| matches!(tr.state, TransferState::Running)) {
+        // Speed, time left and the stall timer move without new events.
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    }
 
     // Gesture mode promo pinned to the bottom.
     let panel = ui.max_rect();
@@ -582,7 +586,7 @@ fn files_panel(ui: &mut egui::Ui, t: &Theme, peer: &str, peer_av: Avatar, me: Av
     p.galley(inner.min + vec2(32.0, h + 2.0), g, t.ink2);
 }
 
-fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &str, peer_av: Avatar, me: Avatar, reduce: bool) {
+pub(super) fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &str, peer_av: Avatar, me: Avatar, reduce: bool) {
     let incoming = matches!(tr.xfer, XferId::In(_));
     let (from, to) = if incoming { (peer_av, me) } else { (me, peer_av) };
     let boxed = t.section_cards;
@@ -614,7 +618,8 @@ fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &str, peer_av
                 let h = 22.0;
                 let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
                 let p = ui.painter();
-                let pct = t.ty.mono_small.weight(600).galley(ui.ctx(), &format!("{:.0}%", f * 100.0), t.accent_ink, None);
+                let pct_text = if tr.accepted { format!("{:.0}%", f * 100.0) } else { String::new() };
+                let pct = t.ty.mono_small.weight(600).galley(ui.ctx(), &pct_text, t.accent_ink, None);
                 let pct_w = 38.0;
                 let a = Rect::from_min_size(row.min, Vec2::splat(h));
                 let b = Rect::from_min_size(pos2(row.right() - pct_w - h, row.top()), Vec2::splat(h));
@@ -624,15 +629,9 @@ fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &str, peer_av
                 let ground = if boxed { t.raised } else { t.surface };
                 sig::link(p, lr, t, &Link::new(LinkState::Transfer(f), Some(from.color), Some(to.color), ground).reduce_motion(reduce));
                 p.galley(pos2(row.right() - pct.size().x, row.center().y - pct.size().y / 2.0), pct, t.accent_ink);
-                let secs = tr.started.elapsed().as_secs_f64();
-                let eta = if tr.done > 0 && secs > 0.5 {
-                    let rate = tr.done as f64 / secs;
-                    format!(" · {:.0} s left", (tr.total.saturating_sub(tr.done) as f64 / rate).ceil())
-                } else {
-                    String::new()
-                };
-                let way = if incoming { format!("From {peer} · saving to Downloads") } else { format!("To {peer}") };
-                ui.label(t.ty.small.rich(&format!("{way}{eta}"), t.ink2));
+                let now = std::time::Instant::now();
+                let color = if tr.stalled_for(now).is_some() { t.stop_text } else { t.ink2 };
+                ui.label(t.ty.small.rich(&tr.status(peer, now), color));
             });
             if !boxed {
                 widgets::rule(ui, t);

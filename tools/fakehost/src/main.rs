@@ -46,6 +46,9 @@ struct Cli {
     fps: u32,
     #[arg(long, default_value_t = 2500)]
     bitrate_kbps: u32,
+    /// Don't stream the screen (tests file transfers on their own).
+    #[arg(long)]
+    no_video: bool,
     /// Where accepted files are written.
     #[arg(long, default_value_os_t = std::env::temp_dir().join("mydesk-fakehost-downloads"))]
     download_dir: PathBuf,
@@ -78,6 +81,9 @@ struct Cli {
     loss_pct: f64,
     #[arg(long, default_value_t = 1)]
     loss_seed: u64,
+    /// Also print `INPUT_AT <unix µs> <event>` for every input (latency tests).
+    #[arg(long)]
+    log_input_times: bool,
 }
 
 #[derive(Default)]
@@ -92,10 +98,26 @@ struct Counters {
 }
 
 fn sha256_file(path: &Path) -> (u64, String) {
-    match std::fs::read(path) {
-        Ok(d) => (d.len() as u64, Sha256::digest(&d).iter().map(|b| format!("{b:02x}")).collect()),
-        Err(_) => (0, String::new()),
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else { return (0, String::new()) };
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                h.update(&buf[..n]);
+                total += n as u64;
+            }
+            Err(_) => return (0, String::new()),
+        }
     }
+    (total, h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn unix_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
 }
 
 fn out(line: impl AsRef<str>) {
@@ -160,11 +182,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
     // Input log.
     {
-        let (s, c) = (session.clone(), counters.clone());
+        let (s, c, times) = (session.clone(), counters.clone(), cli.log_input_times);
         tokio::spawn(async move {
             while let Ok(ev) = s.recv_input().await {
+                let at = unix_us();
                 c.inputs.fetch_add(1, Ordering::Relaxed);
                 out(format!("INPUT {ev:?}"));
+                if times {
+                    out(format!("INPUT_AT {at} {ev:?}"));
+                }
             }
         });
     }
@@ -232,15 +258,24 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         rotation: 0,
                     })
                     .await?;
-                spawn_encoder(&cli, session.clone(), stop.clone(), want_keyframe.clone(), counters.clone());
+                if !cli.no_video {
+                    spawn_encoder(&cli, session.clone(), stop.clone(), want_keyframe.clone(), counters.clone());
+                }
                 if let Some(path) = cli.send_file.clone() {
                     let (s, sent, kbps, delay) = (session.clone(), sent.clone(), cli.throttle_kbps, cli.send_file_delay_ms);
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                         let throttle = throttle(kbps);
-                        match s.send_file(&path, &throttle).await {
+                        let accepted = std::sync::Mutex::new(None::<Instant>);
+                        let progress = |done: u64| {
+                            accepted.lock().unwrap().get_or_insert_with(Instant::now);
+                            throttle(done);
+                        };
+                        match s.send_file(&path, &progress).await {
                             Ok(()) => {
+                                let secs = accepted.lock().unwrap().map_or(0.0, |t| t.elapsed().as_secs_f64());
                                 let (bytes, sha) = sha256_file(&path);
+                                eprintln!("sent {bytes} bytes in {secs:.2} s ({:.1} MB/s)", bytes as f64 / 1e6 / secs.max(1e-9));
                                 out(format!("FILE_SENT {} {bytes} {sha}", path.display()));
                                 sent.lock().unwrap().push(serde_json::json!({"path": path, "bytes": bytes, "sha256": sha}));
                             }

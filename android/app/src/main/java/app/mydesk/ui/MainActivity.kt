@@ -123,6 +123,8 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     val trusted by MyDeskCore.trusted.collectAsState()
     val offers by MyDeskCore.fileOffers.collectAsState()
     val transfer by MyDeskCore.transfer.collectAsState()
+    val incomingRate by MyDeskCore.incomingRate.collectAsState()
+    val autoAccept by AppSettings.autoAcceptFiles.collectAsState()
     val sessionLog by MyDeskCore.sessionLog.collectAsState()
 
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
@@ -172,15 +174,9 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
         if (ok) next?.invoke() else MyDeskCore.say("MyDesk can't reach your PC without local network access")
     }
     val storageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    // The files are opened and streamed as they are (no copy); the "Sending" card shows at once.
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isNotEmpty()) {
-            val app = activity.applicationContext
-            MyDeskCore.say(if (uris.size == 1) "Getting the file ready to send…" else "Getting ${uris.size} files ready to send…")
-            Thread({
-                val paths = FileSaver.importUris(app, uris)
-                activity.runOnUiThread { MyDeskCore.sendFiles(paths) }
-            }, "mydesk-pick").start()
-        }
+        if (uris.isNotEmpty()) MyDeskCore.sendUris(uris)
     }
     val projectionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val data = result.data
@@ -273,6 +269,8 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                         deviceColor = deviceColor,
                         fingerprint = fingerprint,
                         setup = setup,
+                        autoAcceptFiles = autoAccept,
+                        onAutoAcceptFiles = { AppSettings.setAutoAcceptFiles(it) },
                         onTheme = { AppSettings.setTheme(it) },
                         onColor = { MyDeskCore.setDeviceColor(it) },
                         onRename = { MyDeskCore.setDeviceName(it) },
@@ -295,6 +293,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                         controlServiceOn = setup.controlOn,
                         offers = offers,
                         transfer = transfer,
+                        incomingRate = incomingRate,
                         outgoing = outgoing,
                         log = sessionLog,
                         onViewOnly = { MyDeskCore.switchToViewOnly() },
@@ -323,6 +322,8 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                             connection = c,
                             trusted = trusted,
                             outgoing = outgoing,
+                            transfer = transfer,
+                            incomingRate = incomingRate,
                             offers = offers,
                             onAcceptFile = ::acceptFile,
                             onRejectFile = { MyDeskCore.rejectFile(it) },

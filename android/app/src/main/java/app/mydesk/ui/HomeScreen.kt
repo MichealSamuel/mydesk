@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import app.mydesk.core.Connection
 import app.mydesk.core.CoreEvent
 import app.mydesk.core.OutgoingBatch
+import app.mydesk.core.Rate
 import app.mydesk.core.TrustedDevice
 
 /** This phone, as the renderers draw it. */
@@ -62,6 +63,8 @@ fun HomeScreen(
     connection: Connection,
     trusted: List<TrustedDevice>,
     outgoing: OutgoingBatch?,
+    transfer: CoreEvent.FileProgress?,
+    incomingRate: Rate?,
     offers: List<CoreEvent.FileOffer>,
     onAcceptFile: (CoreEvent.FileOffer) -> Unit,
     onRejectFile: (CoreEvent.FileOffer) -> Unit,
@@ -139,15 +142,16 @@ fun HomeScreen(
         offers.forEach { o ->
             IncomingFileCard(o, from?.name ?: "Your PC", from?.color, onAccept = { onAcceptFile(o) }, onDecline = { onRejectFile(o) })
         }
+        if (transfer != null) {
+            ReceivingCard(transfer, incomingRate, myself, DeviceIdentity(from?.name ?: "Your PC", from?.color, DeviceKind.Desktop))
+        }
         if (outgoing != null && !outgoing.finished && outgoing.error == null) {
-            MdCard(spacing = 12.dp) {
-                SectionLabel("Sending to ${outgoing.targetName}")
-                LinkRenderer(
-                    LinkState.Transfer(outgoing.progress, LinkEnd.End, "${outgoing.done + 1} of ${outgoing.total}"),
-                    start = myself,
-                    end = DeviceIdentity(outgoing.targetName, outgoing.targetColor, DeviceKind.Desktop),
-                )
-            }
+            SendingCard(
+                outgoing,
+                connecting = connection is Connection.Connecting,
+                myself = myself,
+                target = DeviceIdentity(outgoing.targetName, outgoing.targetColor, DeviceKind.Desktop),
+            )
         }
 
         // Your devices

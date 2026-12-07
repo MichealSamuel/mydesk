@@ -178,28 +178,101 @@ fn decode_component(s: &str) -> crate::Result<String> {
     Ok(percent_decode_str(s).decode_utf8().context("not valid UTF-8")?.into_owned())
 }
 
+/// How likely a local interface is to reach a phone on the same Wi-Fi, best
+/// first. Used to order (and trim) the addresses in the QR: the phone dials
+/// them all at once, but a short QR scans faster and a sensible order makes
+/// the logs and the "Connected via" line meaningful.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AddrRank {
+    /// Wi-Fi / WLAN adapters.
+    Wireless,
+    /// Ethernet and anything we can't classify.
+    Wired,
+    /// VPNs and tunnels (Tailscale, WireGuard, ZeroTier, OpenVPN, ...): the
+    /// phone is rarely on the same one.
+    Vpn,
+    /// Host-only and container networks (VirtualBox, VMware, Hyper-V's
+    /// Default Switch, WSL, Docker, libvirt) and IPv4 link-local: a phone can
+    /// never reach these. Left out when anything better exists.
+    Virtual,
+}
+
+/// Rank an interface by its name (Windows "friendly" name such as `Wi-Fi`,
+/// `vEthernet (WSL)` or `VirtualBox Host-Only Network`; Unix names such as
+/// `wlan0`, `docker0`, `tailscale0`) and address. Names can be renamed by the
+/// user, so well-known default subnets count too.
+pub fn rank_interface(name: &str, ip: IpAddr, point_to_point: bool) -> AddrRank {
+    let n = name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
+    let starts = |words: &[&str]| words.iter().any(|w| n.starts_with(w));
+    let virtual_net = match ip {
+        // VirtualBox host-only default; Docker's default bridge; APIPA link-local.
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            (o[0] == 192 && o[1] == 168 && o[2] == 56) || (o[0] == 172 && o[1] == 17) || v4.is_link_local()
+        }
+        IpAddr::V6(_) => false,
+    };
+    if virtual_net
+        || has(&["virtualbox", "vbox", "vmware", "vmnet", "hyper-v", "default switch", "wsl", "docker", "podman", "virbr", "lxc", "lxd", "cni", "flannel", "kube", "host-only"])
+        || starts(&["veth", "br-", "vnic", "vboxnet"])
+    {
+        return AddrRank::Virtual;
+    }
+    // CGNAT range, used by Tailscale.
+    let cgnat = matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]));
+    if point_to_point
+        || cgnat
+        || has(&["tailscale", "zerotier", "wireguard", "openvpn", "vpn", "nordlynx", "tunnel", "tap-windows", "wintun", "anyconnect", "fortinet", "globalprotect", "cloudflare warp"])
+        || starts(&["tun", "tap", "utun", "wg", "ppp", "ipsec", "zt"])
+    {
+        return AddrRank::Vpn;
+    }
+    if has(&["wi-fi", "wifi", "wlan", "wireless", "802.11", "airport"]) || starts(&["wl"]) {
+        return AddrRank::Wireless;
+    }
+    AddrRank::Wired
+}
+
+/// Order candidate addresses best first (stable within a rank, IPv4 before
+/// IPv6) and drop [`AddrRank::Virtual`] ones when anything else is left.
+pub fn order_addresses(mut addrs: Vec<(AddrRank, SocketAddr)>) -> Vec<SocketAddr> {
+    addrs.sort_by_key(|(rank, a)| (*rank, a.is_ipv6()));
+    if addrs.iter().any(|(r, _)| *r != AddrRank::Virtual) {
+        addrs.retain(|(r, _)| *r != AddrRank::Virtual);
+    }
+    let mut seen = std::collections::HashSet::new();
+    addrs.into_iter().map(|(_, a)| a).filter(|a| seen.insert(*a)).collect()
+}
+
 /// Non-loopback IPv4 (and link-local-free IPv6) addresses of this machine,
-/// each with `port`, for putting in the QR. Best effort; may be empty.
+/// each with `port`, for putting in the QR: real Wi-Fi and Ethernet first,
+/// VPNs after them, and virtual adapters (VirtualBox, Hyper-V, WSL, Docker)
+/// only if there is nothing else. Best effort; may be empty.
 pub fn local_addresses(port: u16) -> Vec<SocketAddr> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else { return Vec::new() };
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
+    let mut out = Vec::new();
     for iface in ifaces {
-        if iface.is_loopback() {
+        if iface.is_loopback()
+            || matches!(
+                iface.oper_status,
+                if_addrs::IfOperStatus::Down | if_addrs::IfOperStatus::NotPresent | if_addrs::IfOperStatus::LowerLayerDown
+            )
+        {
             continue;
         }
-        match iface.ip() {
-            IpAddr::V4(ip) if !ip.is_unspecified() => v4.push(SocketAddr::new(IpAddr::V4(ip), port)),
-            IpAddr::V6(ip) if !ip.is_unspecified() && !iface.is_link_local() && !ip.is_multicast() => {
-                v6.push(SocketAddr::new(IpAddr::V6(ip), port))
-            }
-            _ => {}
+        let ip = iface.ip();
+        let usable = match ip {
+            IpAddr::V4(v4) => !v4.is_unspecified(),
+            IpAddr::V6(v6) => !v6.is_unspecified() && !iface.is_link_local() && !v6.is_multicast(),
+        };
+        if usable {
+            let rank = rank_interface(&iface.name, ip, iface.is_p2p());
+            tracing::debug!(name = %iface.name, %ip, ?rank, "local address");
+            out.push((rank, SocketAddr::new(ip, port)));
         }
     }
-    let mut out: Vec<SocketAddr> = v4.into_iter().chain(v6).collect();
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|a| seen.insert(*a));
-    out
+    order_addresses(out)
 }
 
 #[cfg(test)]
@@ -276,6 +349,60 @@ mod tests {
         assert!(!verify_pairing_proof(&[0; 16], &[2; 32], &j, &l, &p));
         assert!(!verify_pairing_proof(&[1; 16], &[3; 32], &j, &l, &p));
         assert!(!verify_pairing_proof(&[1; 16], &[2; 32], &l, &j, &p));
+    }
+
+    #[test]
+    fn interfaces_are_ranked() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        use AddrRank::*;
+        // Windows friendly names.
+        assert_eq!(rank_interface("Wi-Fi", ip("192.168.43.20"), false), Wireless);
+        assert_eq!(rank_interface("Ethernet", ip("10.0.0.5"), false), Wired);
+        assert_eq!(rank_interface("VirtualBox Host-Only Network", ip("192.168.99.1"), false), Virtual);
+        // Renamed VirtualBox adapter: the default subnet gives it away.
+        assert_eq!(rank_interface("Ethernet 2", ip("192.168.56.1"), false), Virtual);
+        assert_eq!(rank_interface("vEthernet (WSL)", ip("172.29.16.1"), false), Virtual);
+        assert_eq!(rank_interface("vEthernet (Default Switch)", ip("172.20.96.1"), false), Virtual);
+        assert_eq!(rank_interface("VMware Network Adapter VMnet8", ip("192.168.150.1"), false), Virtual);
+        assert_eq!(rank_interface("Tailscale", ip("100.101.1.2"), false), Vpn);
+        assert_eq!(rank_interface("Ethernet 3", ip("100.64.0.7"), false), Vpn);
+        assert_eq!(rank_interface("OpenVPN Data Channel Offload", ip("10.8.0.2"), false), Vpn);
+        assert_eq!(rank_interface("Local Area Connection", ip("10.1.2.3"), true), Vpn);
+        assert_eq!(rank_interface("Ethernet", ip("169.254.10.1"), false), Virtual);
+        // Unix names.
+        assert_eq!(rank_interface("wlp2s0", ip("192.168.1.30"), false), Wireless);
+        assert_eq!(rank_interface("wlan0", ip("10.42.0.1"), false), Wireless);
+        assert_eq!(rank_interface("en0", ip("192.168.1.31"), false), Wired);
+        assert_eq!(rank_interface("eth0", ip("192.168.1.32"), false), Wired);
+        assert_eq!(rank_interface("docker0", ip("172.18.0.1"), false), Virtual);
+        assert_eq!(rank_interface("br-3f2a", ip("172.19.0.1"), false), Virtual);
+        assert_eq!(rank_interface("vboxnet0", ip("192.168.57.1"), false), Virtual);
+        assert_eq!(rank_interface("tailscale0", ip("100.70.1.1"), true), Vpn);
+        assert_eq!(rank_interface("wg0", ip("10.6.0.2"), false), Vpn);
+        assert_eq!(rank_interface("utun3", ip("fd7a:115c:a1e0::1"), false), Vpn);
+    }
+
+    #[test]
+    fn founders_pc_lists_the_hotspot_address_first() {
+        use AddrRank::*;
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        // As if_addrs reported them on the founder's PC: VirtualBox first.
+        let found = vec![
+            (rank_interface("VirtualBox Host-Only Network", "192.168.56.1".parse().unwrap(), false), a("192.168.56.1:47100")),
+            (rank_interface("vEthernet (WSL)", "172.29.16.1".parse().unwrap(), false), a("172.29.16.1:47100")),
+            (rank_interface("Tailscale", "100.90.1.1".parse().unwrap(), false), a("100.90.1.1:47100")),
+            (rank_interface("Ethernet", "10.0.0.9".parse().unwrap(), false), a("10.0.0.9:47100")),
+            (rank_interface("Wi-Fi", "[2001:db8::5]:47100".parse::<SocketAddr>().unwrap().ip(), false), a("[2001:db8::5]:47100")),
+            (rank_interface("Wi-Fi", "10.137.88.47".parse().unwrap(), false), a("10.137.88.47:47100")),
+        ];
+        assert_eq!(
+            order_addresses(found),
+            vec![a("10.137.88.47:47100"), a("[2001:db8::5]:47100"), a("10.0.0.9:47100"), a("100.90.1.1:47100")]
+        );
+        // Only virtual adapters (no Wi-Fi yet): keep them rather than offer nothing.
+        let only = vec![(Virtual, a("192.168.56.1:47100")), (Virtual, a("192.168.56.1:47100"))];
+        assert_eq!(order_addresses(only), vec![a("192.168.56.1:47100")]);
+        assert_eq!(order_addresses(vec![(Wired, a("10.0.0.9:1")), (Wireless, a("10.0.0.8:1"))])[0], a("10.0.0.8:1"));
     }
 
     #[test]

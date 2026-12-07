@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -67,6 +68,8 @@ fun SettingsScreen(
     deviceColor: Int,
     fingerprint: String,
     setup: SetupState,
+    autoAcceptFiles: Boolean,
+    onAutoAcceptFiles: (Boolean) -> Unit,
     onTheme: (ThemeChoice) -> Unit,
     onColor: (Int) -> Unit,
     onRename: (String) -> Unit,
@@ -153,6 +156,38 @@ fun SettingsScreen(
                     fontSize = 14,
                 )
             }
+        }
+
+        // Files
+        SectionLabel("Files", Modifier.padding(top = 10.dp))
+        MdCard(radius = t.shapes.listCard, padding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), spacing = 0.dp) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 64.dp)
+                    .toggleable(value = autoAcceptFiles, role = Role.Switch, onValueChange = onAutoAcceptFiles)
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Automatically accept files from your devices", style = t.type.bodyStrong, color = t.ink)
+                    Text(
+                        if (autoAcceptFiles) {
+                            "Files from paired devices go straight to Downloads/MyDesk, if there is room."
+                        } else {
+                            "You choose Save or Decline for each file, in a notification and here."
+                        },
+                        style = t.type.caption,
+                        color = t.ink2,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+                SwitchMark(autoAcceptFiles)
+            }
+        }
+        if (!autoAcceptFiles && !setup.notificationsOk) {
+            CautionNote("Notifications are off, so you will only see incoming files when MyDesk is open.")
         }
 
         // Setup

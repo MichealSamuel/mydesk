@@ -28,7 +28,15 @@ pub struct HeadlessArgs {
     pub download_dir: Option<PathBuf>,
     pub expect_files: usize,
     pub timeout: Duration,
+    /// Send an input probe this often (0 = off), for latency measurements:
+    /// even probes are pointer moves `Pointer { x: k, y: PROBE_Y }` (datagrams),
+    /// odd ones `Key { usage: PROBE_KEY }` presses / releases (reliable stream).
+    pub probe_input_ms: u64,
 }
+
+pub const PROBE_Y: u16 = 7;
+/// HID usage F13: harmless if a real host ever receives it.
+pub const PROBE_KEY: u16 = 0x68;
 
 #[derive(Serialize, Default)]
 struct FileSummary {
@@ -36,6 +44,9 @@ struct FileSummary {
     path: String,
     bytes: u64,
     sha256: String,
+    /// From the peer's accept (outgoing) or ours (incoming) to the end.
+    seconds: f64,
+    mb_per_s: f64,
 }
 
 #[derive(Serialize, Default)]
@@ -56,27 +67,49 @@ struct Summary {
     mean_frame_interval_ms: f64,
     /// Longest interval between two decoded pictures (the worst freeze).
     max_frame_gap_ms: f64,
+    /// Intervals between decoded pictures of 100 ms or more.
+    frame_gaps_over_100ms: u64,
     rtt_ms: f64,
     inputs_sent: u64,
     files_sent: Vec<FileSummary>,
     files_received: Vec<FileSummary>,
+    /// `[k, unix µs when sent]` for every input probe (see `--probe-input-ms`).
+    input_probes: Vec<(u32, u64)>,
     elapsed_s: f64,
 }
 
 pub fn sha256_file(path: &Path) -> anyhow::Result<(u64, String)> {
-    let data = std::fs::read(path)?;
-    let hex: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
-    Ok((data.len() as u64, hex))
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n_total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        n_total += n as u64;
+    }
+    Ok((n_total, h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
 }
 
-fn file_summary(path: &Path) -> FileSummary {
+fn file_summary(path: &Path, seconds: f64) -> FileSummary {
     let (bytes, sha256) = sha256_file(path).unwrap_or_default();
+    let mb_per_s = if seconds > 0.0 { bytes as f64 / 1e6 / seconds } else { 0.0 };
     FileSummary {
         name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         path: path.display().to_string(),
         bytes,
         sha256,
+        seconds,
+        mb_per_s,
     }
+}
+
+fn unix_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
 }
 
 /// The scripted input sent once video is flowing.
@@ -151,13 +184,20 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
             let _ = ev_tx.send(ev);
         }),
     );
+    let mut out_ids = Vec::new();
     for p in &args.send_files {
         anyhow::ensure!(p.is_file(), "--send-file {} is not a file", p.display());
-        active.send_file(p.clone());
+        out_ids.push(active.send_file(p.clone()));
     }
 
     let stats = active.video.stats.clone();
     let mut sends_pending = args.send_files.len();
+    // Transfer timing: from accept to done.
+    let mut began: std::collections::HashMap<XferId, Instant> = Default::default();
+    let mut sent_secs: Vec<(XferId, f64)> = Vec::new();
+    let out_paths: std::collections::HashMap<XferId, PathBuf> = out_ids.into_iter().zip(args.send_files.iter().cloned()).collect();
+    let mut probe = (args.probe_input_ms > 0).then(|| tokio::time::interval(Duration::from_millis(args.probe_input_ms)));
+    let mut probe_k: u32 = 0;
     let mut script_sent = false;
     let mut ended: Option<String> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -175,15 +215,25 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
                         eprintln!("accepting file {name} ({size} bytes)");
                         active.accept_file(id, &download_dir);
                     }
-                    SessionEvent::FileDone { xfer, result } => match (xfer, result) {
-                        (XferId::Out(_), Ok(_)) => sends_pending -= 1,
-                        (XferId::In(_), Ok(Some(path))) => {
-                            eprintln!("received {}", path.display());
-                            summary.files_received.push(file_summary(&path));
+                    SessionEvent::FileStarted { xfer: xfer @ XferId::In(_), .. } | SessionEvent::FileAccepted { xfer } => {
+                        began.insert(xfer, Instant::now());
+                    }
+                    SessionEvent::FileDone { xfer, result } => {
+                        let secs = began.get(&xfer).map_or(0.0, |t| t.elapsed().as_secs_f64());
+                        match (xfer, result) {
+                            (XferId::Out(_), Ok(_)) => {
+                                eprintln!("sent file {xfer:?} in {secs:.2} s");
+                                sent_secs.push((xfer, secs));
+                                sends_pending -= 1;
+                            }
+                            (XferId::In(_), Ok(Some(path))) => {
+                                eprintln!("received {} in {secs:.2} s", path.display());
+                                summary.files_received.push(file_summary(&path, secs));
+                            }
+                            (_, Err(e)) => anyhow::bail!("file transfer failed: {e}"),
+                            _ => {}
                         }
-                        (_, Err(e)) => anyhow::bail!("file transfer failed: {e}"),
-                        _ => {}
-                    },
+                    }
                     SessionEvent::Ended { reason } => {
                         ended = Some(reason);
                         break;
@@ -192,6 +242,16 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
                 }
             }
             _ = tick.tick() => {}
+            _ = async { probe.as_mut().unwrap().tick().await }, if probe.is_some() && script_sent => {
+                let ev = if probe_k.is_multiple_of(2) {
+                    Input::Pointer { x: (probe_k / 2 % u32::from(COORD_MAX)) as u16, y: PROBE_Y, buttons: 0 }
+                } else {
+                    Input::Key { usage: PROBE_KEY, down: probe_k % 4 == 1, mods: 0 }
+                };
+                summary.input_probes.push((probe_k, unix_us()));
+                active.send_input(ev);
+                probe_k += 1;
+            }
         }
         let decoded = stats.decoded.load(Ordering::Relaxed);
         if !script_sent && decoded > 0 {
@@ -218,9 +278,10 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
     summary.keyframe_requests = net.keyframes_requested;
     (summary.fps, summary.mean_frame_interval_ms) = stats.rates();
     summary.max_frame_gap_ms = stats.max_frame_gap_ms();
+    summary.frame_gaps_over_100ms = stats.slow_frame_gaps();
     summary.rtt_ms = session.rtt().as_secs_f64() * 1000.0;
     summary.inputs_sent = active.inputs_sent.load(Ordering::Relaxed);
-    summary.files_sent = args.send_files.iter().map(|p| file_summary(p)).collect();
+    summary.files_sent = sent_secs.iter().filter_map(|(x, secs)| out_paths.get(x).map(|p| file_summary(p, *secs))).collect();
     active.stop().await;
     // Let the Bye reach the peer before the process exits.
     tokio::time::sleep(Duration::from_millis(200)).await;

@@ -349,6 +349,36 @@ pub extern "system" fn Java_app_mydesk_core_NativeBridge_sendFile<'caller>(
     })
 }
 
+/// `external fun sendFileFd(handle: Long, fd: Int, name: String, size: Long)`:
+/// send from a detached `ParcelFileDescriptor` (see `Bridge::send_file_fd`).
+/// The descriptor is owned from the first line, so it is closed on every
+/// path, even with a bad handle or a null name. `size` <= 0 = unknown.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_mydesk_core_NativeBridge_sendFileFd<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    fd: jint,
+    name: JString<'caller>,
+    size: jlong,
+) {
+    #[cfg(unix)]
+    let file = bridge::owned_fd(fd);
+    with_bridge!(env, handle, "Send file", |e, b| {
+        #[cfg(unix)]
+        {
+            let file = file.ok_or_else(|| BridgeError(format!("invalid file descriptor {fd}")))?;
+            let name = jstr(e, &name)?;
+            Ok(b.send_open_file(file, &name, size)?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (b, &name, size);
+            Err(BridgeError(format!("file descriptors are not supported on this platform (fd {fd})")))
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_mydesk_core_NativeBridge_acceptFile<'caller>(
     mut env: EnvUnowned<'caller>,
