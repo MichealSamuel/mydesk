@@ -10,6 +10,18 @@ android {
     // Only used by AGP to strip the prebuilt .so files; CI installs the same NDK.
     ndkVersion = "28.2.13676358"
 
+    signingConfigs {
+        getByName("debug") {
+            // A fixed, shared key for TEST builds only (not a secret). Without it every
+            // CI run signs with a new random key and Android refuses to install the new
+            // APK over the old one. The release key must never be committed.
+            storeFile = file("mydesk-debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     defaultConfig {
         applicationId = "app.mydesk"
         minSdk = 26
@@ -18,8 +30,10 @@ android {
         // runtime flow is already written (LocalNetwork.kt) and switches on
         // automatically when this becomes 37 (also uncomment the manifest entry).
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        // CI builds count up with the GitHub run number so each APK is a newer version.
+        val ciRun = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull()
+        versionCode = ciRun ?: 1
+        versionName = "0.1." + (ciRun ?: 0)
     }
 
     buildTypes {
