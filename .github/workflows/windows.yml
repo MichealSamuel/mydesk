@@ -1,0 +1,32 @@
+name: Windows app
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "desktop/**"
+      - "tools/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build MyDesk for Windows
+        run: cargo build --release --locked -p mydesk-desktop -p mydesk-fakehost
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyDesk-Windows
+          path: |
+            target/release/mydesk.exe
+            target/release/mydesk-fakehost.exe
+          if-no-files-found: error
