@@ -139,15 +139,20 @@ in `app/src/main/res/font`:
 - **`ControlService`** ("MyDesk control") is an AccessibilityService.
   Its "is in control" overlay is described under Design system above.
   - Pointer coordinates (0..65535 over the frame) map to the real display size.
-  - A left press with no movement is a tap. If the press is held for 350 ms, a continued stroke starts (long press). Movement past the slop starts a drag. Drags use `StrokeDescription(..., willContinue = true)` and `continueStroke` (API 26), one segment per completed gesture.
+  - Pointer input is streamed and never waits for gesture callbacks. A left press dispatches a held stroke at once (`willContinue = true`); moves are coalesced into `continueStroke` segments of 16-50 ms that the system queues back to back (it schedules a continuation after the last queued event); the release ends the chain. So a click is a tap on release, a held press is a real long press (the app's own timeout), and a drag released while moving flings. Points are whole pixels so each segment starts exactly where the last ended. If the chain is cancelled (a finger touched the phone), a click still becomes a plain tap.
   - The wheel becomes a scroll swipe. Right click is Back and middle click is Home.
   - `System` actions use `performGlobalAction`. Lock needs API 28. Volume uses AudioManager.
-  - `Text` appends to the focused field with `ACTION_SET_TEXT`. Backspace, Enter (API 30+) and Esc are handled.
+  - Keyboard, API 33+: the service sets `flagInputMethodEditor` and uses its own `InputMethod` (`getInputMethod().currentInputConnection`): `commitText` for text, `sendKeyEvent` for Backspace, Delete, Tab, arrows, Home/End, Page Up/Down and Ctrl shortcuts, and `performEditorAction` for Enter in single-line fields. Esc is Back.
+  - Below API 33, or with no input connection, typed characters are coalesced and inserted at the cursor with `ACTION_SET_TEXT` on a refreshed node (cached nodes were stale, which lost characters); arrows use the movement-granularity actions, Ctrl+A/C/X/V the selection and clipboard actions.
+  - The wheel becomes a short swipe per batch of notches (about a tenth of the screen per notch, plus the touch slop), ending with a 60 ms still hold so lists don't fling. It never starts in the status bar or gesture navigation area.
   - While control is granted, it shows the red **"<PC> is in control [Stop]"** bar. It is a `TYPE_ACCESSIBILITY_OVERLAY` window, so no `SYSTEM_ALERT_WINDOW` permission is needed. When the service is off, the session screen draws the bar itself.
 - **Files:**
   - Incoming offers show as cards (Save to Downloads / Decline), plus a notification when the app is in the background.
-  - The core writes the file to the cache. `FileSaver` then moves it to `Downloads/MyDesk`, through MediaStore on API 29+ or the public Downloads folder on 26-28.
-  - The share target "Send to PC with MyDesk" (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`, any MIME type) opens the Send sheet; the "Send to PC" tile opens the document picker. Both copy content URIs into the cache, then call `sendFile`. If the chosen PC isn't connected, the app reconnects to it first.
+  - The core writes the file straight into `Download/MyDesk` by path on Android 11+ (any file type is allowed there without a permission; checked with a test file) and on 8-9 with the storage permission; it is then indexed with `MediaScannerConnection`. Android 10 (no path access) receives into the cache and `FileSaver` copies it through MediaStore (`IS_PENDING` 1, then 0). Free space is checked before accepting (the file size, twice on Android 10, plus 64 MB).
+  - `files/TransferService` (foreground service of type `dataSync`, with a partial wake lock and a Wi-Fi lock) runs while any file is received, saved or sent, with a silent progress notification (at most one update a second). It is started from the Save / Send taps, while the app is visible, and stops itself when nothing is left. On Android 15+ it stops on `onTimeout` (6 h a day for dataSync).
+  - Session screen: "Send files to PC" (document picker) and a hint about the Share menu. Home leaves the session running, with a slim "Connected to Office PC · Stop" banner that reopens it.
+  - The share target "Send to PC with MyDesk" (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`, any MIME type) opens the Send sheet; the "Send to PC" tile opens the document picker. Both copy content URIs into the cache (after a free space check), then call `sendFile`; the copies are deleted when the batch ends. If the chosen PC isn't connected, the app reconnects to it first. Both work during a session.
+- **Reconnect.** Connect on a paired PC retries with backoff (0.3 to 4 s) for about 10 s, showing "not answering yet, trying again" with Cancel. The bridge emits `Connected` before starting the session loops (so the PC's immediate `SessionRequest` can't arrive first), a new dial waits up to 1.5 s for the previous connection's `Bye`, and `stop` cancels a dial in flight.
   - "Online" means connected right now: Phase 0 has no presence probe. Paired PCs with a known address can be chosen (the app reconnects); PCs without one are listed but disabled.
 
 ## Permissions and why
@@ -158,6 +163,7 @@ in `app/src/main/res/font`:
 | `CAMERA` | Scanning the pairing QR. It's requested when the scanner opens. |
 | `POST_NOTIFICATIONS` (13+) | Session requests, incoming files, and the "being controlled" notification with Stop. There's an explainer first. |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION` | Screen capture service. Android 14+ requires the typed permission. |
+| `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `TransferService` keeps long file transfers alive with the screen off or the app in the background. |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Optional prompt, with an explanation, so Doze doesn't pause long sessions. Note that Google Play restricts this permission. If a Play reviewer objects, switch to `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS`. |
 | `WRITE_EXTERNAL_STORAGE` (maxSdk 28) | Saving received files to Downloads on Android 8-9. If it's denied, files go to app-specific storage. |
 | `BIND_ACCESSIBILITY_SERVICE` (on the service) | Remote input. There's a prominent in-app disclosure first (Play policy). |
@@ -199,8 +205,7 @@ unreachable and Android returns `EPERM`.
     for apps that aren't accessibility tools. MyDesk declares
     `isAccessibilityTool="false"`, so remote *control* is unavailable while
     APM is on. Viewing still works.
-- **Keyboard.** Only text, Backspace, Enter and Esc are handled in Phase 0.
-  Other keys and IME composition come later.
+- **Keyboard.** Text and the editing keys above are handled; other keys (F-keys, media keys) and IME composition come later.
 - **The "being controlled" pill needs the accessibility service.** For
   view-only sessions, the ongoing notification and the system's
   screen-sharing chip are the indicators.

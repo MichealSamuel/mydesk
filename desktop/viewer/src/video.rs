@@ -3,8 +3,14 @@
 //! The network task calls [`VideoDecoder::push`] for each received access unit.
 //! The worker decodes with openh264, converts YUV to RGBA into an egui
 //! [`ColorImage`], and parks it in a one-slot mailbox the UI takes from.
-//! After a decode error or a queue overflow, frames are skipped until the next
-//! keyframe and the `on_need_keyframe` callback asks the host for one.
+//!
+//! Latency over completeness: the queue is short, and when the worker falls
+//! behind it still decodes every frame (P-frames need their references) but
+//! converts and shows only the newest one. After a decode error or a queue
+//! overflow, frames are skipped until the next keyframe, and the
+//! `on_need_keyframe` callback runs for every frame skipped meanwhile, so the
+//! request is repeated (the callback rate-limits) until a keyframe arrives.
+//! Network gaps are handled earlier, by `Session::recv_frame`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -16,8 +22,11 @@ use mydesk_core::proto::FrameHeader;
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 
-/// Frames that may wait for the decoder before we start dropping.
-const QUEUE_DEPTH: usize = 12;
+/// Frames that may wait for the decoder before we start dropping. Small, so
+/// latency can't build up; big enough to absorb the burst that follows a
+/// network hiccup (frames waiting behind a newer one are decoded but not
+/// converted, which is fast). Beyond it, a fresh keyframe beats catching up.
+const QUEUE_DEPTH: usize = 6;
 
 pub struct DecodedFrame {
     /// Sequence number of the frame, for diagnostics.
@@ -32,6 +41,8 @@ struct Timing {
     last: Option<Instant>,
     interval_sum_s: f64,
     intervals: u64,
+    /// Longest wait between two decoded pictures (a visible freeze).
+    max_interval_s: f64,
 }
 
 /// Counters shared between the network task, the worker and the UI.
@@ -60,6 +71,14 @@ impl VideoStats {
             _ => 0.0,
         };
         (fps, mean_ms)
+    }
+
+    /// Longest interval between two decoded pictures so far, in ms,
+    /// including the current wait since the last one.
+    pub fn max_frame_gap_ms(&self) -> f64 {
+        let t = self.timing.lock().unwrap();
+        let current = t.last.map_or(0.0, |l| l.elapsed().as_secs_f64());
+        t.max_interval_s.max(current) * 1000.0
     }
 }
 
@@ -98,15 +117,25 @@ impl VideoDecoder {
                     }
                 };
                 let mut rgba = Vec::new();
+                // After a decode error: skip predicted frames until a keyframe.
+                let mut skip_until_key = false;
                 // Ends when every sender (network side) is dropped.
                 while let Ok((header, data)) = rx.recv() {
-                    st.queued.fetch_sub(1, Ordering::Relaxed);
+                    let behind = st.queued.fetch_sub(1, Ordering::Relaxed) > 1;
+                    if skip_until_key && !header.is_keyframe() {
+                        st.dropped.fetch_add(1, Ordering::Relaxed);
+                        kf();
+                        continue;
+                    }
                     match decoder.decode(&data) {
                         Ok(Some(yuv)) => {
+                            skip_until_key = false;
                             let (w, h) = yuv.dimensions();
                             st.width.store(w as u32, Ordering::Relaxed);
                             st.height.store(h as u32, Ordering::Relaxed);
-                            if make_images {
+                            // A newer frame is already waiting: don't spend time
+                            // converting a picture nobody will see.
+                            if make_images && !behind {
                                 rgba.resize(w * h * 4, 0);
                                 yuv.write_rgba8(&mut rgba);
                                 let image = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
@@ -117,8 +146,10 @@ impl VideoDecoder {
                             let now = Instant::now();
                             let mut t = st.timing.lock().unwrap();
                             if let Some(prev) = t.last {
-                                t.interval_sum_s += (now - prev).as_secs_f64();
+                                let dt = (now - prev).as_secs_f64();
+                                t.interval_sum_s += dt;
                                 t.intervals += 1;
+                                t.max_interval_s = t.max_interval_s.max(dt);
                             } else {
                                 t.first = Some(now);
                             }
@@ -133,6 +164,7 @@ impl VideoDecoder {
                         Err(e) => {
                             tracing::warn!("decode error on frame {}: {e}", header.seq);
                             st.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            skip_until_key = true;
                             st.awaiting_keyframe.store(true, Ordering::Relaxed);
                             st.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                             kf();
@@ -152,6 +184,11 @@ impl VideoDecoder {
         if st.awaiting_keyframe.load(Ordering::Relaxed) {
             if !header.is_keyframe() {
                 st.dropped.fetch_add(1, Ordering::Relaxed);
+                // Frames are flowing but useless: ask (again) for a keyframe.
+                // Before the first frame ever decoded, the stream is just starting.
+                if st.decoded.load(Ordering::Relaxed) > 0 || st.decode_errors.load(Ordering::Relaxed) > 0 {
+                    (self.on_need_keyframe)();
+                }
                 return;
             }
             st.awaiting_keyframe.store(false, Ordering::Relaxed);

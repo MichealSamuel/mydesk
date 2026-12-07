@@ -112,18 +112,8 @@ impl TrustStore {
         Ok(())
     }
 
-    /// Record a successful session with `id` (no-op if not trusted).
-    pub(crate) fn touch(&mut self, id: &DeviceId, now_unix: u64) -> bool {
-        match self.devices.iter_mut().find(|d| &d.id == id) {
-            Some(d) => {
-                d.last_seen_unix = Some(now_unix);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Like `touch`, and also refresh the name and colour the device announced.
+    /// Record a successful session with `id` (no-op if not trusted), and
+    /// refresh the name and colour the device announced.
     pub(crate) fn refresh(&mut self, id: &DeviceId, name: &str, color: u8, platform: Platform, now_unix: u64) -> bool {
         match self.devices.iter_mut().find(|d| &d.id == id) {
             Some(d) => {
@@ -183,8 +173,9 @@ mod tests {
         store.save().unwrap();
         let mut loaded = TrustStore::load(&path).unwrap();
         assert_eq!(loaded.list(), store.list());
-        assert!(loaded.touch(&id, 9));
-        assert_eq!(loaded.get(&id).unwrap().last_seen_unix, Some(9));
+        assert!(loaded.refresh(&id, "", 4, Platform::Android, 9));
+        let d = loaded.get(&id).unwrap();
+        assert_eq!((d.last_seen_unix, d.name.as_str(), d.color), (Some(9), "Pixel ü", 4));
         assert!(loaded.remove(&id));
         assert!(!loaded.contains(&id));
         std::fs::write(&path, b"not json").unwrap();

@@ -19,6 +19,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
@@ -129,6 +130,10 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     var afterLan by remember { mutableStateOf<(() -> Unit)?>(null) }
     var acceptControl by rememberSaveable { mutableStateOf(true) }
     var acceptFiles by rememberSaveable { mutableStateOf(true) }
+    // Home was chosen during a session; the session keeps running (banner on Home).
+    var sessionHome by rememberSaveable { mutableStateOf(false) }
+    var seenSession by rememberSaveable { mutableStateOf<Long?>(null) }
+    val sharingSince = (connection as? Connection.Sharing)?.sinceMs
     val snackbar = remember { SnackbarHostState() }
     val prefs = remember { activity.getSharedPreferences("ui", Context.MODE_PRIVATE) }
 
@@ -143,6 +148,14 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
 
     LaunchedEffect(Unit) {
         MyDeskCore.messages.collect { snackbar.showSnackbar(it) }
+    }
+
+    // A new session opens on the session screen (not after a rotation).
+    LaunchedEffect(sharingSince) {
+        if (sharingSince != null && sharingSince != seenSession) {
+            seenSession = sharingSince
+            sessionHome = false
+        }
     }
 
     // The "is in control" overlay follows the skin too (it is rebuilt only if the skin changed).
@@ -162,6 +175,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
             val app = activity.applicationContext
+            MyDeskCore.say(if (uris.size == 1) "Getting the file ready to send…" else "Getting ${uris.size} files ready to send…")
             Thread({
                 val paths = FileSaver.importUris(app, uris)
                 activity.runOnUiThread { MyDeskCore.sendFiles(paths) }
@@ -229,6 +243,8 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     }
 
     BackHandler(enabled = screen != Screen.Home && request == null) { screen = Screen.Home }
+    // Back on the session screen goes Home; the session keeps running.
+    BackHandler(enabled = screen == Screen.Home && request == null && sharingSince != null && !sessionHome) { sessionHome = true }
     // The Accept prompt needs an explicit answer.
     BackHandler(enabled = request != null) { }
 
@@ -272,41 +288,55 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                         onBack = { screen = Screen.Home },
                         modifier = content,
                     )
-                } else if (c is Connection.Sharing) {
+                } else if (c is Connection.Sharing && !sessionHome) {
                     SessionScreen(
                         sharing = c,
                         deviceColor = deviceColor,
                         controlServiceOn = setup.controlOn,
                         offers = offers,
                         transfer = transfer,
+                        outgoing = outgoing,
                         log = sessionLog,
                         onViewOnly = { MyDeskCore.switchToViewOnly() },
                         onEnableControl = { dialog = DialogKind.Accessibility },
                         onAcceptFile = ::acceptFile,
                         onRejectFile = { MyDeskCore.rejectFile(it) },
+                        onSendFiles = { pickFiles.launch(arrayOf("*/*")) },
+                        onHome = { sessionHome = true },
                         onStop = { MyDeskCore.stopSession() },
                         modifier = content,
                     )
                 } else {
-                    HomeScreen(
-                        deviceName = deviceName,
-                        deviceColor = deviceColor,
-                        initError = initError,
-                        connection = c,
-                        trusted = trusted,
-                        outgoing = outgoing,
-                        offers = offers,
-                        onAcceptFile = ::acceptFile,
-                        onRejectFile = { MyDeskCore.rejectFile(it) },
-                        onScan = { withLan { screen = Screen.Scanner } },
-                        onTypeCode = { dialog = DialogKind.TypeCode },
-                        onConnect = { d -> withLan { MyDeskCore.dialKnown(d) } },
-                        onForget = { MyDeskCore.forget(it) },
-                        onDisconnect = { MyDeskCore.stopSession() },
-                        onSendFiles = { pickFiles.launch(arrayOf("*/*")) },
-                        onSettings = { screen = Screen.Settings },
-                        modifier = content,
-                    )
+                    Column(content.fillMaxSize()) {
+                        if (c is Connection.Sharing) {
+                            SessionBanner(
+                                sharing = c,
+                                transfer = transfer,
+                                onOpen = { sessionHome = false },
+                                onStop = { MyDeskCore.stopSession() },
+                            )
+                        }
+                        HomeScreen(
+                            deviceName = deviceName,
+                            deviceColor = deviceColor,
+                            initError = initError,
+                            connection = c,
+                            trusted = trusted,
+                            outgoing = outgoing,
+                            offers = offers,
+                            onAcceptFile = ::acceptFile,
+                            onRejectFile = { MyDeskCore.rejectFile(it) },
+                            onScan = { withLan { screen = Screen.Scanner } },
+                            onTypeCode = { dialog = DialogKind.TypeCode },
+                            onConnect = { d -> withLan { MyDeskCore.dialKnown(d) } },
+                            onForget = { MyDeskCore.forget(it) },
+                            onDisconnect = { MyDeskCore.stopSession() },
+                            onCancelConnect = { MyDeskCore.cancelConnect() },
+                            onSendFiles = { pickFiles.launch(arrayOf("*/*")) },
+                            onSettings = { screen = Screen.Settings },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
         }

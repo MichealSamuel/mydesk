@@ -6,8 +6,10 @@
 #      receives scripted input, files go both ways.
 #   2. Reconnect: same identities, fakehost dials Dial::Known (no QR secret).
 #
+#   3. Lossy: tools/lossy.sh with 8% of frames dropped (LOSSY=0 skips it).
+#
 # Asserts: >= FRAMES frames decoded, input logged by the host, both files
-# arrive with matching SHA-256.
+# arrive with matching SHA-256, and no freeze over 1 s under loss.
 #
 # Env: PROFILE=release|debug (default release), FRAMES (default 120),
 #      SKIP_BUILD=1 to reuse existing binaries, KEEP=1 to keep the temp dir.
@@ -108,6 +110,12 @@ PY
 run_phase pair "$FRAMES"
 run_phase reconnect 30 --reconnect
 grep -q '"newly_paired":false' reconnect-pc.out || fail "reconnect: session was not a known-device reconnect"
+
+# Lossy network: 8% of frames dropped by the phone, the view must not freeze.
+if [[ "${LOSSY:-1}" == 1 ]]; then
+  echo "[lossy] 8% frame loss"
+  SKIP_BUILD=1 FRAMES=240 LOSSES=8 SEEDS=3 bash "$ROOT/tools/lossy.sh" || fail "lossy: the view froze"
+fi
 
 echo
 echo "E2E PASS"

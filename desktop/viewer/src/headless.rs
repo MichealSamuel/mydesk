@@ -48,9 +48,14 @@ struct Summary {
     frames_decoded: u64,
     decode_errors: u64,
     frames_dropped: u32,
+    /// Frames lost on the network (or held back until a keyframe), from the core.
+    frames_lost: u64,
+    /// `RequestKeyframe` messages sent (core: automatic and decoder requests).
     keyframe_requests: u64,
     fps: f64,
     mean_frame_interval_ms: f64,
+    /// Longest interval between two decoded pictures (the worst freeze).
+    max_frame_gap_ms: f64,
     rtt_ms: f64,
     inputs_sent: u64,
     files_sent: Vec<FileSummary>,
@@ -208,8 +213,11 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
     summary.frames_decoded = stats.decoded.load(Ordering::Relaxed);
     summary.decode_errors = stats.decode_errors.load(Ordering::Relaxed);
     summary.frames_dropped = stats.dropped.load(Ordering::Relaxed);
-    summary.keyframe_requests = stats.keyframe_requests.load(Ordering::Relaxed);
+    let net = session.frame_stats();
+    summary.frames_lost = net.lost;
+    summary.keyframe_requests = net.keyframes_requested;
     (summary.fps, summary.mean_frame_interval_ms) = stats.rates();
+    summary.max_frame_gap_ms = stats.max_frame_gap_ms();
     summary.rtt_ms = session.rtt().as_secs_f64() * 1000.0;
     summary.inputs_sent = active.inputs_sent.load(Ordering::Relaxed);
     summary.files_sent = args.send_files.iter().map(|p| file_summary(p)).collect();

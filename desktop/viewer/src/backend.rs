@@ -225,7 +225,8 @@ enum Internal {
     Incoming(Session),
     DialFailed { peer: String, error: String },
     Decision { gen: u64, session: Session, result: Result<Vec<Control>, String> },
-    Session(SessionEvent),
+    /// An event from the active session started under generation `gen`.
+    Session { gen: u64, ev: SessionEvent },
 }
 
 struct Manager {
@@ -244,6 +245,8 @@ struct Manager {
     gen: u64,
     dialing: Option<tokio::task::AbortHandle>,
     active: Option<ActiveSession>,
+    /// Generation of `active`; events from older sessions are ignored.
+    active_gen: u64,
 }
 
 async fn run(cfg: BackendConfig, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>, tx: EventTx) -> anyhow::Result<()> {
@@ -297,6 +300,7 @@ async fn run(cfg: BackendConfig, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>, tx: E
         gen: 0,
         dialing: None,
         active: None,
+        active_gen: 0,
     };
     m.new_offer();
 
@@ -450,7 +454,29 @@ impl Manager {
     async fn internal(&mut self, ev: Internal) {
         match ev {
             Internal::Incoming(session) => {
-                self.dialing = None;
+                // Whatever we were dialing is moot now; stop it so its late failure
+                // can't send the UI back to Home on top of this session.
+                if let Some(h) = self.dialing.take() {
+                    h.abort();
+                }
+                // The same device connecting again (for example after it stopped sharing
+                // and reconnected before we noticed the old connection was gone)
+                // replaces its old session instead of being rejected as busy.
+                let peer_id = session.peer_id();
+                if self.active.as_ref().is_some_and(|a| a.session.peer_id() == peer_id) {
+                    tracing::info!("{peer_id} reconnected; replacing its previous session");
+                    if let Some(old) = self.active.take() {
+                        // Generations start at 1, so the old session's late events are ignored.
+                        self.active_gen = 0;
+                        old.stop().await;
+                    }
+                    self.tx.send(UiEvent::Session(SessionEvent::Ended { reason: "Reconnecting".into() }));
+                }
+                if self.pending.as_ref().is_some_and(|(_, s)| s.peer_id() == peer_id) {
+                    if let Some((_, old)) = self.pending.take() {
+                        old.close(ByeReason::UserStop).await;
+                    }
+                }
                 if self.active.is_some() || self.pending.is_some() {
                     tracing::info!("rejecting a second connection while busy");
                     session.close(ByeReason::Error("busy".into())).await;
@@ -484,7 +510,11 @@ impl Manager {
                 });
             }
             Internal::DialFailed { peer, error } => {
-                self.dialing = None;
+                if self.dialing.take().is_none() {
+                    // Stale: the dial was cancelled or superseded by an incoming session.
+                    tracing::debug!("ignoring stale dial failure for {peer}");
+                    return;
+                }
                 tracing::info!("dial {peer} failed: {error}");
                 self.tx.send(UiEvent::BackHome);
                 self.tx.notice(
@@ -502,13 +532,14 @@ impl Manager {
                     Ok(early) => {
                         let ctx = self.tx.ctx.clone();
                         let itx = self.itx.clone();
+                        self.active_gen = gen;
                         let active = ActiveSession::start(
                             session,
                             early,
                             true,
                             Box::new(move || ctx.request_repaint()),
                             Arc::new(move |ev| {
-                                let _ = itx.send(Internal::Session(ev));
+                                let _ = itx.send(Internal::Session { gen, ev });
                             }),
                         );
                         self.tx.send(UiEvent::SessionStarted { peer, video: active.video.clone() });
@@ -520,7 +551,10 @@ impl Manager {
                     }
                 }
             }
-            Internal::Session(ev) => {
+            Internal::Session { gen, ev } => {
+                if gen != self.active_gen {
+                    return; // from a session that was replaced by a reconnect
+                }
                 if let SessionEvent::Ended { .. } = &ev {
                     self.active = None;
                 }

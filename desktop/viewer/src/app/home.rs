@@ -431,8 +431,13 @@ impl MyDeskApp {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.add(egui::Label::new(t.ty.item.rich(&d.name, ink)).truncate());
+                    // Phones never listen for connections (they always dial the PC),
+                    // so for them the PC can only explain what to do.
+                    let is_phone = matches!(d.platform, Some(mydesk_core::proto::Platform::Android | mydesk_core::proto::Platform::Ios));
                     let sub = if online {
                         "In a session now · full control".to_string()
+                    } else if is_phone {
+                        "Open MyDesk on the phone and tap Connect".to_string()
                     } else {
                         match d.last_seen_unix {
                             Some(ts) => format!("Last seen {}", widgets::ago(ts, now)),
@@ -455,8 +460,15 @@ impl MyDeskApp {
                     } else {
                         widgets::Kind::Secondary
                     };
-                    let label = if online { "Connected" } else { "Connect" };
-                    if Btn::new(connect, label).width(bw).enabled(!busy).show(ui, t).clicked() {
+                    let is_phone = matches!(d.platform, Some(mydesk_core::proto::Platform::Android | mydesk_core::proto::Platform::Ios));
+                    let label = if online {
+                        "Connected"
+                    } else if is_phone {
+                        "Connect from the phone"
+                    } else {
+                        "Connect"
+                    };
+                    if Btn::new(connect, label).width(bw).enabled(!busy && !(is_phone && !online)).show(ui, t).clicked() {
                         self.backend.send(Cmd::Connect(d.id));
                     }
                     let more_kind = if block {

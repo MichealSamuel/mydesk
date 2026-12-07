@@ -71,11 +71,21 @@ struct Cli {
     /// Exit after this many seconds even if the session is still running.
     #[arg(long, default_value_t = 120)]
     max_seconds: u64,
+    /// Drop this percentage of encoded frames (keyframes included) instead of
+    /// sending them, to simulate Wi-Fi loss. Sequence numbers still advance,
+    /// so the controller sees a gap. Deterministic for a given `--loss-seed`.
+    #[arg(long, default_value_t = 0.0)]
+    loss_pct: f64,
+    #[arg(long, default_value_t = 1)]
+    loss_seed: u64,
 }
 
 #[derive(Default)]
 struct Counters {
     frames_sent: AtomicU64,
+    /// Frames dropped by `--loss-pct`.
+    frames_lost: AtomicU64,
+    keyframes_sent: AtomicU64,
     inputs: AtomicU64,
     keyframe_requests: AtomicU64,
     receiver_reports: AtomicU64,
@@ -261,6 +271,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let summary = serde_json::json!({
         "end": end_reason,
         "frames_sent": counters.frames_sent.load(Ordering::Relaxed),
+        "frames_lost": counters.frames_lost.load(Ordering::Relaxed),
+        "keyframes_sent": counters.keyframes_sent.load(Ordering::Relaxed),
         "inputs": counters.inputs.load(Ordering::Relaxed),
         "keyframe_requests": counters.keyframe_requests.load(Ordering::Relaxed),
         "receiver_reports": counters.receiver_reports.load(Ordering::Relaxed),
@@ -304,6 +316,7 @@ fn read_uri_from_stdin() -> anyhow::Result<String> {
 /// Encoder thread: paces frames at `fps`, sends each access unit.
 fn spawn_encoder(cli: &Cli, session: Session, stop: Arc<AtomicBool>, want_kf: Arc<AtomicBool>, c: Arc<Counters>) {
     let (w, h, fps, kbps) = (cli.width as usize, cli.height as usize, cli.fps.max(1), cli.bitrate_kbps);
+    let mut loss = Loss::new(cli.loss_pct, cli.loss_seed);
     let rt = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("fakehost-encode".into())
@@ -347,11 +360,18 @@ fn spawn_encoder(cli: &Cli, session: Session, stop: Arc<AtomicBool>, want_kf: Ar
                         height: h as u16,
                         len: data.len() as u32,
                     };
-                    if let Err(e) = rt.block_on(session.send_frame(&header, &data)) {
-                        eprintln!("send_frame failed: {e:#}");
-                        break;
+                    if loss.drop_next() {
+                        c.frames_lost.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        if let Err(e) = rt.block_on(session.send_frame(&header, &data)) {
+                            eprintln!("send_frame failed: {e:#}");
+                            break;
+                        }
+                        c.frames_sent.fetch_add(1, Ordering::Relaxed);
+                        if key {
+                            c.keyframes_sent.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                    c.frames_sent.fetch_add(1, Ordering::Relaxed);
                 }
                 seq = seq.wrapping_add(1);
                 let next = start + interval * seq;
@@ -361,6 +381,30 @@ fn spawn_encoder(cli: &Cli, session: Session, stop: Arc<AtomicBool>, want_kf: Ar
             }
         })
         .expect("spawn encoder");
+}
+
+/// Simulated frame loss: a seeded xorshift PRNG, so runs are reproducible.
+struct Loss {
+    pct: f64,
+    state: u64,
+}
+
+impl Loss {
+    fn new(pct: f64, seed: u64) -> Self {
+        Self { pct: pct.clamp(0.0, 100.0), state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 }
+    }
+
+    fn drop_next(&mut self) -> bool {
+        if self.pct <= 0.0 {
+            return false;
+        }
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        ((x >> 11) as f64 / (1u64 << 53) as f64) * 100.0 < self.pct
+    }
 }
 
 /// Synthetic I420 test pattern: colour bars, a moving diagonal gradient, a
@@ -480,5 +524,14 @@ mod tests {
             }
         }
         assert_eq!(decoded, 5);
+    }
+
+    #[test]
+    fn loss_rate_is_roughly_honoured() {
+        let mut none = Loss::new(0.0, 1);
+        assert!((0..1000).all(|_| !none.drop_next()));
+        let mut l = Loss::new(10.0, 7);
+        let dropped = (0..10_000).filter(|_| l.drop_next()).count();
+        assert!((800..1200).contains(&dropped), "{dropped}");
     }
 }

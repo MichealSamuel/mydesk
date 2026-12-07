@@ -229,6 +229,32 @@ async fn session_channels_round_trip() {
         }
         assert_eq!(last, Some(99));
         send_frames.await.unwrap();
+        assert_eq!(pc_s.frame_stats().lost, 0);
+
+        // Frame 100 is lost: the receiver holds back the predicted frames after
+        // it and asks the host for a keyframe on its own.
+        let receiver = pc_s.clone();
+        let recv_next = tokio::spawn(async move { receiver.recv_frame().await.unwrap().0 });
+        let frame = |seq: u32, key: bool| FrameHeader {
+            seq,
+            pts_us: 0,
+            flags: if key { frame_flags::KEYFRAME } else { 0 },
+            width: 1080,
+            height: 2400,
+            len: 0,
+        };
+        for seq in 101..104 {
+            phone_s.send_frame(&frame(seq, false), &[1; 100]).await.unwrap();
+        }
+        assert_eq!(phone_s.recv_control().await.unwrap(), Control::RequestKeyframe);
+        // Explicit requests share the rate limit.
+        assert!(!pc_s.request_keyframe());
+        phone_s.send_frame(&frame(104, true), &[2; 100]).await.unwrap();
+        let h = recv_next.await.unwrap();
+        assert!(h.is_keyframe() && h.seq == 104, "{h:?}");
+        let stats = pc_s.frame_stats();
+        assert_eq!((stats.delivered, stats.lost, stats.keyframes_requested), (101, 4, 1));
+        assert!(!stats.awaiting_keyframe);
 
         // Input (pc controls): pointer datagrams plus reliable key events.
         pc_s.send_input(&Input::Pointer { x: 0, y: 0, buttons: 0 }).unwrap();

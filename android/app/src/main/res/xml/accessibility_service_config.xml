@@ -1,15 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
     MyDesk control: performs gestures (tap, long press, drag, scroll) and global
-    actions, and sets text on the focused field, only while the user has allowed
+    actions, and types into the focused field, only while the user has allowed
     a remote-control session. It does not listen to accessibility events.
+    flagInputMethodEditor (API 33+, ignored before) gives the service its own
+    input method (AccessibilityService.getInputMethod), so typed text and
+    editing keys go through an InputConnection instead of ACTION_SET_TEXT.
     isAccessibilityTool is false: MyDesk is not a disability tool, so Android 17
     Advanced Protection mode will (correctly) disable it.
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagDefault"
+    android:accessibilityFlags="flagDefault|flagInputMethodEditor"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:description="@string/accessibility_description"

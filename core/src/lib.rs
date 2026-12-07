@@ -10,6 +10,10 @@
 //! - `IncomingFile` is also re-exported at the crate root.
 //! - `IncomingFile` doc corrected: it carries metadata only; bytes are read by
 //!   `Session::accept_file`.
+//! - Video loss recovery: `Session::recv_frame` holds back predicted frames
+//!   after a discontinuity and requests keyframes itself. New:
+//!   `Session::frame_stats`, `frames_lost`, `keyframes_requested`,
+//!   `request_keyframe`, and `FrameStats` (also at the crate root).
 //!
 //! Behaviour notes for app authors: see `core/README.md` (receiving `Bye`
 //! closes the session; dropping the last `Session` clone closes the
@@ -24,7 +28,7 @@ pub mod trust;
 
 pub use identity::{DeviceId, Identity};
 pub use pairing::PairingOffer;
-pub use transport::{dial, Dial, IncomingFile, Listener, ListenerConfig, Session};
+pub use transport::{dial, Dial, FrameStats, IncomingFile, Listener, ListenerConfig, Session};
 pub use trust::{SharedTrust, TrustStore, TrustedDevice};
 
 pub type Result<T> = anyhow::Result<T>;

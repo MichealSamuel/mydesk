@@ -65,10 +65,22 @@ handshake.
 
 - **Frames:** the receiver returns frames in sequence order. It waits for a
   frame whose payload is still arriving (up to 1 s) and for a gap with no
-  header yet (30 ms). It drops frames older than the last one delivered, and
+  header yet (1.5 × RTT + 10 ms, between 30 and 120 ms, so a QUIC
+  retransmission can land). A keyframe is returned at once: what comes before
+  it is obsolete. It drops frames older than the last one delivered, and
   stops their streams early. When it falls behind (the oldest buffered frame is
   more than 200 ms old), it skips to the newest buffered keyframe. A keyframe
   more than 1000 below the expected sequence number counts as a sender restart.
+- **Loss recovery:** after any discontinuity (a missing, late or skipped frame,
+  the stream start, or a sender restart) `recv_frame` returns no predicted
+  frame until a keyframe, because a decoder fed frames with missing references
+  shows a stale or corrupt picture, often without an error. Predicted frames
+  are held up to 200 ms (a late keyframe numbered before them is still used),
+  then dropped. While they keep arriving and no keyframe is buffered or in
+  flight, the session sends `RequestKeyframe` itself, every 300 ms until one
+  is delivered (a new loss after that may ask again after 100 ms). `Session::request_keyframe` (for decode errors)
+  shares that limit. `Session::frame_stats` counts frames delivered and lost
+  and keyframe requests.
 - **Input:** pointer moves with unchanged buttons go as datagrams. Presses,
   releases and all other events go on the reliable stream. The receiver
   coalesces queued moves (latest wins) and uses `seq` to drop stale moves. A
@@ -117,8 +129,9 @@ handshake.
   JSON, without integrity protection against local tampering.
 - No rate limiting of connection attempts. Wi-Fi credentials in the offer
   are parsed but not used yet (Phase 2). No 0-RTT, no connection migration
-  tuning, no congestion or bitrate feedback in the core (`ReceiverReport` is
-  for the apps).
+  tuning, no bitrate feedback in the core (`ReceiverReport` is for the apps;
+  the Android encoder adapts its bitrate to keyframe requests and its own
+  send-queue overflows).
 - `local_addresses` lists IPv4 and global or ULA IPv6 addresses. A listener
   bound to `0.0.0.0` can only be reached on the IPv4 ones. Bind `[::]` for
   dual-stack where the OS allows it.

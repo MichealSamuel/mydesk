@@ -2,6 +2,7 @@ package app.mydesk.ui
 
 import android.os.SystemClock
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -34,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,6 +45,7 @@ import app.mydesk.control.PillStyle
 import app.mydesk.core.Connection
 import app.mydesk.core.CoreEvent
 import app.mydesk.core.MyDeskCore
+import app.mydesk.core.OutgoingBatch
 import app.mydesk.core.SessionItem
 import kotlinx.coroutines.delay
 
@@ -51,10 +54,11 @@ private data class LinkSample(val rttMs: Int?, val fps: Int?, val stalled: Boole
 
 /**
  * "Being controlled" (docs/design/v2/a/PhoneControlled.dc.html): the
- * session card with the live link, the incoming file, this session's
- * transfers and the big Stop sharing button. The red "is in control" bar
- * itself is the accessibility overlay; it is drawn here only when the
- * overlay can't be (the service is off).
+ * session card with the live link, Send files to PC, the incoming file,
+ * this session's transfers and the big Stop sharing button. The red "is in
+ * control" bar itself is the accessibility overlay; it is drawn here only
+ * when the overlay can't be (the service is off). Home leaves the session
+ * running, with [SessionBanner] on top of the Home screen.
  */
 @Composable
 fun SessionScreen(
@@ -63,11 +67,14 @@ fun SessionScreen(
     controlServiceOn: Boolean,
     offers: List<CoreEvent.FileOffer>,
     transfer: CoreEvent.FileProgress?,
+    outgoing: OutgoingBatch?,
     log: List<SessionItem>,
     onViewOnly: () -> Unit,
     onEnableControl: () -> Unit,
     onAcceptFile: (CoreEvent.FileOffer) -> Unit,
     onRejectFile: (CoreEvent.FileOffer) -> Unit,
+    onSendFiles: () -> Unit,
+    onHome: () -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -101,6 +108,16 @@ fun SessionScreen(
                 .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            MdButton(
+                "Home",
+                onHome,
+                kind = ButtonKind.Quiet,
+                height = 40.dp,
+                fill = false,
+                icon = MdIcons.ArrowLeft,
+                iconSize = 16.dp,
+                fontSize = 14,
+            )
             if (sharing.control && !controlServiceOn) ControlBar(peer.name, peer.color, onStop)
 
             // Session card
@@ -139,16 +156,43 @@ fun SessionScreen(
                 }
             }
 
+            // Phone to PC, during the session.
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                MdButton("Send files to PC", onSendFiles, icon = MdIcons.Upload, iconSize = 18.dp, enabled = sharing.files)
+                Text(
+                    if (sharing.files) {
+                        "Or from Gallery or Files: tap Share, then \"Send to PC with MyDesk\"."
+                    } else {
+                        "Files are off for this session."
+                    },
+                    style = t.type.small,
+                    color = t.ink2,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+
             offers.forEach { o ->
                 IncomingFileCard(o, peer.name, peer.color, onAccept = { onAcceptFile(o) }, onDecline = { onRejectFile(o) })
             }
 
             if (transfer != null) {
                 MdCard(spacing = 12.dp) {
-                    SectionLabel(if (transfer.outgoing) "Sending ${transfer.name}" else "Receiving ${transfer.name}")
+                    SectionLabel("Receiving ${transfer.name}")
                     val p = if (transfer.total > 0) (transfer.bytes.toFloat() / transfer.total).coerceIn(0f, 1f) else 0f
+                    LinkRenderer(LinkState.Transfer(p, LinkEnd.Start), start = myself, end = pc)
+                    Text(
+                        "${formatSize(transfer.bytes)} of ${formatSize(transfer.total)} · saving to Downloads/MyDesk",
+                        style = t.type.small,
+                        color = t.ink2,
+                    )
+                }
+            }
+
+            if (outgoing != null && outgoing.targetId == peer.id && !outgoing.finished && outgoing.error == null) {
+                MdCard(spacing = 12.dp) {
+                    SectionLabel(outgoing.current?.let { "Sending ${it.name}" } ?: "Sending to ${peer.name}")
                     LinkRenderer(
-                        LinkState.Transfer(p, if (transfer.outgoing) LinkEnd.End else LinkEnd.Start),
+                        LinkState.Transfer(outgoing.progress, LinkEnd.End, "${outgoing.done + 1} of ${outgoing.total}"),
                         start = myself,
                         end = pc,
                     )
@@ -253,5 +297,55 @@ fun IncomingFileCard(offer: CoreEvent.FileOffer, fromName: String, fromColor: In
             MdButton("Save", onAccept, modifier = Modifier.weight(1f), height = 44.dp)
             MdButton("Decline", onDecline, modifier = Modifier.weight(1f), kind = ButtonKind.Secondary, height = 44.dp)
         }
+    }
+}
+
+/**
+ * Slim "Connected to Office PC · Stop" bar on top of Home while a session
+ * runs. Tapping it reopens the session screen.
+ */
+@Composable
+fun SessionBanner(
+    sharing: Connection.Sharing,
+    transfer: CoreEvent.FileProgress?,
+    onOpen: () -> Unit,
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val t = MyDeskTheme.tokens
+    val shape = RoundedCornerShape(t.shapes.row)
+    val what = if (sharing.control) "in control" else "viewing"
+    val detail = transfer?.takeIf { it.total > 0 }?.let { " · receiving ${(it.bytes * 100 / it.total).coerceIn(0L, 100L)}%" }.orEmpty()
+    Row(
+        modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp)
+            .heightIn(min = 48.dp)
+            .clip(shape)
+            .background(t.controlBarFill)
+            .borderIf(1.dp, t.controlBarBorder, shape)
+            .clickable(role = Role.Button, onClickLabel = "Open the session", onClick = onOpen)
+            .padding(start = 14.dp, end = 4.dp)
+            .semantics(mergeDescendants = false) { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(if (t.isDark) t.stopText else t.controlBarText))
+        Text(
+            "Connected to ${sharing.peer.name} · $what$detail",
+            style = t.type.bodyStrong.copy(fontSize = 14.sp),
+            color = t.controlBarText,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        MdButton(
+            "Stop",
+            onStop,
+            kind = if (t.isDark) ButtonKind.Stop else ButtonKind.Secondary,
+            height = 36.dp,
+            fill = false,
+            fontSize = 14,
+        )
     }
 }

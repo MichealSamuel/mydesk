@@ -24,14 +24,23 @@ use crate::events::{bye_reason_text, panic_message, role_name, Event, InputJson}
 /// Frames buffered between the encoder thread and the network task. Small on
 /// purpose: latency beats completeness for screen sharing.
 const FRAME_QUEUE: usize = 6;
+/// While frames are being skipped for a keyframe, `KeyframeRequested` is
+/// emitted again this often, in case the encoder missed or ignored it.
+const KEYFRAME_REASK: Duration = Duration::from_millis(300);
 /// Minimum bytes between two FileProgress events for one transfer.
 const PROGRESS_STEP: u64 = 256 * 1024;
+/// Minimum time between two FileProgress events for one transfer.
+const PROGRESS_INTERVAL_MS: u64 = 100;
 const MAX_EVENTS: usize = 1024;
 /// When the peer says Bye, the core closes the connection right away, so the
 /// input and file loops can fail before the control loop has delivered the
 /// Bye. They wait this long so the user sees the peer's reason, not
 /// "Connection lost".
 const BYE_GRACE: Duration = Duration::from_millis(300);
+/// A new dial first waits (at most this long) for the previous connection to
+/// finish its `Bye` (`Session::close` takes up to 0.5 s), so the PC sees the
+/// old session end before the new one arrives.
+const CLOSE_WAIT: Duration = Duration::from_millis(1500);
 
 /// The single tokio runtime shared by every handle.
 pub fn runtime() -> &'static Runtime {
@@ -108,12 +117,22 @@ pub struct Bridge {
     pub events: EventQueue,
     active: Mutex<Option<Active>>,
     generation: AtomicU64,
+    /// Bumped by every dial and every stop; a dial whose number is no longer
+    /// current when its handshake completes closes that connection instead
+    /// of installing it. Changed only while `active` is locked.
+    dial_seq: AtomicU64,
+    /// The dial in flight, so `stop` (Cancel) can abort it.
+    dialing: Mutex<Option<tokio::task::AbortHandle>>,
+    /// The last `Session::close` (Bye) still running; the next dial waits for it.
+    closing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pending_files: Mutex<HashMap<u64, IncomingFile>>,
     last_role: Mutex<Role>,
     frame_seq: AtomicU32,
     /// Set when a frame was dropped locally; non-key frames are skipped until
     /// the encoder produces the requested keyframe.
     need_keyframe: AtomicBool,
+    /// When `KeyframeRequested` was last emitted for a local drop.
+    keyframe_asked: Mutex<Option<Instant>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -136,10 +155,14 @@ impl Bridge {
             events: EventQueue::default(),
             active: Mutex::new(None),
             generation: AtomicU64::new(0),
+            dial_seq: AtomicU64::new(0),
+            dialing: Mutex::new(None),
+            closing: Mutex::new(None),
             pending_files: Mutex::new(HashMap::new()),
             last_role: Mutex::new(Role::Control),
             frame_seq: AtomicU32::new(0),
             need_keyframe: AtomicBool::new(false),
+            keyframe_asked: Mutex::new(None),
         }))
     }
 
@@ -202,19 +225,36 @@ impl Bridge {
     }
 
     fn start_dial(self: &Arc<Self>, target: Dial, addrs: Vec<SocketAddr>) {
+        // Ends the current session (Bye) and cancels a dial still in flight.
         self.stop(ByeReason::UserStop, false);
+        let seq = {
+            let _a = lock(&self.active);
+            self.dial_seq.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let previous_close = lock(&self.closing).take();
         let me = Arc::clone(self);
         let identity = self.identity.clone();
         let trust = Arc::clone(&self.trust);
         let hello = self.hello();
-        spawn_reporting(self, "dial", async move {
+        let abort = spawn_reporting(self, "dial", async move {
+            if let Some(close) = previous_close {
+                let _ = tokio::time::timeout(CLOSE_WAIT, close).await;
+            }
             let session = dial(&identity, target, trust, hello).await?;
-            me.on_connected(session, addrs);
+            me.on_connected(seq, session, addrs);
             Ok(())
         });
+        if let Some(old) = lock(&self.dialing).replace(abort) {
+            old.abort();
+        }
     }
 
-    fn on_connected(self: &Arc<Self>, session: Session, mut addrs: Vec<SocketAddr>) {
+    /// True while a dial started by `dialUri` / `dialKnown` is in flight.
+    pub fn is_dialing(&self) -> bool {
+        lock(&self.dialing).as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    fn on_connected(self: &Arc<Self>, seq: u64, session: Session, mut addrs: Vec<SocketAddr>) {
         let peer = session.peer_id();
         let peer_b32 = peer.to_base32();
         let remote = session.remote_addr();
@@ -230,19 +270,21 @@ impl Bridge {
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = mpsc::channel::<Frame>(FRAME_QUEUE);
-        self.frame_seq.store(0, Ordering::SeqCst);
-        self.need_keyframe.store(false, Ordering::SeqCst);
-        lock(&self.pending_files).clear();
-
-        let tasks = vec![
-            self.spawn_loop(generation, "control", control_loop(Arc::clone(self), session.clone())),
-            self.spawn_loop(generation, "input", input_loop(Arc::clone(self), session.clone())),
-            self.spawn_loop(generation, "files", file_offer_loop(Arc::clone(self), session.clone())),
-            self.spawn_loop(generation, "video", video_loop(session.clone(), rx)),
-        ];
         let hello = session.peer_hello().clone();
         let newly = session.newly_paired();
-        *lock(&self.active) = Some(Active { generation, session, frames: tx, tasks });
+
+        let mut active = lock(&self.active);
+        if self.dial_seq.load(Ordering::SeqCst) != seq {
+            // Stopped (Cancel) or superseded by a newer dial while the
+            // handshake finished: don't install a session nobody asked for.
+            drop(active);
+            runtime().spawn(async move { session.close(ByeReason::UserStop).await });
+            return;
+        }
+        // Connected goes out before the loops start, so the app never sees a
+        // SessionRequest (the PC sends it right away) before Connected. It is
+        // emitted under the lock, so a concurrent stop() reports after it, and
+        // a loop that ends at once waits for the session to be installed.
         self.emit(Event::Connected {
             peer_name: hello.device_name,
             peer_id: peer_b32,
@@ -250,6 +292,16 @@ impl Bridge {
             peer_color: color_slot(hello.color),
             newly_paired: newly,
         });
+        self.frame_seq.store(0, Ordering::SeqCst);
+        self.need_keyframe.store(false, Ordering::SeqCst);
+        lock(&self.pending_files).clear();
+        let tasks = vec![
+            self.spawn_loop(generation, "control", control_loop(Arc::clone(self), session.clone())),
+            self.spawn_loop(generation, "input", input_loop(Arc::clone(self), session.clone())),
+            self.spawn_loop(generation, "files", file_offer_loop(Arc::clone(self), session.clone())),
+            self.spawn_loop(generation, "video", video_loop(session.clone(), rx)),
+        ];
+        *active = Some(Active { generation, session, frames: tx, tasks });
     }
 
     /// Run a session loop; when it ends (error or Bye) and the session is still
@@ -293,16 +345,25 @@ impl Bridge {
                 t.abort();
             }
             let session = active.session;
-            runtime().spawn(async move {
+            let close = runtime().spawn(async move {
                 session.close(ByeReason::Error("session ended".into())).await;
             });
+            *lock(&self.closing) = Some(close);
             self.emit(Event::Disconnected { reason });
         }
     }
 
-    /// End the current session with `Bye`, if any. `report` emits Disconnected.
+    /// End the current session with `Bye`, if any, and cancel a dial in
+    /// flight. `report` emits Disconnected (only if a session was up).
     pub fn stop(&self, reason: ByeReason, report: bool) {
-        let active = lock(&self.active).take();
+        let active = {
+            let mut a = lock(&self.active);
+            self.dial_seq.fetch_add(1, Ordering::SeqCst);
+            a.take()
+        };
+        if let Some(dialing) = lock(&self.dialing).take() {
+            dialing.abort();
+        }
         lock(&self.pending_files).clear();
         if let Some(active) = active {
             for t in &active.tasks {
@@ -313,9 +374,10 @@ impl Bridge {
                 ByeReason::UserStop => "You ended the session".to_string(),
                 other => bye_reason_text(other),
             };
-            runtime().spawn(async move {
+            let close = runtime().spawn(async move {
                 session.close(reason).await;
             });
+            *lock(&self.closing) = Some(close);
             if report {
                 self.emit(Event::Disconnected { reason: text });
             }
@@ -355,7 +417,7 @@ impl Bridge {
             granted: accepted.then(|| granted_role(*lock(&self.last_role), allow_control)),
             reason: if accepted { String::new() } else { "Declined on the phone".into() },
         };
-        spawn_reporting(self, "send decision", async move { session.send_control(&msg).await });
+        spawn_session_reporting(self, "send decision", async move { session.send_control(&msg).await });
         Ok(())
     }
 
@@ -364,7 +426,7 @@ impl Bridge {
         let msg = Control::StreamConfig { codec: Codec::H264, width: w, height: h, fps, bitrate_kbps: kbps, rotation: 0 };
         // A new config always starts with a keyframe from a fresh encoder.
         self.need_keyframe.store(false, Ordering::SeqCst);
-        spawn_reporting(self, "send stream config", async move { session.send_control(&msg).await });
+        spawn_session_reporting(self, "send stream config", async move { session.send_control(&msg).await });
         Ok(())
     }
 
@@ -382,6 +444,11 @@ impl Bridge {
             if is_key {
                 self.need_keyframe.store(false, Ordering::SeqCst);
             } else if !is_config {
+                // Still waiting: ask again every KEYFRAME_REASK.
+                let due = lock(&self.keyframe_asked).is_none_or(|t| t.elapsed() >= KEYFRAME_REASK);
+                if due {
+                    self.ask_keyframe();
+                }
                 return Ok(());
             }
         }
@@ -397,12 +464,19 @@ impl Bridge {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if !self.need_keyframe.swap(true, Ordering::SeqCst) {
-                    self.emit(Event::KeyframeRequested);
+                    self.ask_keyframe();
                 }
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
         }
+    }
+
+    /// Ask the encoder for a keyframe after a local drop. The app also steps
+    /// the bitrate down on each request (adaptive bitrate).
+    fn ask_keyframe(&self) {
+        *lock(&self.keyframe_asked) = Some(Instant::now());
+        self.emit(Event::KeyframeRequested);
     }
 
     // ---- files -------------------------------------------------------------
@@ -413,7 +487,8 @@ impl Bridge {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let total = std::fs::metadata(&path).with_context(|| format!("read {}", path.display()))?.len();
         let me = Arc::clone(self);
-        spawn_reporting(self, "send file", async move {
+        let failed_name = name.clone();
+        spawn_file_task(self, None, failed_name, true, async move {
             let progress = progress_fn(Arc::clone(&me), None, name.clone(), total, true);
             session.send_file(&path, &*progress).await?;
             me.emit(Event::FileSent { name });
@@ -428,7 +503,8 @@ impl Bridge {
         let dir = PathBuf::from(dir);
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let me = Arc::clone(self);
-        spawn_reporting(self, "receive file", async move {
+        let (failed_id, failed_name) = (offer.id, offer.name.clone());
+        spawn_file_task(self, Some(failed_id), failed_name, false, async move {
             let progress = progress_fn(Arc::clone(&me), Some(offer.id), offer.name.clone(), offer.size, false);
             let path = session.accept_file(&offer, &dir, &*progress).await?;
             me.emit(Event::FileSaved { id: offer.id, name: offer.name.clone(), path: path.to_string_lossy().into_owned() });
@@ -440,7 +516,7 @@ impl Bridge {
     pub fn reject_file(self: &Arc<Self>, id: u64) -> anyhow::Result<()> {
         let session = self.session()?;
         let offer = lock(&self.pending_files).remove(&id).ok_or_else(|| anyhow!("unknown file offer {id}"))?;
-        spawn_reporting(self, "reject file", async move { session.reject_file(&offer, "Declined on the phone").await });
+        spawn_session_reporting(self, "reject file", async move { session.reject_file(&offer, "Declined on the phone").await });
         Ok(())
     }
 
@@ -525,13 +601,40 @@ pub fn read_known_addrs(path: &Path) -> HashMap<String, Vec<String>> {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// Spawn a fallible task; errors and panics become Error events.
-fn spawn_reporting<F>(bridge: &Arc<Bridge>, what: &'static str, fut: F)
+/// Spawn a fallible task; errors and panics become Error events. Aborting
+/// the returned handle cancels it silently.
+/// Like [`spawn_reporting`] for work on the current session: if that session has
+/// ended or been replaced by the time the work fails (for example the user tapped
+/// Stop right after Allow), the failure is expected and is not reported.
+fn spawn_session_reporting<F>(bridge: &Arc<Bridge>, what: &'static str, fut: F)
+where
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let gen = lock(&bridge.active).as_ref().map(|a| a.generation);
+    let me = Arc::downgrade(bridge);
+    runtime().spawn(async move {
+        let msg = match runtime().spawn(fut).await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => format!("{}: {e:#}", capitalise(what)),
+            Err(e) if e.is_panic() => format!("{what} panicked: {}", panic_message(&*e.into_panic())),
+            Err(_) => return,
+        };
+        if let Some(me) = me.upgrade() {
+            let still_current = gen.is_some() && lock(&me.active).as_ref().map(|a| a.generation) == gen;
+            if still_current {
+                me.emit(Event::Error { msg });
+            }
+        }
+    });
+}
+
+fn spawn_reporting<F>(bridge: &Arc<Bridge>, what: &'static str, fut: F) -> tokio::task::AbortHandle
 where
     F: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
     let me = Arc::downgrade(bridge);
     let inner = runtime().spawn(fut);
+    let abort = inner.abort_handle();
     runtime().spawn(async move {
         let msg = match inner.await {
             Ok(Ok(())) => return,
@@ -541,6 +644,28 @@ where
         };
         if let Some(me) = me.upgrade() {
             me.emit(Event::Error { msg });
+        }
+    });
+    abort
+}
+
+/// Spawn a file transfer; a failure or panic becomes one FileFailed event,
+/// so the app knows which transfer ended.
+fn spawn_file_task<F>(bridge: &Arc<Bridge>, id: Option<u64>, name: String, outgoing: bool, fut: F)
+where
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let me = Arc::downgrade(bridge);
+    let inner = runtime().spawn(fut);
+    runtime().spawn(async move {
+        let msg = match inner.await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(e) if e.is_panic() => format!("panicked: {}", panic_message(&*e.into_panic())),
+            Err(_) => "cancelled".to_string(),
+        };
+        if let Some(me) = me.upgrade() {
+            me.emit(Event::FileFailed { id, name, outgoing, msg });
         }
     });
 }
@@ -566,7 +691,9 @@ fn capitalise(s: &str) -> String {
     }
 }
 
-/// Throttled progress callback for the core's `&dyn Fn(u64)`.
+/// Throttled progress callback for the core's `&dyn Fn(u64)`: at most one
+/// event per `PROGRESS_STEP` bytes and per `PROGRESS_INTERVAL`, plus the
+/// first and last, so a multi-GB transfer doesn't flood the app's main thread.
 fn progress_fn(
     bridge: Arc<Bridge>,
     id: Option<u64>,
@@ -575,10 +702,18 @@ fn progress_fn(
     outgoing: bool,
 ) -> Box<dyn Fn(u64) + Send + Sync> {
     let last = AtomicU64::new(0);
+    let start = Instant::now();
+    // Milliseconds since `start` of the last event; u64::MAX = none yet.
+    let last_at = AtomicU64::new(u64::MAX);
     Box::new(move |bytes: u64| {
         let prev = last.load(Ordering::Relaxed);
-        if bytes >= total || bytes.saturating_sub(prev) >= PROGRESS_STEP || bytes < prev {
+        let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        let prev_at = last_at.load(Ordering::Relaxed);
+        let first = prev_at == u64::MAX;
+        let due = bytes.saturating_sub(prev) >= PROGRESS_STEP && now.saturating_sub(prev_at) >= PROGRESS_INTERVAL_MS;
+        if first || bytes >= total || bytes < prev || due {
             last.store(bytes, Ordering::Relaxed);
+            last_at.store(now, Ordering::Relaxed);
             bridge.emit(Event::FileProgress { id, name: name.clone(), bytes, total, outgoing });
         }
     })

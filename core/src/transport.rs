@@ -25,9 +25,10 @@
 //!   `seq` counts every input event the sender sends; the receiver uses it to
 //!   drop pointer moves that arrive after a newer one on the other path.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -50,8 +51,16 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `close` waits for the peer to acknowledge `Bye` by closing.
 const BYE_GRACE: Duration = Duration::from_millis(500);
-/// How long the receiver waits for a missing frame before skipping the gap.
+/// How long the receiver waits for a missing frame before skipping the gap
+/// (the minimum: it grows with the RTT, up to [`FRAME_REORDER_MAX`], so a
+/// QUIC retransmission can still land).
 const FRAME_REORDER_WAIT: Duration = Duration::from_millis(30);
+const FRAME_REORDER_MAX: Duration = Duration::from_millis(120);
+/// While waiting for a keyframe after a discontinuity, ask again this often.
+const KEYFRAME_RETRY: Duration = Duration::from_millis(300);
+/// Minimum gap between keyframe requests for different losses (a keyframe
+/// was delivered in between).
+const KEYFRAME_MIN_GAP: Duration = Duration::from_millis(100);
 /// Upper bound on waiting for a frame whose payload is still arriving.
 const FRAME_INFLIGHT_WAIT: Duration = Duration::from_secs(1);
 /// A buffered frame older than this means the consumer is behind real time.
@@ -417,11 +426,22 @@ fn framed<T: Serialize>(msg: &T) -> crate::Result<Vec<u8>> {
 // Receive queues
 
 /// Incoming video frames, reordered by sequence number.
+///
+/// After any discontinuity (a skipped or dropped frame, or the start of the
+/// stream) the queue is *unsynced*: it hands out no predicted frame until a
+/// keyframe arrives, because a decoder fed frames whose references are
+/// missing shows a stale or corrupt picture, often without an error. While
+/// unsynced and frames keep coming, it asks the sender for a keyframe
+/// (through the `request` callback of [`FrameQueue::pop`]) every
+/// [`KEYFRAME_RETRY`] until one is delivered. A loss after a keyframe was
+/// delivered may ask again after only [`KEYFRAME_MIN_GAP`].
 #[derive(Default)]
 struct FrameQueue {
     state: StdMutex<FrameState>,
     notify: Notify,
     consumer: AsyncMutex<()>,
+    /// How long to wait for a missing frame, in µs (0 = [`FRAME_REORDER_WAIT`]).
+    reorder_wait_us: AtomicU64,
 }
 
 #[derive(Default)]
@@ -429,9 +449,39 @@ struct FrameState {
     buf: BTreeMap<u32, (FrameHeader, Vec<u8>, Instant)>,
     /// Next sequence number the consumer expects.
     next: Option<u32>,
-    /// Frames whose header has arrived but whose payload is still in flight.
-    inflight: BTreeSet<u32>,
+    /// Frames whose header has arrived but whose payload is still in flight (seq -> flags).
+    inflight: BTreeMap<u32, u8>,
     closed: bool,
+    /// A keyframe was delivered since the last discontinuity.
+    synced: bool,
+    last_request: Option<Instant>,
+    /// A keyframe was delivered since `last_request`: a new loss may ask sooner.
+    key_since_request: bool,
+    delivered: u64,
+    lost: u64,
+    keyframes_requested: u64,
+}
+
+/// Video receive counters of a [`Session`], for the UI and logs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// Frames returned by [`Session::recv_frame`].
+    pub delivered: u64,
+    /// Frames never returned: missing or late, or dropped while waiting
+    /// for a keyframe after a discontinuity.
+    pub lost: u64,
+    /// `RequestKeyframe` messages sent (automatic and [`Session::request_keyframe`]).
+    pub keyframes_requested: u64,
+    /// True while predicted frames are held back until a keyframe arrives.
+    pub awaiting_keyframe: bool,
+}
+
+fn is_key(h: &FrameHeader) -> bool {
+    h.is_keyframe()
+}
+
+fn is_config(h: &FrameHeader) -> bool {
+    h.flags & proto::frame_flags::CONFIG != 0
 }
 
 impl FrameState {
@@ -444,6 +494,56 @@ impl FrameState {
             _ => false,
         }
     }
+
+    /// Move past `seq` (delivered or dropped), counting the frames skipped.
+    fn advance(&mut self, seq: u32, delivered: bool) {
+        if let Some(n) = self.next {
+            if seq > n {
+                self.lost += u64::from(seq - n);
+            }
+        }
+        if delivered {
+            self.delivered += 1;
+        } else {
+            self.lost += 1;
+        }
+        self.next = Some(seq.wrapping_add(1));
+    }
+
+    /// Rate-limited: true if a keyframe request should be sent now.
+    fn take_request(&mut self, now: Instant) -> bool {
+        if self.last_request.is_some_and(|t| now.saturating_duration_since(t) < self.request_gap()) {
+            return false;
+        }
+        self.last_request = Some(now);
+        self.key_since_request = false;
+        self.keyframes_requested += 1;
+        true
+    }
+
+    fn request_gap(&self) -> Duration {
+        if self.key_since_request {
+            KEYFRAME_MIN_GAP
+        } else {
+            KEYFRAME_RETRY
+        }
+    }
+
+    /// A keyframe is buffered or on its way, so asking for one is pointless.
+    fn keyframe_coming(&self) -> bool {
+        let from = self.next.unwrap_or(0);
+        self.buf.values().any(|(h, _, _)| is_key(h))
+            || self.inflight.range(from..).any(|(_, f)| f & proto::frame_flags::KEYFRAME != 0)
+    }
+
+    fn stats(&self) -> FrameStats {
+        FrameStats {
+            delivered: self.delivered,
+            lost: self.lost,
+            keyframes_requested: self.keyframes_requested,
+            awaiting_keyframe: !self.synced,
+        }
+    }
 }
 
 impl FrameQueue {
@@ -452,8 +552,8 @@ impl FrameQueue {
     }
 
     /// A frame header arrived; its payload is on the way.
-    fn begin(&self, seq: u32) {
-        lock(&self.state).inflight.insert(seq);
+    fn begin(&self, header: &FrameHeader) {
+        lock(&self.state).inflight.insert(header.seq, header.flags);
     }
 
     /// A frame announced with `begin` will not complete.
@@ -472,8 +572,10 @@ impl FrameQueue {
         if let Some(next) = st.next {
             if header.seq < next {
                 // Sender restart (see is_stale): start over from this keyframe.
+                debug!(seq = header.seq, next, "sender restarted its frame numbering");
                 st.buf.clear();
                 st.next = None;
+                st.synced = false;
             }
         }
         st.buf.insert(header.seq, (header, data, Instant::now()));
@@ -489,15 +591,36 @@ impl FrameQueue {
         self.notify.notify_one();
     }
 
-    async fn pop(&self) -> Option<(FrameHeader, Vec<u8>)> {
+    fn stats(&self) -> FrameStats {
+        lock(&self.state).stats()
+    }
+
+    /// Wait for a missing frame (header not seen yet) this long before skipping it.
+    fn set_reorder_wait(&self, wait: Duration) {
+        self.reorder_wait_us.store(wait.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    fn reorder_wait(&self) -> Duration {
+        match self.reorder_wait_us.load(Ordering::Relaxed) {
+            0 => FRAME_REORDER_WAIT,
+            us => Duration::from_micros(us),
+        }
+    }
+
+    /// Next frame to hand to the decoder. `request` is called (outside the
+    /// lock, rate-limited) when the sender should produce a keyframe.
+    async fn pop(&self, request: &(dyn Fn() + Sync)) -> Option<(FrameHeader, Vec<u8>)> {
         let _consumer = self.consumer.lock().await;
-        loop {
-            let wait = {
+        let reorder_wait = self.reorder_wait();
+        'pop: loop {
+            let mut ask = false;
+            let wait = 'decide: {
                 let mut st = lock(&self.state);
+                let now = Instant::now();
                 // Behind real time: skip everything older than the newest buffered keyframe.
                 if let Some((_, (_, _, arrived))) = st.buf.first_key_value() {
-                    if arrived.elapsed() > FRAME_BEHIND {
-                        if let Some(key) = st.buf.iter().rev().find(|(_, (h, _, _))| h.is_keyframe()).map(|(s, _)| *s) {
+                    if now.saturating_duration_since(*arrived) > FRAME_BEHIND {
+                        if let Some(key) = st.buf.iter().rev().find(|(_, (h, _, _))| is_key(h)).map(|(s, _)| *s) {
                             let skipped = st.buf.range(..key).count();
                             if skipped > 0 {
                                 debug!(skipped, key, "receiver behind; skipping to keyframe");
@@ -506,38 +629,70 @@ impl FrameQueue {
                         }
                     }
                 }
-                match st.buf.first_key_value() {
-                    Some((&seq, (header, _, arrived))) => {
-                        let from = st.next.unwrap_or(0);
-                        let earlier_inflight = from < seq && st.inflight.range(from..seq).next().is_some();
-                        let waited = arrived.elapsed();
-                        let ready = if earlier_inflight {
-                            // An earlier frame is still arriving (e.g. a big keyframe): wait for it.
-                            waited >= FRAME_INFLIGHT_WAIT
-                        } else {
-                            match st.next {
-                                Some(n) => seq == n || waited >= FRAME_REORDER_WAIT,
-                                // Stream start: frame 0 (usually the codec CONFIG) may still be
-                                // racing on its own stream, so a later keyframe waits briefly.
-                                None => {
-                                    seq == 0
-                                        || header.flags & proto::frame_flags::CONFIG != 0
-                                        || waited >= FRAME_REORDER_WAIT
-                                }
-                            }
-                        };
-                        if ready {
-                            let (header, data, _) = st.buf.remove(&seq).expect("present");
-                            st.next = Some(seq.wrapping_add(1));
-                            return Some((header, data));
-                        }
-                        let limit = if earlier_inflight { FRAME_INFLIGHT_WAIT } else { FRAME_REORDER_WAIT };
-                        Some(limit.saturating_sub(waited))
+                let Some((&seq, (header, _, arrived))) = st.buf.first_key_value() else {
+                    break 'decide if st.closed { return None } else { None };
+                };
+                let (key, config) = (is_key(header), is_config(header));
+                let from = st.next.unwrap_or(0);
+                let earlier_inflight = from < seq && st.inflight.range(from..seq).next().is_some();
+                let config_inflight = from < seq
+                    && st.inflight.range(from..seq).any(|(_, f)| f & proto::frame_flags::CONFIG != 0);
+                let waited = now.saturating_duration_since(*arrived);
+                let ready = match st.next {
+                    // Mid-stream, a keyframe makes everything before it obsolete,
+                    // unless the codec config it may need is still arriving.
+                    Some(_) if key && !config_inflight => true,
+                    // An earlier frame is still arriving (e.g. a big keyframe): wait for it.
+                    _ if earlier_inflight => waited >= FRAME_INFLIGHT_WAIT,
+                    Some(n) => seq == n || waited >= reorder_wait,
+                    // Stream start: frame 0 (usually the codec CONFIG) may still be
+                    // racing on its own stream, so a later keyframe waits briefly.
+                    None => seq == 0 || config || waited >= reorder_wait,
+                };
+                if !ready {
+                    let limit = if earlier_inflight { FRAME_INFLIGHT_WAIT } else { reorder_wait };
+                    break 'decide Some(limit.saturating_sub(waited));
+                }
+                let in_order = st.next.is_none_or(|n| n == seq);
+                if key || config || (st.synced && in_order) {
+                    let (header, data, _) = st.buf.remove(&seq).expect("present");
+                    st.advance(seq, true);
+                    if key {
+                        st.synced = true;
+                        st.key_since_request = true;
                     }
-                    None if st.closed => return None,
-                    None => None,
+                    return Some((header, data));
+                }
+                // A predicted frame after a discontinuity: its references are gone.
+                if st.synced {
+                    debug!(seq, expected = ?st.next, "frame gap; waiting for a keyframe");
+                    st.synced = false;
+                }
+                ask = !st.keyframe_coming() && st.take_request(now);
+                if st.buf.range(seq..).any(|(_, (h, _, _))| is_key(h) || is_config(h))
+                    || waited >= FRAME_BEHIND
+                {
+                    // Useless: drop it. (Held briefly otherwise, in case a late
+                    // keyframe numbered before it still lands.)
+                    st.buf.remove(&seq);
+                    st.advance(seq, false);
+                    if !ask {
+                        continue 'pop;
+                    }
+                    None
+                } else {
+                    let gap = st.request_gap();
+                    let retry = st.last_request.map_or(gap, |t| gap.saturating_sub(now.saturating_duration_since(t)));
+                    Some((FRAME_BEHIND - waited).min(retry).max(Duration::from_millis(1)))
                 }
             };
+            if ask {
+                debug!("requesting keyframe");
+                request();
+                if wait.is_none() {
+                    continue;
+                }
+            }
             match wait {
                 Some(d) => {
                     let _ = tokio::time::timeout(d, self.notify.notified()).await;
@@ -582,7 +737,7 @@ impl InputQueue {
         if let Input::Pointer { buttons, .. } = &mut event {
             if from_datagram {
                 *buttons = st.buttons;
-            } else if st.buttons_seq.map_or(true, |s| !seq_older(seq, s)) {
+            } else if st.buttons_seq.is_none_or(|s| !seq_older(seq, s)) {
                 st.buttons = *buttons;
                 st.buttons_seq = Some(seq);
             }
@@ -841,8 +996,54 @@ impl Session {
     }
 
     /// Next complete frame, in sequence order where possible; stale frames are skipped.
+    ///
+    /// After a discontinuity (a frame lost, late or skipped, or a sender
+    /// restart) predicted frames are held back until the next keyframe, and
+    /// `RequestKeyframe` is sent automatically about every 300 ms until one
+    /// arrives. So every frame returned can be decoded cleanly. Counters:
+    /// [`Session::frame_stats`].
     pub async fn recv_frame(&self) -> crate::Result<(FrameHeader, Vec<u8>)> {
-        self.inner.frames.pop().await.ok_or_else(|| self.closed_err())
+        let rtt = self.inner.conn.rtt();
+        self.inner.frames.set_reorder_wait((rtt * 3 / 2 + Duration::from_millis(10)).clamp(FRAME_REORDER_WAIT, FRAME_REORDER_MAX));
+        let request = || self.spawn_keyframe_request();
+        self.inner.frames.pop(&request).await.ok_or_else(|| self.closed_err())
+    }
+
+    /// Video receive counters (frames delivered and lost, keyframe requests).
+    pub fn frame_stats(&self) -> FrameStats {
+        self.inner.frames.stats()
+    }
+
+    /// Frames that were never returned by `recv_frame` (see [`FrameStats::lost`]).
+    pub fn frames_lost(&self) -> u64 {
+        self.frame_stats().lost
+    }
+
+    /// `RequestKeyframe` messages sent so far (see [`FrameStats::keyframes_requested`]).
+    pub fn keyframes_requested(&self) -> u64 {
+        self.frame_stats().keyframes_requested
+    }
+
+    /// Ask the host for a keyframe (e.g. after a decode error). Rate-limited
+    /// together with the automatic requests: one per 300 ms while waiting for
+    /// the same keyframe, 100 ms after one was delivered. Returns false
+    /// if this call was absorbed by the limit. Does not block; call it inside
+    /// a tokio runtime.
+    pub fn request_keyframe(&self) -> bool {
+        let send = lock(&self.inner.frames.state).take_request(Instant::now());
+        if send {
+            self.spawn_keyframe_request();
+        }
+        send
+    }
+
+    fn spawn_keyframe_request(&self) {
+        let s = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = s.send_control(&Control::RequestKeyframe).await {
+                debug!("keyframe request failed: {e:#}");
+            }
+        });
     }
 
     /// Pointer moves go as unreliable datagrams (latest wins); everything
@@ -1122,7 +1323,7 @@ async fn handle_uni(mut recv: quinn::RecvStream, frames: &FrameQueue, inputs: &I
                 let _ = recv.stop(STREAM_STALE.into());
                 return Ok(());
             }
-            frames.begin(header.seq);
+            frames.begin(&header);
             match recv.read_to_end(header.len as usize).await {
                 Ok(data) if data.len() == header.len as usize => frames.push(header, data),
                 Ok(_) => {
@@ -1328,73 +1529,152 @@ mod tests {
         FrameHeader { seq, pts_us: 0, flags: if key { proto::frame_flags::KEYFRAME } else { 0 }, width: 1, height: 1, len: 0 }
     }
 
+    fn nop() {}
+
     #[tokio::test]
     async fn frame_queue_reorders_and_skips() {
         let q = FrameQueue::default();
         q.push(frame(1, false), vec![]);
         q.push(frame(0, true), vec![]);
-        assert_eq!(q.pop().await.unwrap().0.seq, 0);
-        assert_eq!(q.pop().await.unwrap().0.seq, 1);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 0);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 1);
         // Frame 2's payload is still arriving: 3 waits for it beyond the reorder window.
-        q.begin(2);
+        q.begin(&frame(2, false));
         q.push(frame(3, false), vec![]);
         let q2 = &q;
-        let (popped, ()) = tokio::join!(q2.pop(), async {
+        let (popped, ()) = tokio::join!(q2.pop(&nop), async {
             tokio::time::sleep(FRAME_REORDER_WAIT * 3).await;
             q2.push(frame(2, false), vec![]);
         });
         assert_eq!(popped.unwrap().0.seq, 2);
-        assert_eq!(q.pop().await.unwrap().0.seq, 3);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 3);
         // A non-keyframe first frame waits briefly for an earlier keyframe.
         let fresh = FrameQueue::default();
         fresh.push(frame(11, false), vec![]);
         fresh.push(frame(10, true), vec![]);
-        assert_eq!(fresh.pop().await.unwrap().0.seq, 10);
+        assert_eq!(fresh.pop(&nop).await.unwrap().0.seq, 10);
         // Stream start: a keyframe that overtakes the CONFIG frame (seq 0) waits for it.
         let start = FrameQueue::default();
         start.push(frame(1, true), vec![]);
         let start2 = &start;
-        let (first, ()) = tokio::join!(start2.pop(), async {
+        let (first, ()) = tokio::join!(start2.pop(&nop), async {
             tokio::time::sleep(FRAME_REORDER_WAIT / 3).await;
             let config = FrameHeader { flags: proto::frame_flags::CONFIG, ..frame(0, false) };
             start2.push(config, vec![]);
         });
         assert_eq!(first.unwrap().0.seq, 0);
-        assert_eq!(start.pop().await.unwrap().0.seq, 1);
-        // An abandoned in-flight frame stops blocking.
-        q.begin(4);
-        q.push(frame(5, false), vec![]);
+        assert_eq!(start.pop(&nop).await.unwrap().0.seq, 1);
+        // An abandoned in-flight frame stops blocking the keyframe after it.
+        q.begin(&frame(4, false));
+        q.push(frame(5, true), vec![]);
         q.abandon(4);
-        assert_eq!(q.pop().await.unwrap().0.seq, 5);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 5);
         assert!(q.is_stale(&frame(4, false)));
         q.push(frame(7, false), vec![]);
         q.push(frame(6, false), vec![]);
-        assert_eq!(q.pop().await.unwrap().0.seq, 6);
-        assert_eq!(q.pop().await.unwrap().0.seq, 7);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 6);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 7);
         // Gap: 9 arrives before 8 (header not seen yet); 8 arrives within the reorder window.
         q.push(frame(9, false), vec![]);
         q.push(frame(8, false), vec![]);
-        assert_eq!(q.pop().await.unwrap().0.seq, 8);
-        assert_eq!(q.pop().await.unwrap().0.seq, 9);
-        // Missing frame 10 is skipped after the reorder wait; late 10 is then dropped.
-        q.push(frame(11, false), vec![]);
-        assert_eq!(q.pop().await.unwrap().0.seq, 11);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 8);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 9);
+        // Missing frame 10: keyframe 11 makes it obsolete at once; late 10 is then dropped.
+        q.push(frame(11, true), vec![]);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 11);
         assert!(q.is_stale(&frame(10, false)));
         // Behind real time: frames older than the newest keyframe are skipped.
         for s in 12..16 {
             q.push(frame(s, s == 14), vec![]);
         }
         tokio::time::sleep(FRAME_BEHIND + Duration::from_millis(20)).await;
-        assert_eq!(q.pop().await.unwrap().0.seq, 14);
-        assert_eq!(q.pop().await.unwrap().0.seq, 15);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 14);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 15);
         // A late keyframe is dropped, but one far below means the sender restarted.
         assert!(q.is_stale(&frame(13, true)));
         q.push(frame(5000, true), vec![]);
-        assert_eq!(q.pop().await.unwrap().0.seq, 5000);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 5000);
         q.push(frame(0, true), vec![]);
-        assert_eq!(q.pop().await.unwrap().0.seq, 0);
+        assert_eq!(q.pop(&nop).await.unwrap().0.seq, 0);
+        assert!(!q.stats().awaiting_keyframe);
         q.close();
-        assert!(q.pop().await.is_none());
+        assert!(q.pop(&nop).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn frame_queue_holds_predicted_frames_after_a_gap_and_requests_keyframes() {
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let request = || {
+            asked.fetch_add(1, Ordering::Relaxed);
+        };
+        let q = FrameQueue::default();
+        q.push(frame(0, true), vec![]);
+        q.push(frame(1, false), vec![]);
+        assert_eq!(q.pop(&request).await.unwrap().0.seq, 0);
+        assert_eq!(q.pop(&request).await.unwrap().0.seq, 1);
+        assert_eq!(q.stats(), FrameStats { delivered: 2, lost: 0, keyframes_requested: 0, awaiting_keyframe: false });
+
+        // Frame 2 is lost: 3.. are not delivered, a keyframe is requested, and
+        // again every KEYFRAME_RETRY while predicted frames keep coming.
+        let t0 = Instant::now();
+        let feeder = async {
+            for s in 3..30u32 {
+                q.push(frame(s, false), vec![]);
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+            q.push(frame(30, true), vec![]);
+            q.push(frame(31, false), vec![]);
+        };
+        let (got, ()) = tokio::join!(q.pop(&request), feeder);
+        assert_eq!(got.unwrap().0.seq, 30, "first frame after the gap is the keyframe");
+        assert_eq!(q.pop(&request).await.unwrap().0.seq, 31);
+        let n = asked.load(Ordering::Relaxed);
+        let expect = (t0.elapsed().as_millis() / KEYFRAME_RETRY.as_millis()) as u32;
+        assert!(n >= 2 && n <= expect + 1, "{n} keyframe requests in {:?}", t0.elapsed());
+        let st = q.stats();
+        assert_eq!((st.delivered, st.lost, st.keyframes_requested), (4, 28, u64::from(n)));
+        assert!(!st.awaiting_keyframe);
+
+        // A requested keyframe that arrives after later predicted frames is still used.
+        let late = FrameQueue::default();
+        late.push(frame(0, true), vec![]);
+        assert_eq!(late.pop(&nop).await.unwrap().0.seq, 0);
+        late.push(frame(2, false), vec![]);
+        late.push(frame(3, false), vec![]);
+        let late2 = &late;
+        let (got, ()) = tokio::join!(late2.pop(&nop), async {
+            tokio::time::sleep(FRAME_REORDER_WAIT * 2).await;
+            late2.push(frame(1, true), vec![]);
+        });
+        assert_eq!(got.unwrap().0.seq, 1);
+        assert_eq!(late.pop(&nop).await.unwrap().0.seq, 2);
+        assert_eq!(late.pop(&nop).await.unwrap().0.seq, 3);
+        assert_eq!(late.stats().lost, 0);
+
+        // No request while the keyframe's payload is already on its way.
+        let coming = FrameQueue::default();
+        coming.push(frame(0, true), vec![]);
+        assert_eq!(coming.pop(&nop).await.unwrap().0.seq, 0);
+        coming.begin(&frame(2, true));
+        coming.push(frame(3, false), vec![]);
+        let before = asked.load(Ordering::Relaxed);
+        let coming2 = &coming;
+        let (got, ()) = tokio::join!(coming2.pop(&request), async {
+            tokio::time::sleep(FRAME_REORDER_WAIT * 3).await;
+            coming2.push(frame(2, true), vec![]);
+        });
+        assert_eq!(got.unwrap().0.seq, 2);
+        assert_eq!(asked.load(Ordering::Relaxed), before);
+
+        // Stream start without a keyframe: ask for one.
+        let start = FrameQueue::default();
+        start.push(frame(7, false), vec![]);
+        let (got, ()) = tokio::join!(start.pop(&request), async {
+            tokio::time::sleep(FRAME_REORDER_WAIT * 3).await;
+            start.push(frame(8, true), vec![]);
+        });
+        assert_eq!(got.unwrap().0.seq, 8);
+        assert_eq!(asked.load(Ordering::Relaxed), before + 1);
     }
 
     #[tokio::test]

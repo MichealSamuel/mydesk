@@ -26,6 +26,9 @@ pub enum Event {
     FileSaved { id: u64, name: String, path: String },
     /// An outgoing file was delivered.
     FileSent { name: String },
+    /// A transfer failed or was cut off. `id` is the offer id for incoming
+    /// files and `None` for outgoing ones (see `FileProgress`).
+    FileFailed { id: Option<u64>, name: String, outgoing: bool, msg: String },
     /// The controller wants a keyframe (loss, or a frame was dropped locally).
     KeyframeRequested,
     /// Clipboard text from the peer.
@@ -199,6 +202,10 @@ mod tests {
         let e = Event::FileSaved { id: 7, name: "a b.pdf".into(), path: "/data/x/a b.pdf".into() };
         assert_eq!(v(&e), json!({"type":"FileSaved","id":7,"name":"a b.pdf","path":"/data/x/a b.pdf"}));
         assert_eq!(v(&Event::FileSent { name: "n".into() }), json!({"type":"FileSent","name":"n"}));
+        let e = Event::FileFailed { id: Some(7), name: "v.mp4".into(), outgoing: false, msg: "lost".into() };
+        assert_eq!(v(&e), json!({"type":"FileFailed","id":7,"name":"v.mp4","outgoing":false,"msg":"lost"}));
+        let e = Event::FileFailed { id: None, name: "p.jpg".into(), outgoing: true, msg: "declined".into() };
+        assert_eq!(v(&e), json!({"type":"FileFailed","id":null,"name":"p.jpg","outgoing":true,"msg":"declined"}));
     }
 
     #[test]

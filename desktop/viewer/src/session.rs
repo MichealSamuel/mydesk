@@ -2,9 +2,10 @@
 //!
 //! [`request_control`] performs the SessionRequest / SessionDecision exchange.
 //! [`ActiveSession::start`] then runs the session's background tasks: frame
-//! receive into the decoder, control messages, ~200 ms receiver reports,
-//! keyframe requests, input sending and file transfers. Everything the app
-//! needs to know is reported through a [`Sink`].
+//! receive into the decoder, control messages, ~200 ms receiver reports (and a
+//! once-a-second video stats line in the log), keyframe requests, input
+//! sending and file transfers. Everything the app needs to know is reported
+//! through a [`Sink`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,10 +19,11 @@ use mydesk_core::Session;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-use crate::video::VideoDecoder;
+use crate::video::{VideoDecoder, VideoStats};
 
 pub const REPORT_INTERVAL: Duration = Duration::from_millis(200);
-const KEYFRAME_MIN_GAP: Duration = Duration::from_millis(300);
+/// Receiver reports per video stats log line (one line a second).
+const REPORTS_PER_LOG: u32 = 5;
 
 /// A file transfer, outgoing (local counter) or incoming (peer's offer id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,14 +181,16 @@ impl ActiveSession {
             );
         }
 
-        // Receiver reports + RTT, every ~200 ms.
+        // Receiver reports + RTT, every ~200 ms; a stats log line every second.
         {
             let (s, sink, stats) = (session.clone(), sink.clone(), video.stats.clone());
             tasks.push(
                 tokio::spawn(async move {
                     let mut tick = tokio::time::interval(REPORT_INTERVAL);
+                    let mut log = StatsLog::default();
                     loop {
                         tick.tick().await;
+                        log.tick(&s, &stats);
                         let report = Control::ReceiverReport {
                             last_seq: stats.last_seq.load(Ordering::Relaxed),
                             decode_queue: stats.queued.load(Ordering::Relaxed),
@@ -203,25 +207,18 @@ impl ActiveSession {
             );
         }
 
-        // Keyframe requests, rate-limited.
+        // Keyframe requests from the decoder. The core rate-limits them (one per
+        // 300 ms, shared with its own requests after network loss); the decoder
+        // asks again for every frame it skips, so requests repeat until a
+        // keyframe arrives.
         {
             let s = session.clone();
             tasks.push(
                 tokio::spawn(async move {
-                    let mut last: Option<Instant> = None;
                     while kf_rx.recv().await.is_some() {
                         while kf_rx.try_recv().is_ok() {}
-                        if let Some(t) = last {
-                            let since = t.elapsed();
-                            if since < KEYFRAME_MIN_GAP {
-                                tokio::time::sleep(KEYFRAME_MIN_GAP - since).await;
-                                while kf_rx.try_recv().is_ok() {}
-                            }
-                        }
-                        last = Some(Instant::now());
-                        tracing::debug!("requesting keyframe");
-                        if s.send_control(&Control::RequestKeyframe).await.is_err() {
-                            break;
+                        if s.request_keyframe() {
+                            tracing::debug!("requesting keyframe (decoder)");
                         }
                     }
                 })
@@ -354,6 +351,41 @@ impl ActiveSession {
 impl Drop for ActiveSession {
     fn drop(&mut self) {
         self.abort_all();
+    }
+}
+
+/// One info line a second with the video health, for the console log.
+#[derive(Default)]
+struct StatsLog {
+    ticks: u32,
+    decoded: u64,
+    lost: u64,
+    at: Option<Instant>,
+}
+
+impl StatsLog {
+    fn tick(&mut self, s: &Session, stats: &VideoStats) {
+        self.ticks += 1;
+        if !self.ticks.is_multiple_of(REPORTS_PER_LOG) {
+            return;
+        }
+        let now = Instant::now();
+        let decoded = stats.decoded.load(Ordering::Relaxed);
+        let net = s.frame_stats();
+        let secs = self.at.map_or(1.0, |t| (now - t).as_secs_f64().max(0.001));
+        let fps = (decoded - self.decoded) as f64 / secs;
+        tracing::info!(
+            "video: {fps:.1} fps, lost {} (+{}), keyframe requests {}, decode errors {}, skipped {}, queue {}, rtt {} ms{}",
+            net.lost,
+            net.lost - self.lost,
+            net.keyframes_requested,
+            stats.decode_errors.load(Ordering::Relaxed),
+            stats.dropped.load(Ordering::Relaxed),
+            stats.queued.load(Ordering::Relaxed),
+            s.rtt().as_millis(),
+            if net.awaiting_keyframe { ", waiting for a keyframe" } else { "" },
+        );
+        (self.decoded, self.lost, self.at) = (decoded, net.lost, Some(now));
     }
 }
 

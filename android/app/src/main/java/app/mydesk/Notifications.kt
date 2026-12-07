@@ -14,16 +14,19 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import app.mydesk.capture.ScreenCaptureService
+import app.mydesk.core.TransferSummary
 import app.mydesk.ui.MainActivity
 
 object Notifications {
     const val CHANNEL_SESSION = "session"
     const val CHANNEL_SHARING = "sharing"
     const val CHANNEL_FILES = "files"
+    const val CHANNEL_TRANSFERS = "transfers"
 
     const val ID_SHARING = 1
     private const val ID_REQUEST = 2
     private const val ID_FILES = 3
+    const val ID_TRANSFER = 4
 
     /** Notification channels exist on every supported version (minSdk 26). */
     fun createChannels(ctx: Context) {
@@ -36,6 +39,10 @@ object Notifications {
         )
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_FILES, ctx.getString(R.string.channel_files), NotificationManager.IMPORTANCE_DEFAULT),
+        )
+        // Silent: progress updates every second must not buzz.
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_TRANSFERS, "File transfers in progress", NotificationManager.IMPORTANCE_LOW),
         )
     }
 
@@ -79,6 +86,23 @@ object Notifications {
             .addAction(0, "Stop", stop)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
+    }
+
+    /** Ongoing notification of TransferService: what moves, with a progress bar. */
+    fun transfer(ctx: Context, summary: TransferSummary?): Notification {
+        val b = NotificationCompat.Builder(ctx, CHANNEL_TRANSFERS)
+            .setSmallIcon(R.drawable.ic_stat_mydesk)
+            .setContentTitle(summary?.title ?: "MyDesk file transfer")
+            .setContentText(summary?.text ?: "Finishing…")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setContentIntent(openAppIntent(ctx))
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+        val pct = summary?.percent ?: -1
+        b.setProgress(100, pct.coerceAtLeast(0), pct < 0)
+        return b.build()
     }
 
     fun showSessionRequest(ctx: Context, peerName: String, control: Boolean) {

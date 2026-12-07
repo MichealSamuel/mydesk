@@ -31,8 +31,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,6 +70,7 @@ fun HomeScreen(
     onConnect: (TrustedDevice) -> Unit,
     onForget: (TrustedDevice) -> Unit,
     onDisconnect: () -> Unit,
+    onCancelConnect: () -> Unit,
     onSendFiles: () -> Unit,
     onSettings: () -> Unit,
     modifier: Modifier = Modifier,
@@ -126,9 +129,13 @@ fun HomeScreen(
             }
         }
 
-        ConnectionCard(connection, myself, onDisconnect)
+        ConnectionCard(connection, myself, onDisconnect, onCancelConnect)
 
-        val from = (connection as? Connection.Connected)?.peer
+        val from = when (connection) {
+            is Connection.Connected -> connection.peer
+            is Connection.Sharing -> connection.peer
+            else -> null
+        }
         offers.forEach { o ->
             IncomingFileCard(o, from?.name ?: "Your PC", from?.color, onAccept = { onAcceptFile(o) }, onDecline = { onRejectFile(o) })
         }
@@ -183,12 +190,20 @@ fun HomeScreen(
 
 /** Connecting / connected (waiting for the PC's request), drawn as the link between the two devices. */
 @Composable
-private fun ConnectionCard(connection: Connection, myself: DeviceIdentity, onDisconnect: () -> Unit) {
+private fun ConnectionCard(connection: Connection, myself: DeviceIdentity, onDisconnect: () -> Unit, onCancel: () -> Unit) {
     val t = MyDeskTheme.tokens
     when (connection) {
         is Connection.Connecting -> MdCard(spacing = 12.dp) {
             LinkRenderer(LinkState.Searching, start = myself, end = DeviceIdentity("Your PC", null, DeviceKind.Desktop))
-            Text(connection.label, style = t.type.bodyStrong, color = t.ink)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    connection.label,
+                    style = t.type.bodyStrong,
+                    color = t.ink,
+                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                )
+                MdButton("Cancel", onCancel, kind = ButtonKind.Secondary, height = 40.dp, fill = false, fontSize = 14)
+            }
         }
         is Connection.Connected -> MdCard(spacing = 14.dp) {
             val peer = connection.peer

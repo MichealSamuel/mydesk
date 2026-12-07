@@ -34,6 +34,9 @@ sealed interface CoreEvent {
 
     data class FileSent(val name: String) : CoreEvent
 
+    /** A transfer failed; [id] is the offer id (incoming) or null (outgoing). */
+    data class FileFailed(val id: Long?, val name: String, val outgoing: Boolean, val msg: String) : CoreEvent
+
     data object KeyframeRequested : CoreEvent
 
     data class Clipboard(val text: String) : CoreEvent
@@ -66,6 +69,12 @@ sealed interface CoreEvent {
                 )
                 "FileSaved" -> FileSaved(o.getLong("id"), o.getString("name"), o.getString("path"))
                 "FileSent" -> FileSent(o.getString("name"))
+                "FileFailed" -> FileFailed(
+                    id = if (o.isNull("id")) null else o.getLong("id"),
+                    name = o.getString("name"),
+                    outgoing = o.getBoolean("outgoing"),
+                    msg = o.getString("msg"),
+                )
                 "KeyframeRequested" -> KeyframeRequested
                 "Clipboard" -> Clipboard(o.getString("text"))
                 "Disconnected" -> Disconnected(o.getString("reason"))

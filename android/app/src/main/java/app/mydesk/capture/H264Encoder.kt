@@ -22,9 +22,14 @@ fun interface FrameSink {
 
 /**
  * H.264 encoder with Surface input (fed by a VirtualDisplay), tuned for low
- * latency screen sharing: real-time priority, no B-frames, rare periodic
- * keyframes (the controller asks for one after loss), and frame repeat when
- * the screen is static.
+ * latency screen sharing: real-time priority, no B-frames, keyframes on
+ * request (the controller asks after loss) plus a periodic one every few
+ * seconds as a safety net, and frame repeat when the screen is static.
+ *
+ * Adaptive bitrate: every keyframe request (the controller saw loss, or the
+ * core's send queue overflowed) steps the bitrate down 25%, at most once per
+ * second, to a floor of 1.2 Mbps. After 3 s without one it steps back up 10%
+ * every 3 s, up to the initial bitrate.
  */
 class H264Encoder private constructor(
     private val codec: MediaCodec,
@@ -40,6 +45,12 @@ class H264Encoder private constructor(
     private var running = true
     private var csd: ByteArray? = null
     private var lastSyncRequest = 0L
+    private val rateLock = Any()
+    private val initialBps = bitrateKbps * 1000
+    private val floorBps = min(MIN_BITRATE_BPS, initialBps)
+    private var currentBps = initialBps
+    private var lastStepDown = 0L
+    private var lastStepUp = SystemClock.elapsedRealtime()
     private val thread = Thread({ drain() }, "mydesk-encoder")
 
     init {
@@ -70,6 +81,7 @@ class H264Encoder private constructor(
                 false
             }
             if (!released || info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+            maybeStepUp()
         }
     }
 
@@ -102,8 +114,12 @@ class H264Encoder private constructor(
         }
     }
 
-    /** Ask for an IDR frame now (rate-limited to one per 250 ms). */
+    /**
+     * Ask for an IDR frame now (rate-limited to one per 250 ms). A request
+     * means loss or congestion, so it also steps the bitrate down.
+     */
     fun requestKeyframe() {
+        stepDown()
         val now = SystemClock.elapsedRealtime()
         if (now - lastSyncRequest < 250) return
         lastSyncRequest = now
@@ -111,6 +127,38 @@ class H264Encoder private constructor(
             codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
         } catch (e: IllegalStateException) {
             Log.w(TAG, "keyframe request failed", e)
+        }
+    }
+
+    private fun stepDown() {
+        synchronized(rateLock) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastStepDown < STEP_DOWN_GAP_MS) return
+            lastStepDown = now
+            setBitrate(max(floorBps, currentBps * 3 / 4))
+        }
+    }
+
+    /** Called on the drain thread after each output buffer. */
+    private fun maybeStepUp() {
+        synchronized(rateLock) {
+            if (currentBps >= initialBps) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastStepDown < STEP_UP_AFTER_MS || now - lastStepUp < STEP_UP_AFTER_MS) return
+            lastStepUp = now
+            setBitrate(min(initialBps, currentBps + currentBps / 10))
+        }
+    }
+
+    /** Caller holds [rateLock]. */
+    private fun setBitrate(bps: Int) {
+        if (bps == currentBps) return
+        try {
+            codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) })
+            Log.i(TAG, "bitrate ${currentBps / 1000} -> ${bps / 1000} kbps")
+            currentBps = bps
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "bitrate change failed", e)
         }
     }
 
@@ -141,7 +189,11 @@ class H264Encoder private constructor(
         const val MAX_LONG_SIDE = 1920
         const val FPS = 30
         private const val BITRATE_1080P_KBPS = 8000
-        private const val I_FRAME_INTERVAL_S = 60
+        /** Periodic IDR: a safety net if a keyframe request is lost or ignored. */
+        private const val I_FRAME_INTERVAL_S = 3
+        private const val MIN_BITRATE_BPS = 1_200_000
+        private const val STEP_DOWN_GAP_MS = 1000L
+        private const val STEP_UP_AFTER_MS = 3000L
         private const val REPEAT_AFTER_US = 100_000L
 
         /**
@@ -191,7 +243,8 @@ class H264Encoder private constructor(
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, kbps * 1000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
-                // Keyframes come on request (PARAMETER_KEY_REQUEST_SYNC_FRAME).
+                // Keyframes come on request (PARAMETER_KEY_REQUEST_SYNC_FRAME), plus
+                // one every few seconds in case a request or a keyframe is lost.
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_S)
                 // Re-send the last frame after 100 ms without changes (static screen).
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_AFTER_US)

@@ -12,6 +12,7 @@ import app.mydesk.Notifications
 import app.mydesk.capture.ScreenCaptureService
 import app.mydesk.control.ControlService
 import app.mydesk.files.FileSaver
+import app.mydesk.files.TransferService
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -61,6 +62,20 @@ data class OutgoingBatch(
         }
 }
 
+/** What the transfer notification shows. [percent] is -1 while it can't be measured. */
+data class TransferSummary(val title: String, val text: String, val percent: Int)
+
+/** An accepted incoming file: receiving, then (cache fallback only) being copied to Downloads. */
+private class IncomingFile(val name: String, val size: Long) {
+    var bytes = 0L
+    var saving = false
+}
+
+/** "Connect" on a paired PC: dials again with backoff until [deadline] (elapsedRealtime). */
+private class Reconnect(val device: TrustedDevice, val deadline: Long) {
+    var attempt = 1
+}
+
 data class TrustedDevice(
     val id: String,
     val name: String,
@@ -78,6 +93,8 @@ data class TrustedDevice(
  */
 object MyDeskCore {
     private const val TAG = "MyDeskCore"
+    private const val RECONNECT_WINDOW_MS = 10_000L
+    private val RETRY_BACKOFF_MS = longArrayOf(300, 600, 1200, 2400, 4000)
 
     @Volatile
     var handle: Long = 0L
@@ -105,6 +122,7 @@ object MyDeskCore {
     private val _fileOffers = MutableStateFlow<List<CoreEvent.FileOffer>>(emptyList())
     val fileOffers: StateFlow<List<CoreEvent.FileOffer>> = _fileOffers
 
+    /** Progress of the incoming file in flight (outgoing progress is in [outgoing]). */
     private val _transfer = MutableStateFlow<CoreEvent.FileProgress?>(null)
     val transfer: StateFlow<CoreEvent.FileProgress?> = _transfer
 
@@ -128,7 +146,19 @@ object MyDeskCore {
 
     /** Sizes for the "This session" list (main thread only). */
     private val sentSizes = HashMap<String, Long>()
-    private val savedSizes = HashMap<Long, Long>()
+
+    /** Accepted incoming files by offer id, until saved or failed (main thread only). */
+    private val incoming = LinkedHashMap<Long, IncomingFile>()
+
+    /** Cache copies of the files being sent, deleted once all of them ended (main thread only). */
+    private val outgoingCopies = ArrayList<String>()
+    private var outgoingLeft = 0
+
+    private var reconnect: Reconnect? = null
+    private val retryDial = Runnable { retryNow() }
+
+    /** A SessionRequest that arrived before Connected was handled (main thread only). */
+    private var earlyRequest: CoreEvent.SessionRequest? = null
 
     /** True while MainActivity is resumed (decides dialog vs notification). */
     @Volatile
@@ -157,6 +187,8 @@ object MyDeskCore {
         handle = h
         _fingerprint.value = NativeBridge.fingerprint(h).orEmpty()
         refreshTrusted()
+        // Nothing is in flight at process start: drop copies left by a killed process.
+        Thread({ FileSaver.clearCacheLeftovers(app) }, "mydesk-clean").start()
         pump = Thread({ pumpLoop(h) }, "mydesk-events").apply {
             isDaemon = true
             start()
@@ -179,17 +211,26 @@ object MyDeskCore {
     private fun dispatch(e: CoreEvent) {
         when (e) {
             is CoreEvent.Connected -> {
+                main.removeCallbacks(retryDial)
                 val peer = Peer(e.peerName, e.peerId, e.peerFingerprint, e.peerColor, e.newlyPaired)
                 _connection.value = Connection.Connected(peer)
                 say(if (e.newlyPaired) "Paired with ${e.peerName}" else "Connected to ${e.peerName}")
                 refreshTrusted()
                 flushOutgoing()
+                earlyRequest?.let {
+                    earlyRequest = null
+                    showRequest(peer, it)
+                }
             }
             is CoreEvent.SessionRequest -> {
-                val peer = currentPeer() ?: return
-                val paired = _trusted.value.firstOrNull { it.id == peer.id }?.addedUnix
-                _request.value = PendingRequest(peer, e.wantsControl, paired)
-                if (!uiVisible) Notifications.showSessionRequest(app, peer.name, e.wantsControl)
+                // The PC answered: the reconnect is done.
+                reconnect = null
+                val peer = currentPeer()
+                if (peer == null) {
+                    earlyRequest = e
+                    return
+                }
+                showRequest(peer, e)
             }
             is CoreEvent.Input -> {
                 val c = _connection.value
@@ -205,31 +246,16 @@ object MyDeskCore {
                 if (!uiVisible) Notifications.showFileOffer(app, currentPeer()?.name ?: "Your PC", e.name)
             }
             is CoreEvent.FileProgress -> {
-                _transfer.value = if (e.total > 0 && e.bytes >= e.total) null else e
-                if (e.outgoing) _outgoing.value = _outgoing.value?.copy(current = e)
+                if (e.outgoing) {
+                    _outgoing.value = _outgoing.value?.copy(current = e)
+                } else {
+                    _transfer.value = if (e.total > 0 && e.bytes >= e.total) null else e
+                    e.id?.let { incoming[it]?.bytes = e.bytes }
+                }
+                TransferService.refresh()
             }
-            is CoreEvent.FileSaved -> {
-                _transfer.value = null
-                Thread({
-                    val where = try {
-                        FileSaver.saveToDownloads(app, File(e.path), e.name)
-                    } catch (t: Exception) {
-                        Log.e(TAG, "save failed", t)
-                        null
-                    }
-                    main.post {
-                        if (where != null) {
-                            _sessionLog.value = _sessionLog.value + SessionItem(e.name, outgoing = false, size = savedSizes.remove(e.id) ?: 0L)
-                            say("Saved ${e.name} to $where")
-                            Notifications.showFileSaved(app, e.name, where)
-                        } else {
-                            say("Could not save ${e.name}")
-                        }
-                    }
-                }, "mydesk-save").start()
-            }
+            is CoreEvent.FileSaved -> onFileSaved(e)
             is CoreEvent.FileSent -> {
-                _transfer.value = null
                 _sessionLog.value = _sessionLog.value + SessionItem(e.name, outgoing = true, size = sentSizes.remove(e.name) ?: 0L)
                 val batch = _outgoing.value
                 if (batch != null && !batch.finished) {
@@ -237,42 +263,202 @@ object MyDeskCore {
                 } else {
                     say("Sent ${e.name}")
                 }
+                outgoingEnded()
+            }
+            is CoreEvent.FileFailed -> {
+                if (e.outgoing) {
+                    failBatch("Could not send ${e.name}: ${e.msg}")
+                    outgoingEnded()
+                } else {
+                    e.id?.let { incoming.remove(it) }
+                    if (_transfer.value?.id == e.id) _transfer.value = null
+                    TransferService.refresh()
+                }
+                Log.w(TAG, "transfer of ${e.name} failed: ${e.msg}")
+                say("Could not ${if (e.outgoing) "send" else "receive"} ${e.name}: ${e.msg}")
             }
             CoreEvent.KeyframeRequested -> ScreenCaptureService.instance?.requestKeyframe()
             is CoreEvent.Clipboard -> Unit // Phase 1
             is CoreEvent.Disconnected -> onDisconnected(e.reason)
             is CoreEvent.Failure -> {
                 Log.w(TAG, "core: ${e.msg}")
-                if (_connection.value is Connection.Connecting) {
+                val dialError = e.msg.startsWith("Dial:") || e.msg.startsWith("Reconnect:") || e.msg.startsWith("Pairing:")
+                if (dialError && _connection.value is Connection.Connecting) {
+                    // Only a failed network dial is worth retrying (not a bad code or a forgotten PC).
+                    if (e.msg.startsWith("Dial:") && scheduleRetry()) return
+                    val who = reconnect?.device?.name
+                    reconnect = null
                     _connection.value = Connection.Idle
                     pendingOutgoing.clear()
                     failBatch(e.msg)
+                    outgoingEnded(0)
+                    say(if (who != null) "Could not reach $who. Check that MyDesk is open on it and that both are on the same Wi-Fi." else e.msg)
+                    return
                 }
-                if (e.msg.startsWith("Send file")) failBatch(e.msg)
+                if (e.msg.startsWith("Send file")) {
+                    failBatch(e.msg)
+                    outgoingEnded()
+                }
+                if (e.msg.startsWith("Accept file")) {
+                    // Accepting failed before any byte arrived (session gone, offer unknown).
+                    incoming.entries.removeAll { !it.value.saving && it.value.bytes == 0L }
+                    TransferService.refresh()
+                }
                 say(e.msg)
             }
         }
     }
 
+    private fun showRequest(peer: Peer, e: CoreEvent.SessionRequest) {
+        val paired = _trusted.value.firstOrNull { it.id == peer.id }?.addedUnix
+        _request.value = PendingRequest(peer, e.wantsControl, paired)
+        if (!uiVisible) Notifications.showSessionRequest(app, peer.name, e.wantsControl)
+    }
+
     private fun onDisconnected(reason: String) {
         val wasSharing = _connection.value is Connection.Sharing
-        _connection.value = Connection.Idle
+        val wasWaiting = _connection.value is Connection.Connected && _request.value == null
         _request.value = null
+        earlyRequest = null
         _fileOffers.value = emptyList()
         _transfer.value = null
-        _sessionLog.value = emptyList()
-        pendingOutgoing.clear()
-        failBatch(reason)
+        // Transfers die with the connection; the core reports each as FileFailed too.
+        incoming.entries.removeAll { !it.value.saving }
         Notifications.cancelSessionRequest(app)
         if (wasSharing) ScreenCaptureService.instance?.stopFromCore()
         ControlService.instance?.setControlled(null)
         refreshTrusted()
+        TransferService.refresh()
+        // A reconnect that the PC dropped before asking for a session (it was
+        // still closing the old one, or busy) is retried within its window.
+        if (wasWaiting && reconnect != null && scheduleRetry()) return
+        reconnect = null
+        main.removeCallbacks(retryDial)
+        _connection.value = Connection.Idle
+        _sessionLog.value = emptyList()
+        pendingOutgoing.clear()
+        failBatch(reason)
+        outgoingEnded(0)
         say(reason)
+    }
+
+    /**
+     * Next attempt of the current reconnect after a short backoff, if its
+     * window (about 10 s) allows. False: give up.
+     */
+    private fun scheduleRetry(): Boolean {
+        val r = reconnect ?: return false
+        val delay = RETRY_BACKOFF_MS[(r.attempt - 1).coerceIn(0, RETRY_BACKOFF_MS.size - 1)]
+        if (SystemClock.elapsedRealtime() + delay >= r.deadline) return false
+        r.attempt++
+        _connection.value = Connection.Connecting("${r.device.name} is not answering yet. Trying again (${r.attempt})…")
+        main.removeCallbacks(retryDial)
+        main.postDelayed(retryDial, delay)
+        return true
+    }
+
+    private fun retryNow() {
+        val r = reconnect ?: return
+        val h = handle.takeIf { it != 0L } ?: return
+        if (_connection.value !is Connection.Connecting) return
+        NativeBridge.dialKnown(h, r.device.id)
+    }
+
+    /** Cancel on the Connecting card: stop retrying and abort the dial. */
+    fun cancelConnect() {
+        reconnect = null
+        main.removeCallbacks(retryDial)
+        pendingOutgoing.clear()
+        failBatch("Cancelled")
+        outgoingEnded(0)
+        if (handle != 0L) NativeBridge.stop(handle, StopReason.USER_STOP)
+        if (_connection.value is Connection.Connecting) _connection.value = Connection.Idle
     }
 
     private fun failBatch(reason: String) {
         val b = _outgoing.value ?: return
         if (!b.finished && b.error == null) _outgoing.value = b.copy(error = reason)
+        TransferService.refresh()
+    }
+
+    /**
+     * [count] outgoing files ended (sent or failed; 0 when queued files were
+     * dropped). Once none is in flight, the cache copies are deleted.
+     */
+    private fun outgoingEnded(count: Int = 1) {
+        outgoingLeft = (outgoingLeft - count).coerceAtLeast(0)
+        if (outgoingLeft == 0 && outgoingCopies.isNotEmpty()) {
+            val copies = outgoingCopies.toList()
+            outgoingCopies.clear()
+            Thread({ FileSaver.deleteCopies(app, copies) }, "mydesk-clean").start()
+        }
+        TransferService.refresh()
+    }
+
+    private fun onFileSaved(e: CoreEvent.FileSaved) {
+        if (_transfer.value?.id == e.id) _transfer.value = null
+        incoming[e.id]?.let {
+            it.saving = true
+            it.bytes = it.size
+        }
+        TransferService.refresh()
+        val file = File(e.path)
+        Thread({ saveIncoming(e, file) }, "mydesk-save").start()
+    }
+
+    /** Background thread: publish (direct) or copy (cache fallback) the received file. */
+    private fun saveIncoming(e: CoreEvent.FileSaved, file: File) {
+        val where = try {
+            FileSaver.finishIncoming(app, file, e.name)
+        } catch (t: Exception) {
+            Log.e(TAG, "save failed", t)
+            null
+        }
+        main.post {
+            val size = incoming.remove(e.id)?.size ?: file.length()
+            if (where != null) {
+                _sessionLog.value = _sessionLog.value + SessionItem(e.name, outgoing = false, size = size)
+                say("Saved ${e.name} to $where")
+                Notifications.showFileSaved(app, e.name, where)
+            } else {
+                say("Could not save ${e.name}")
+            }
+            TransferService.refresh()
+        }
+    }
+
+    /** True while a file is being received, saved or sent (keeps TransferService running). */
+    fun hasActiveTransfers(): Boolean {
+        val out = _outgoing.value
+        return incoming.isNotEmpty() || (out != null && !out.finished && out.error == null)
+    }
+
+    /** For the transfer notification (main thread). */
+    fun transferSummary(): TransferSummary? {
+        val inc = incoming.values.firstOrNull()
+        if (inc != null) {
+            val more = if (incoming.size > 1) " (+${incoming.size - 1} more)" else ""
+            if (inc.saving) return TransferSummary("Saving ${inc.name}$more", "Moving it to Downloads/MyDesk", -1)
+            val pct = if (inc.size > 0) ((inc.bytes * 100) / inc.size).toInt().coerceIn(0, 100) else -1
+            val from = currentPeer()?.name ?: "your PC"
+            return TransferSummary("Receiving ${inc.name}$more", "${sizeText(inc.bytes)} of ${sizeText(inc.size)} from $from", pct)
+        }
+        val out = _outgoing.value?.takeIf { !it.finished && it.error == null } ?: return null
+        val cur = out.current
+        val title = if (out.total > 1) "Sending ${out.done + 1} of ${out.total} to ${out.targetName}" else "Sending to ${out.targetName}"
+        val text = when {
+            _connection.value is Connection.Connecting -> "Connecting…"
+            cur != null && cur.total > 0 -> "${cur.name} · ${sizeText(cur.bytes)} of ${sizeText(cur.total)}"
+            else -> "Waiting for ${out.targetName} to accept"
+        }
+        return TransferSummary(title, text, (out.progress * 100).toInt().coerceIn(0, 100))
+    }
+
+    private fun sizeText(bytes: Long): String = when {
+        bytes >= 1L shl 30 -> String.format(java.util.Locale.US, "%.2f GB", bytes / (1024.0 * 1024 * 1024))
+        bytes >= 1L shl 20 -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024))
+        bytes >= 1L shl 10 -> "${bytes shr 10} KB"
+        else -> "$bytes B"
     }
 
     /** The peer of the current connection, if any. */
@@ -290,12 +476,17 @@ object MyDeskCore {
 
     fun dialUri(uri: String) {
         val h = handle.takeIf { it != 0L } ?: return say("MyDesk core is not running")
+        reconnect = null
+        main.removeCallbacks(retryDial)
         _connection.value = Connection.Connecting("Connecting to your PC…")
         NativeBridge.dialUri(h, uri)
     }
 
+    /** Reconnect to a paired PC, retrying with backoff for about 10 s. */
     fun dialKnown(device: TrustedDevice) {
         val h = handle.takeIf { it != 0L } ?: return say("MyDesk core is not running")
+        main.removeCallbacks(retryDial)
+        reconnect = Reconnect(device, SystemClock.elapsedRealtime() + RECONNECT_WINDOW_MS)
         _connection.value = Connection.Connecting("Connecting to ${device.name}…")
         NativeBridge.dialKnown(h, device.id)
     }
@@ -366,16 +557,32 @@ object MyDeskCore {
 
     /** "Stop" in the UI or notification: ends the whole session. */
     fun stopSession(reason: Int = StopReason.USER_STOP) {
+        reconnect = null
+        main.removeCallbacks(retryDial)
         ScreenCaptureService.instance?.stopFromCore()
         if (handle != 0L) NativeBridge.stop(handle, reason)
     }
 
+    /**
+     * Save to Downloads. The file streams straight into Downloads/MyDesk when
+     * the phone allows it (Android 11+, or 8-9 with the storage permission),
+     * otherwise into the cache and is then copied. Checks the free space
+     * first, and keeps TransferService (foreground, wake lock) running.
+     */
     fun acceptFile(offer: CoreEvent.FileOffer) {
         _fileOffers.value = _fileOffers.value.filter { it.id != offer.id }
         if (handle == 0L) return
-        savedSizes[offer.id] = offer.size
-        val dir = File(app.cacheDir, "incoming").apply { mkdirs() }
-        NativeBridge.acceptFile(handle, offer.id, dir.absolutePath)
+        val target = FileSaver.receiveDir(app)
+        val need = offer.size * (if (target.direct) 1 else 2) + FileSaver.SPACE_MARGIN
+        val free = FileSaver.freeBytes(target.dir)
+        if (free < need) {
+            NativeBridge.rejectFile(handle, offer.id)
+            say("Not enough space for ${offer.name}: it needs ${sizeText(need)}, ${sizeText(free)} is free")
+            return
+        }
+        incoming[offer.id] = IncomingFile(offer.name, offer.size)
+        NativeBridge.acceptFile(handle, offer.id, target.dir.absolutePath)
+        TransferService.start(app)
     }
 
     fun rejectFile(offer: CoreEvent.FileOffer) {
@@ -397,19 +604,28 @@ object MyDeskCore {
      */
     fun sendFiles(paths: List<String>, target: TrustedDevice? = null) {
         if (paths.isEmpty()) return
-        val h = handle.takeIf { it != 0L } ?: return say("MyDesk core is not running")
+        // Copies made from content URIs; deleted once nothing is in flight.
+        outgoingCopies.addAll(paths.filter { FileSaver.isCacheCopy(app, it) })
+        val h = handle.takeIf { it != 0L }
+        if (h == null) {
+            outgoingEnded(0)
+            return say("MyDesk core is not running")
+        }
         val peer = currentPeer()
         if (peer != null && (target == null || target.id == peer.id)) {
             _outgoing.value = OutgoingBatch(peer.id, peer.name, peer.color, paths.size)
             startSending(h, paths)
+            TransferService.start(app)
             return
         }
         if (peer != null && _connection.value is Connection.Sharing) {
+            outgoingEnded(0)
             say("Stop sharing with ${peer.name} first, then send")
             return
         }
         val to = target ?: _trusted.value.filter { it.hasAddress }.maxByOrNull { it.lastSeenUnix ?: it.addedUnix }
         if (to == null || !to.hasAddress) {
+            outgoingEnded(0)
             say("Pair with a PC first: open MyDesk and scan the code on your PC")
             return
         }
@@ -417,12 +633,14 @@ object MyDeskCore {
         pendingOutgoing.clear()
         pendingOutgoing.addAll(paths)
         pendingTarget = to.id
+        TransferService.start(app)
         // Dialling replaces any idle connection to another device (the bridge
         // closes it without a Disconnected event).
         if (_connection.value !is Connection.Connecting) dialKnown(to)
     }
 
     private fun startSending(h: Long, paths: List<String>) {
+        outgoingLeft += paths.size
         paths.forEach { path ->
             sentSizes[File(path).name] = File(path).length()
             NativeBridge.sendFile(h, path)

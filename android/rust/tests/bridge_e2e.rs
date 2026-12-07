@@ -223,3 +223,112 @@ fn full_session_over_loopback() {
     phone.forget(&pc_b32).unwrap();
     assert_eq!(phone.trusted_devices_json(), "[]");
 }
+
+/// "Stop sharing, then reconnect" from the phone, at once and repeatedly,
+/// with a PC that asks for a session the moment a connection is up (as the
+/// desktop app does). Also: Cancel while dialling, and a double tap on
+/// Connect, must not leave a session behind.
+#[test]
+fn reconnect_right_after_stop() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let phone_dir = tmpdir("phone-reconnect");
+
+    let pc_id = Identity::generate();
+    let pc_trust = TrustStore::in_memory().shared();
+    let listener = rt
+        .block_on(Listener::bind(
+            &pc_id,
+            ListenerConfig { bind: "127.0.0.1:0".parse().unwrap(), pairing: None, trust: pc_trust, hello: pc_hello() },
+        ))
+        .unwrap();
+    let offer = PairingOffer::new(pc_id.device_id(), vec![listener.local_addr().unwrap()], "Office PC");
+    listener.set_pairing(Some(offer.clone()));
+    let listener = Arc::new(listener);
+    let phone = Bridge::new(phone_dir.to_str().unwrap(), "Redmi", 3).unwrap();
+
+    // The PC side: accept, then ask for control straight away.
+    let accept_and_request = |l: Arc<Listener>| async move {
+        let s = l.accept().await?;
+        s.send_control(&Control::SessionRequest { role: Role::Control }).await?;
+        anyhow::Ok(s)
+    };
+
+    let accept = rt.spawn(accept_and_request(Arc::clone(&listener)));
+    phone.dial_uri(&offer.to_uri()).unwrap();
+    assert!(matches!(next(&phone, 30), Event::Connected { .. }));
+    assert_eq!(next(&phone, 10), Event::SessionRequest { role: "Control" });
+    let mut pc = rt.block_on(accept).unwrap().unwrap();
+    let list: serde_json::Value = serde_json::from_str(&phone.trusted_devices_json()).unwrap();
+    let pc_b32 = list[0]["id"].as_str().unwrap().to_string();
+
+    for round in 0..4 {
+        phone.send_decision(true, true).unwrap();
+        // Stop sharing, and reconnect without waiting for the old close.
+        phone.stop(ByeReason::UserStop, true);
+        match next(&phone, 5) {
+            Event::Disconnected { reason } => assert_eq!(reason, "You ended the session"),
+            e => panic!("round {round}: expected Disconnected, got {e:?}"),
+        }
+        let accept = rt.spawn(accept_and_request(Arc::clone(&listener)));
+        phone.dial_known(&pc_b32).unwrap();
+        assert!(phone.is_dialing());
+        // The old connection ends with the phone's Bye.
+        let old = pc.clone();
+        let bye = rt.block_on(async move {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), old.recv_control()).await {
+                    Ok(Ok(Control::Bye { reason })) => return Some(reason),
+                    Ok(Ok(_)) => continue,
+                    _ => return None,
+                }
+            }
+        });
+        assert_eq!(bye, Some(ByeReason::UserStop), "round {round}");
+        // Connected always comes before the PC's immediate SessionRequest.
+        match next(&phone, 30) {
+            Event::Connected { newly_paired, .. } => assert!(!newly_paired),
+            e => panic!("round {round}: expected Connected, got {e:?}"),
+        }
+        assert_eq!(next(&phone, 10), Event::SessionRequest { role: "Control" }, "round {round}");
+        pc = rt.block_on(accept).unwrap().unwrap();
+        assert!(phone.is_connected());
+    }
+
+    // Cancel while dialling: nothing may connect afterwards.
+    phone.stop(ByeReason::UserStop, true);
+    assert!(matches!(next(&phone, 5), Event::Disconnected { .. }));
+    let accept = rt.spawn(accept_and_request(Arc::clone(&listener)));
+    phone.dial_known(&pc_b32).unwrap();
+    phone.stop(ByeReason::UserStop, true);
+    assert!(!phone.is_dialing());
+    assert_eq!(phone.events.pop(Duration::from_secs(2)), None, "a cancelled dial must stay silent");
+    assert!(!phone.is_connected());
+    accept.abort();
+
+    // Double tap on Connect: exactly one session.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let l = Arc::clone(&listener);
+    let acceptor = rt.spawn(async move {
+        while let Ok(s) = l.accept().await {
+            if tx.send(s).is_err() {
+                break;
+            }
+        }
+    });
+    phone.dial_known(&pc_b32).unwrap();
+    phone.dial_known(&pc_b32).unwrap();
+    assert!(matches!(next(&phone, 30), Event::Connected { .. }));
+    assert_eq!(phone.events.pop(Duration::from_secs(2)), None, "only one Connected");
+    assert!(phone.is_connected());
+    // Every session the PC saw, except the live one, was closed.
+    let live: Vec<_> = rt.block_on(async {
+        let mut v = Vec::new();
+        while let Ok(Some(s)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+            v.push(s);
+        }
+        v
+    });
+    assert!(!live.is_empty());
+    phone.stop(ByeReason::UserStop, true);
+    acceptor.abort();
+}
