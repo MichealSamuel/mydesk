@@ -19,7 +19,8 @@ use std::time::Instant;
 
 use eframe::egui::ColorImage;
 use mydesk_core::proto::FrameHeader;
-use openh264::decoder::Decoder;
+use openh264::decoder::{Decoder, DecoderConfig, Flush};
+use openh264::OpenH264API;
 use openh264::formats::YUVSource;
 
 /// Frames that may wait for the decoder before we start dropping. Small, so
@@ -116,7 +117,13 @@ impl VideoDecoder {
         std::thread::Builder::new()
             .name("mydesk-decode".into())
             .spawn(move || {
-                let mut decoder = match Decoder::new() {
+                // No flush after each frame: flushing mid-stream breaks the
+                // decoder's reordering when a phone sends B-frames (some
+                // vendor encoders do, whatever we ask), which failed every
+                // ~20 frames with "Native:16384". Baseline streams (what the
+                // phone asks for) are output at once either way.
+                let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+                let mut decoder = match Decoder::with_api_config(OpenH264API::from_source(), config) {
                     Ok(d) => d,
                     Err(e) => {
                         tracing::error!("openh264 decoder init failed: {e}");
@@ -268,5 +275,61 @@ mod tests {
         let f = dec.latest.lock().unwrap().take().unwrap();
         assert_eq!(f.image.size, [w, h]);
         assert_eq!(kf.load(Ordering::Relaxed), 0);
+    }
+
+    /// Splits an Annex B stream into access units at each AUD (NAL type 9).
+    fn access_units(data: &[u8]) -> Vec<(bool, Vec<u8>)> {
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + 3 < data.len() {
+            if data[i..i + 3] == [0, 0, 1] {
+                starts.push(i);
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        let mut aus: Vec<(bool, Vec<u8>)> = Vec::new();
+        for (k, &s) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(data.len());
+            let nal_type = data[s + 3] & 0x1f;
+            if nal_type == 9 || aus.is_empty() {
+                aus.push((false, Vec::new()));
+            }
+            let au = aus.last_mut().unwrap();
+            au.0 |= nal_type == 5;
+            au.1.extend_from_slice(&[0]);
+            au.1.extend_from_slice(&data[s..end]);
+        }
+        aus
+    }
+
+    /// Some phone encoders send B-frames even when asked for none (seen on a
+    /// MediaTek Redmi 14C): every frame must still decode, with no errors.
+    #[test]
+    fn decodes_streams_with_b_frames() {
+        let stream = include_bytes!("../tests/data/bframes.h264");
+        let aus = access_units(stream);
+        assert_eq!(aus.len(), 30);
+        let dec = VideoDecoder::spawn(false, Box::new(|| {}), Box::new(|| {}));
+        for (seq, (key, au)) in aus.into_iter().enumerate() {
+            let header = FrameHeader {
+                seq: seq as u32,
+                pts_us: 0,
+                flags: if key { frame_flags::KEYFRAME } else { 0 },
+                width: 160,
+                height: 96,
+                len: au.len() as u32,
+            };
+            dec.push(header, au);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let t0 = Instant::now();
+        while dec.stats.decoded.load(Ordering::Relaxed) < 28 && t0.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(dec.stats.decode_errors.load(Ordering::Relaxed), 0);
+        // Reordering holds back at most the last couple of pictures.
+        assert!(dec.stats.decoded.load(Ordering::Relaxed) >= 28);
     }
 }

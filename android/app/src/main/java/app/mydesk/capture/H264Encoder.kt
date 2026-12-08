@@ -210,14 +210,31 @@ class H264Encoder private constructor(
                 var kbps = (BITRATE_1080P_KBPS.toLong() * w * h / (1920L * 1080L)).toInt().coerceIn(1500, 12000)
                 val maxBps = video.bitrateRange.upper
                 if (maxBps > 0) kbps = min(kbps, maxBps / 1000)
-                try {
-                    codec.configure(format(w, h, kbps, full = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                } catch (e: Exception) {
-                    // Some vendor encoders reject optional keys; retry with the basics.
-                    Log.w(TAG, "full format rejected, retrying minimal", e)
-                    codec.reset()
-                    codec.configure(format(w, h, kbps, full = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                // Baseline first: it cannot contain B-frames, which some vendor
+                // encoders (MediaTek) emit at their default High profile even
+                // when asked for none. B-frames add latency and broke decoding
+                // on the PC. Then without the profile, then with the basics only.
+                val baseline = baselineProfile(caps)
+                val attempts = listOfNotNull(
+                    baseline?.let { format(w, h, kbps, full = true, profile = it) },
+                    format(w, h, kbps, full = true, profile = null),
+                    baseline?.let { format(w, h, kbps, full = false, profile = it) },
+                    format(w, h, kbps, full = false, profile = null),
+                )
+                var configured = false
+                for ((i, f) in attempts.withIndex()) {
+                    try {
+                        codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        configured = true
+                        Log.i(TAG, "encoder ${codec.name} configured: $f")
+                        break
+                    } catch (e: Exception) {
+                        // Some vendor encoders reject optional keys; try the next, simpler format.
+                        Log.w(TAG, "format ${i + 1}/${attempts.size} rejected", e)
+                        codec.reset()
+                    }
                 }
+                if (!configured) error("No format accepted by ${codec.name}")
                 return H264Encoder(codec, w, h, kbps, FPS, sink)
             } catch (e: Exception) {
                 codec.release()
@@ -238,8 +255,26 @@ class H264Encoder private constructor(
             }
         }
 
-        private fun format(w: Int, h: Int, kbps: Int, full: Boolean): MediaFormat =
+        /** Baseline (or Constrained Baseline) profile and its highest level, if the encoder lists one. */
+        private fun baselineProfile(caps: MediaCodecInfo.CodecCapabilities): Pair<Int, Int>? {
+            val levels = caps.profileLevels ?: return null
+            val wanted = listOf(
+                MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+                MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline,
+            )
+            for (p in wanted) {
+                val best = levels.filter { it.profile == p }.maxByOrNull { it.level } ?: continue
+                return p to best.level
+            }
+            return null
+        }
+
+        private fun format(w: Int, h: Int, kbps: Int, full: Boolean, profile: Pair<Int, Int>?): MediaFormat =
             MediaFormat.createVideoFormat(MIME, w, h).apply {
+                if (profile != null) {
+                    setInteger(MediaFormat.KEY_PROFILE, profile.first)
+                    setInteger(MediaFormat.KEY_LEVEL, profile.second)
+                }
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, kbps * 1000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
