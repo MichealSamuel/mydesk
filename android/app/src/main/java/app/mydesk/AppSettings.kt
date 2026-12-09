@@ -60,7 +60,7 @@ object AppSettings {
     /** The name the user typed in Settings, or null to use the system device name. */
     val deviceNameOverride: StateFlow<String?> = _deviceName
 
-    private val _autoAcceptFiles = MutableStateFlow(true)
+    private val _autoAcceptFiles = MutableStateFlow(false)
 
     /** Settings > Files: "Automatically accept files from your devices" (default on). */
     val autoAcceptFiles: StateFlow<Boolean> = _autoAcceptFiles
@@ -76,7 +76,7 @@ object AppSettings {
         }
         _deviceColor.value = p.getInt(KEY_COLOR, 0).mod(COLOR_SLOTS)
         _deviceName.value = p.getString(KEY_NAME, null)?.takeIf { it.isNotBlank() }
-        _autoAcceptFiles.value = p.getBoolean(KEY_AUTO_ACCEPT, true)
+        _autoAcceptFiles.value = p.getBoolean(KEY_AUTO_ACCEPT, false)
     }
 
     fun setAutoAcceptFiles(on: Boolean) {

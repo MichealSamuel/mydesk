@@ -584,7 +584,7 @@ object MyDeskCore {
 
     /**
      * An offer from the PC. With "Automatically accept files from your
-     * devices" on (the default) a paired device's file is saved at once,
+     * devices" on (off by default) a paired device's file is saved at once,
      * after the free space check. Otherwise it waits for Save or Decline on
      * a card in the app and in a heads-up notification (always both, so an
      * offer is never missed).

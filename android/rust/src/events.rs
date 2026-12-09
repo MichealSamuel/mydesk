@@ -5,7 +5,7 @@
 //! in sync; the unit tests below pin the exact wire shape.
 
 use mydesk_core::proto::{ByeReason, Input, Role, SystemAction, TouchAction};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
@@ -18,23 +18,39 @@ pub enum Event {
     /// Controller input. Coordinates are 0..=65535 over the video frame.
     Input { input: InputJson },
     /// The peer offers a file. Answer with `acceptFile` / `rejectFile`.
-    FileOffer { id: u64, name: String, size: u64, mime: String },
+    FileOffer { #[serde(serialize_with = "jlong")] id: u64, name: String, size: u64, mime: String },
     /// Transfer progress. `id` is `None` for outgoing files (the core assigns
     /// outgoing ids internally).
-    FileProgress { id: Option<u64>, name: String, bytes: u64, total: u64, outgoing: bool },
+    FileProgress { #[serde(serialize_with = "opt_jlong")] id: Option<u64>, name: String, bytes: u64, total: u64, outgoing: bool },
     /// An incoming file was written to `path` (inside the dir given to `acceptFile`).
-    FileSaved { id: u64, name: String, path: String },
+    FileSaved { #[serde(serialize_with = "jlong")] id: u64, name: String, path: String },
     /// An outgoing file was delivered.
     FileSent { name: String },
     /// A transfer failed or was cut off. `id` is the offer id for incoming
     /// files and `None` for outgoing ones (see `FileProgress`).
-    FileFailed { id: Option<u64>, name: String, outgoing: bool, msg: String },
+    FileFailed { #[serde(serialize_with = "opt_jlong")] id: Option<u64>, name: String, outgoing: bool, msg: String },
     /// The controller wants a keyframe (loss, or a frame was dropped locally).
     KeyframeRequested,
     /// Clipboard text from the peer.
     Clipboard { text: String },
     Disconnected { reason: String },
     Error { msg: String },
+}
+
+/// File ids are random u64s, but Kotlin reads them with `getLong` and hands
+/// them back as a `jlong`. Anything above `i64::MAX` overflowed there (org.json
+/// saturates it to `Long.MAX_VALUE`), so about half of all offers could never
+/// be accepted: the file sat at "Waiting to accept". Write them as the same
+/// 64 bits read as an `i64`; the JNI side casts back with `as u64`.
+fn jlong<S: Serializer>(id: &u64, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_i64(*id as i64)
+}
+
+fn opt_jlong<S: Serializer>(id: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+    match id {
+        Some(id) => s.serialize_some(&(*id as i64)),
+        None => s.serialize_none(),
+    }
 }
 
 /// `Input` as JSON, tagged by `"kind"`.
@@ -206,6 +222,22 @@ mod tests {
         assert_eq!(v(&e), json!({"type":"FileFailed","id":7,"name":"v.mp4","outgoing":false,"msg":"lost"}));
         let e = Event::FileFailed { id: None, name: "p.jpg".into(), outgoing: true, msg: "declined".into() };
         assert_eq!(v(&e), json!({"type":"FileFailed","id":null,"name":"p.jpg","outgoing":true,"msg":"declined"}));
+    }
+
+    /// Ids above i64::MAX must reach Kotlin as the jlong it passes back.
+    #[test]
+    fn big_file_ids_fit_a_jlong() {
+        let id = u64::MAX - 1;
+        let back = |json: String| {
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            v["id"].as_i64().expect("id must be a signed 64-bit number") as u64
+        };
+        assert_eq!(back(Event::FileOffer { id, name: "a".into(), size: 1, mime: "x".into() }.to_json()), id);
+        assert_eq!(back(Event::FileSaved { id, name: "a".into(), path: "p".into() }.to_json()), id);
+        let p = Event::FileProgress { id: Some(id), name: "a".into(), bytes: 1, total: 2, outgoing: false };
+        assert_eq!(back(p.to_json()), id);
+        let f = Event::FileFailed { id: Some(id), name: "a".into(), outgoing: false, msg: "m".into() };
+        assert_eq!(back(f.to_json()), id);
     }
 
     #[test]

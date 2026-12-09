@@ -1376,6 +1376,7 @@ impl Session {
             self.send_control(&Control::FileAccept { id }).await?;
             let mut stream = match tokio::time::timeout(FILE_START_TIMEOUT, data).await {
                 Ok(Ok(s)) => s,
+                Ok(Err(_)) if self.inner.conn.close_reason().is_none() => bail!("the sender cancelled the file"),
                 Ok(Err(_)) => return Err(self.closed_err()),
                 Err(_) => bail!("timed out waiting for file data"),
             };
@@ -1484,6 +1485,12 @@ async fn control_reader(
                 // sender: end-of-data notice, already implied by the data stream.
                 if let Some(tx) = lock(&files.confirms).remove(&id) {
                     let _ = tx.send(ok);
+                }
+                // The sender gave up before its data stream reached us (a reset
+                // stream can vanish unseen): wake the waiting accept_file now
+                // instead of after FILE_START_TIMEOUT.
+                if !ok {
+                    lock(&files.data).remove(&id);
                 }
             }
             Control::Bye { reason } => {

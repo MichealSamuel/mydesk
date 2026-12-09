@@ -70,7 +70,10 @@ pub struct Settings {
     pub reduce_motion: bool,
     /// `None` = the OS Downloads folder.
     pub download_dir: Option<PathBuf>,
-    /// Save files offered by paired devices without asking (default on).
+    /// Save files offered by paired devices without asking (default off:
+    /// each file asks Save or Decline). Stored under a new key because
+    /// earlier builds saved `auto_accept_files: true` for everyone.
+    #[serde(rename = "auto_accept_files_v2")]
     pub auto_accept_files: bool,
     /// Last addresses each trusted device was seen at, keyed by base32 device id.
     /// Used by "Connect" (the trust store does not keep addresses).
@@ -105,7 +108,7 @@ impl Default for Settings {
             color: None,
             reduce_motion: false,
             download_dir: None,
-            auto_accept_files: true,
+            auto_accept_files: false,
             known_addrs: BTreeMap::new(),
             recent: Vec::new(),
         }
@@ -241,7 +244,9 @@ mod tests {
         assert_eq!(l.theme, ThemePref::PrecisionLight);
         assert!(!l.device_name.is_empty());
         assert_eq!(l.color, None);
-        assert!(l.auto_accept_files, "settings files from before the toggle auto-accept");
+        assert!(!l.auto_accept_files, "files ask before saving unless turned on");
+        std::fs::write(&p, br#"{"auto_accept_files":true}"#).unwrap();
+        assert!(!Settings::load(&p).auto_accept_files, "the old default-on value is ignored");
         std::fs::write(&p, br#"{"theme":"Dark","recent":[{"name":"a","incoming":true,"peer":"P","bytes":1,"unix":2,"path":null}]}"#).unwrap();
         let l = Settings::load(&p);
         assert_eq!(l.theme, ThemePref::NightStudio);
