@@ -187,6 +187,9 @@ object MyDeskCore {
     /** A SessionRequest that arrived before Connected was handled (main thread only). */
     private var earlyRequest: CoreEvent.SessionRequest? = null
 
+    /** The session ([Connection.Sharing.sinceMs]) already told that control isn't running. */
+    private var controlWarnedFor: Long? = null
+
     /** True while MainActivity is resumed (decides dialog vs notification). */
     @Volatile
     var uiVisible = false
@@ -261,7 +264,16 @@ object MyDeskCore {
             }
             is CoreEvent.Input -> {
                 val c = _connection.value
-                if (c is Connection.Sharing && c.control) ControlService.instance?.onRemoteInput(e.input)
+                if (c is Connection.Sharing && c.control) {
+                    val service = ControlService.instance
+                    if (service != null) {
+                        service.onRemoteInput(e.input)
+                    } else if (c.sinceMs != controlWarnedFor) {
+                        // Once per session: say why the PC's taps do nothing.
+                        controlWarnedFor = c.sinceMs
+                        say("Your PC can't control this phone: turn \"MyDesk control\" off and on in Accessibility settings")
+                    }
+                }
             }
             is CoreEvent.FileOffer -> onFileOffer(e)
             is CoreEvent.FileProgress -> {

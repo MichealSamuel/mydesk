@@ -142,7 +142,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     val tick = activity.resumeTick
     val setup = remember(tick, dialog, connection) {
         SetupState(
-            controlOn = ControlService.isEnabled(activity),
+            controlOn = ControlService.isActive(activity),
             batteryOk = isIgnoringBattery(activity),
             notificationsOk = Notifications.canPost(activity),
         )
@@ -184,7 +184,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
             val sharing = MyDeskCore.onCaptureGranted(acceptControl, acceptFiles)
             if (sharing != null) {
                 ScreenCaptureService.start(activity, result.resultCode, data, sharing.peer.name, sharing.control)
-                if (sharing.control && !ControlService.isEnabled(activity)) {
+                if (sharing.control && !ControlService.isActive(activity)) {
                     dialog = DialogKind.Accessibility
                 } else if (!isIgnoringBattery(activity) && !prefs.getBoolean("asked_battery", false)) {
                     prefs.edit().putBoolean("asked_battery", true).apply()
@@ -360,6 +360,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     when (dialog) {
         DialogKind.None -> Unit
         DialogKind.Accessibility -> AccessibilityDisclosureDialog(
+            stuck = ControlService.isStuck(activity),
             onAgree = {
                 dialog = DialogKind.None
                 openSettings(activity, Settings.ACTION_ACCESSIBILITY_SETTINGS)

@@ -694,5 +694,15 @@ class ControlService : AccessibilityService() {
             return enabled.split(':').any { ComponentName.unflattenFromString(it) == me }
         }
 
+        /**
+         * Switched on *and* actually running. After an app update some phones
+         * (Xiaomi/HyperOS especially) leave the switch on but never start the
+         * service again, so taps from the PC silently did nothing.
+         */
+        fun isActive(ctx: Context): Boolean = isEnabled(ctx) && instance != null
+
+        /** Switched on in settings, but Android isn't running it: needs off and on again. */
+        fun isStuck(ctx: Context): Boolean = isEnabled(ctx) && instance == null
+
     }
 }

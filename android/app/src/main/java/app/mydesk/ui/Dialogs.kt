@@ -57,8 +57,20 @@ private fun Body(text: String) {
  * sending the user to Accessibility settings.
  */
 @Composable
-fun AccessibilityDisclosureDialog(onAgree: () -> Unit, onOpenAppInfo: () -> Unit, onDismiss: () -> Unit) {
+fun AccessibilityDisclosureDialog(stuck: Boolean, onAgree: () -> Unit, onOpenAppInfo: () -> Unit, onDismiss: () -> Unit) {
     val t = MyDeskTheme.tokens
+    if (stuck) {
+        MdDialog("Turn remote control back on", "Open settings", onAgree, "Not now", onDismiss) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Body(
+                    "\"MyDesk control\" is switched on, but Android has stopped it. This often happens after " +
+                        "MyDesk is updated, and taps from your PC do nothing until it runs again.",
+                )
+                Body("On the next screen, open \"MyDesk control\", switch it off, then switch it on again.")
+            }
+        }
+        return
+    }
     MdDialog("Let your PC control this phone", "Agree and open settings", onAgree, "Not now", onDismiss) {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Body(

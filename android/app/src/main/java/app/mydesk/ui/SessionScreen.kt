@@ -151,7 +151,7 @@ fun SessionScreen(
                     if (sharing.files) Chip("Files")
                 }
                 if (sharing.control && !controlServiceOn) {
-                    CautionNote("Control is allowed, but \"MyDesk control\" is off in Accessibility settings, so taps from ${peer.name} won't work yet.")
+                    CautionNote("Control is allowed, but \"MyDesk control\" isn't running in Accessibility settings, so taps from ${peer.name} won't work yet.")
                     MdButton("Turn on control", onEnableControl, height = 48.dp)
                 }
                 if (sharing.control) {
