@@ -67,6 +67,8 @@ object MdIcons {
     val ArrowRight = stroke("arrowRight", 2f, "M5 12h14M13 6l6 6-6 6")
     val ArrowLeft = stroke("arrowLeft", 2f, "M19 12H5M11 6l-6 6 6 6")
     val Close = stroke("close", 2f, "M6 6l12 12M18 6 6 18")
+    val Pause = stroke("pause", 2.4f, "M8.5 5.5v13M15.5 5.5v13")
+    val Play = stroke("play", 2f, "M7.5 5.2v13.6a0.8 0.8 0 0 0 1.2 0.7l10.6-6.8a0.8 0.8 0 0 0 0-1.4L8.7 4.5a0.8 0.8 0 0 0-1.2 0.7Z")
     val Check = stroke("check", 3f, "M5 12l5 5 9-10")
     val Chevron = stroke("chevron", 2f, "M9 6l6 6-6 6")
     val Warning = stroke("warning", 2f, "M12 3 2 20h20Z", "M12 10v4M12 17h.01")

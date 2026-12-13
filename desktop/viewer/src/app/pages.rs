@@ -52,17 +52,21 @@ impl MyDeskApp {
             Self::page_title(ui, t, "Transfers", "Everything sent or received on this PC, newest first.");
             let dl = self.settings.effective_download_dir();
             // Transfers of the live session that haven't finished yet.
-            let running = self.transfers.iter().any(|tr| matches!(tr.state, super::TransferState::Running));
+            let running = self.transfers.iter().any(super::Transfer::running);
             if let (true, Some(sv)) = (running, &self.session) {
                 let (peer, peer_av, me) = (sv.peer.name.clone(), Self::peer_avatar(&sv.peer, Presence::Online), self.me());
                 let reduce = self.settings.reduce_motion;
                 let transfers = &self.transfers;
+                let mut action = None;
                 super::home::section(ui, t, 1, "In progress", |_| {}, |ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
-                    for tr in transfers.iter().rev().filter(|tr| matches!(tr.state, super::TransferState::Running)) {
-                        super::session_ui::transfer_row(ui, t, tr, &peer, peer_av, me, reduce);
+                    for tr in transfers.iter().rev().filter(|tr| tr.running()) {
+                        action = super::session_ui::transfer_row(ui, t, tr, &peer, peer_av, me, reduce).or(action);
                     }
                 });
+                if let Some((xfer, a)) = action {
+                    self.backend.send(Cmd::FileControl(xfer, a));
+                }
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
                 ui.add_space(16.0);
             }

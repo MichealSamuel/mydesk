@@ -403,6 +403,34 @@ pub extern "system" fn Java_app_mydesk_core_NativeBridge_rejectFile<'caller>(
     with_bridge!(env, handle, "Reject file", |e, b| Ok(b.reject_file(id as u64)?))
 }
 
+/// `external fun fileControl(handle: Long, id: Long, action: Int): String?`
+/// (docs/FILE_QUEUE.md). `action`: 0 = pause, 1 = resume, 2 = cancel, for
+/// any transfer id from the events (outgoing or incoming, any stage).
+/// Returns null, or an error message for the app to show; errors are not
+/// posted as `Error` events.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_mydesk_core_NativeBridge_fileControl<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    id: jlong,
+    action: jint,
+) -> jstring {
+    let outcome = env
+        .with_env(|e: &mut Env<'_>| -> BResult<jstring> {
+            let result = match get(handle) {
+                Some(b) => b.file_control(id as u64, action),
+                None => Err(anyhow::anyhow!("invalid handle")),
+            };
+            match result {
+                Ok(()) => Ok(std::ptr::null_mut()),
+                Err(err) => Ok(e.new_string(format!("{err:#}"))?.into_raw()),
+            }
+        })
+        .into_outcome();
+    finish(handle, "fileControl", outcome)
+}
+
 // ---- trusted devices ---------------------------------------------------------
 
 #[unsafe(no_mangle)]

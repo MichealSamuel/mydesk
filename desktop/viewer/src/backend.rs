@@ -11,12 +11,12 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use eframe::egui;
 use mydesk_core::pairing::{self, PairingOffer};
-use mydesk_core::proto::{ByeReason, Control, Hello, Input, Platform, COLOR_SLOTS};
+use mydesk_core::proto::{ByeReason, Control, FileAction, Hello, Input, Platform, COLOR_SLOTS};
 use mydesk_core::{dial, DeviceId, Dial, Identity, Listener, ListenerConfig, Session, SharedTrust, TrustStore, DEFAULT_PORT};
 use tokio::sync::mpsc;
 
 use crate::config::{self, Paths};
-use crate::session::{request_control, ActiveSession, SessionEvent};
+use crate::session::{request_control, ActiveSession, SessionEvent, XferId};
 use crate::video::VideoDecoder;
 
 /// Bind on `bind`, or on 0.0.0.0:47100 falling back to a random port if busy.
@@ -116,6 +116,8 @@ pub enum Cmd {
     SendFiles(Vec<PathBuf>),
     AcceptFile(u64),
     RejectFile(u64),
+    /// Pause, resume or cancel a transfer of the running session.
+    FileControl(XferId, FileAction),
     Input(Input),
     Quality(Quality),
     SetDownloadDir(PathBuf),
@@ -398,6 +400,11 @@ impl Manager {
             Cmd::RejectFile(id) => {
                 if let Some(a) = &self.active {
                     a.reject_file(id);
+                }
+            }
+            Cmd::FileControl(xfer, action) => {
+                if let Some(a) = &self.active {
+                    a.file_control(xfer, action);
                 }
             }
             Cmd::Input(ev) => {

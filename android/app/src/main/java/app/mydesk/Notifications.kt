@@ -18,6 +18,7 @@ import app.mydesk.core.CoreEvent
 import app.mydesk.core.TransferSummary
 import app.mydesk.core.TransferText
 import app.mydesk.files.FileOfferReceiver
+import app.mydesk.files.TransferControlReceiver
 import app.mydesk.ui.MainActivity
 
 object Notifications {
@@ -122,6 +123,24 @@ object Notifications {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
         val pct = summary?.percent ?: -1
         b.setProgress(100, pct.coerceAtLeast(0), pct < 0)
+        val id = summary?.controlId
+        if (summary != null && id != null) {
+            // One request code per action; FLAG_UPDATE_CURRENT moves them to the file shown now.
+            fun control(action: String, code: Int): PendingIntent = PendingIntent.getBroadcast(
+                ctx,
+                code,
+                Intent(ctx, TransferControlReceiver::class.java)
+                    .setAction(action)
+                    .putExtra(TransferControlReceiver.EXTRA_FILE_ID, id),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            if (summary.paused) {
+                b.addAction(0, "Resume", control(TransferControlReceiver.ACTION_RESUME, 21))
+            } else {
+                b.addAction(0, "Pause", control(TransferControlReceiver.ACTION_PAUSE, 20))
+            }
+            b.addAction(0, "Cancel", control(TransferControlReceiver.ACTION_CANCEL, 22))
+        }
         return b.build()
     }
 

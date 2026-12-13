@@ -22,20 +22,38 @@ sealed interface CoreEvent {
 
     data class FileOffer(val id: Long, val name: String, val size: Long, val mime: String) : CoreEvent
 
+    /**
+     * A file's progress or state change, either direction. [state] is one of
+     * [STATE_WAITING] (offered, not accepted yet), [STATE_QUEUED],
+     * [STATE_ACTIVE] or [STATE_PAUSED]; [pausedByPeer] is only meaningful
+     * when paused. The first event of an outgoing file is "waiting" with its id.
+     */
     data class FileProgress(
-        val id: Long?,
+        val id: Long,
         val name: String,
         val bytes: Long,
         val total: Long,
         val outgoing: Boolean,
+        val state: String,
+        val pausedByPeer: Boolean,
     ) : CoreEvent
 
     data class FileSaved(val id: Long, val name: String, val path: String) : CoreEvent
 
-    data class FileSent(val name: String) : CoreEvent
+    data class FileSent(val id: Long, val name: String) : CoreEvent
 
-    /** A transfer failed; [id] is the offer id (incoming) or null (outgoing). */
-    data class FileFailed(val id: Long?, val name: String, val outgoing: Boolean, val msg: String) : CoreEvent
+    /**
+     * A transfer ended without the file. [cancelled]: cancelled (on this
+     * device, or on the other one when [byPeer]); not an error.
+     */
+    data class FileFailed(
+        val id: Long,
+        val name: String,
+        val outgoing: Boolean,
+        val msg: String,
+        val cancelled: Boolean,
+        val byPeer: Boolean,
+    ) : CoreEvent
 
     data object KeyframeRequested : CoreEvent
 
@@ -46,6 +64,11 @@ sealed interface CoreEvent {
     data class Failure(val msg: String) : CoreEvent
 
     companion object {
+        const val STATE_WAITING = "waiting"
+        const val STATE_QUEUED = "queued"
+        const val STATE_ACTIVE = "active"
+        const val STATE_PAUSED = "paused"
+
         fun parse(json: String): CoreEvent = try {
             val o = JSONObject(json)
             when (val type = o.getString("type")) {
@@ -61,19 +84,23 @@ sealed interface CoreEvent {
                     ?: Failure("Unknown input: $json")
                 "FileOffer" -> FileOffer(o.getLong("id"), o.getString("name"), o.getLong("size"), o.getString("mime"))
                 "FileProgress" -> FileProgress(
-                    id = if (o.isNull("id")) null else o.getLong("id"),
+                    id = o.getLong("id"),
                     name = o.getString("name"),
                     bytes = o.getLong("bytes"),
                     total = o.getLong("total"),
                     outgoing = o.getBoolean("outgoing"),
+                    state = o.optString("state", STATE_ACTIVE),
+                    pausedByPeer = o.optBoolean("pausedByPeer", false),
                 )
                 "FileSaved" -> FileSaved(o.getLong("id"), o.getString("name"), o.getString("path"))
-                "FileSent" -> FileSent(o.getString("name"))
+                "FileSent" -> FileSent(o.getLong("id"), o.getString("name"))
                 "FileFailed" -> FileFailed(
-                    id = if (o.isNull("id")) null else o.getLong("id"),
+                    id = o.getLong("id"),
                     name = o.getString("name"),
                     outgoing = o.getBoolean("outgoing"),
                     msg = o.getString("msg"),
+                    cancelled = o.optBoolean("cancelled", false),
+                    byPeer = o.optBoolean("byPeer", false),
                 )
                 "KeyframeRequested" -> KeyframeRequested
                 "Clipboard" -> Clipboard(o.getString("text"))

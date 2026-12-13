@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mydesk_core::proto::{ByeReason, Control, Input, Role};
-use mydesk_core::transport::IncomingFile;
-use mydesk_core::Session;
+use mydesk_core::proto::{ByeReason, Control, FileAction, Input, Role};
+use mydesk_core::transport::{self, IncomingFile};
+use mydesk_core::{FileStatus, FileUpdate, Session};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
@@ -27,11 +27,37 @@ pub const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 /// Receiver reports per video stats log line (one line a second).
 const REPORTS_PER_LOG: u32 = 5;
 
-/// A file transfer, outgoing (local counter) or incoming (peer's offer id).
+/// A file transfer by its core id (ours for outgoing files, the peer's offer
+/// id for incoming ones).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum XferId {
     Out(u64),
     In(u64),
+}
+
+impl XferId {
+    pub fn id(self) -> u64 {
+        match self {
+            XferId::Out(id) | XferId::In(id) => id,
+        }
+    }
+}
+
+/// Why a transfer ended without the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileFailure {
+    /// Cancelled here or on the other device (`by_peer`): not an error.
+    Cancelled { by_peer: bool },
+    Error(String),
+}
+
+impl FileFailure {
+    fn from_error(e: &anyhow::Error) -> Self {
+        match transport::cancelled(e) {
+            Some(c) => FileFailure::Cancelled { by_peer: c.by_peer },
+            None => FileFailure::Error(format!("{e:#}")),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -40,13 +66,18 @@ pub enum SessionEvent {
     Rtt(Duration),
     FileOffer { id: u64, name: String, size: u64 },
     /// A transfer was registered. Outgoing ones then wait for the peer to
-    /// accept (see `FileAccepted`); incoming ones start at once.
+    /// accept, incoming ones for the sender's turn (see `FileStatus`).
     FileStarted { xfer: XferId, name: String, total: u64 },
-    /// The peer accepted our offer; data starts flowing.
-    FileAccepted { xfer: XferId },
+    /// The transfer's state changed: waiting, queued, active (data flows;
+    /// only one file per direction at a time) or paused.
+    FileStatus { xfer: XferId, status: FileStatus, done: u64 },
     FileProgress { xfer: XferId, done: u64, total: u64 },
     /// `Ok(Some(path))` for a received file, `Ok(None)` for a sent one.
-    FileDone { xfer: XferId, result: Result<Option<PathBuf>, String> },
+    FileDone { xfer: XferId, result: Result<Option<PathBuf>, FileFailure> },
+    /// The peer cancelled an offer we hadn't answered yet.
+    OfferCancelled { id: u64 },
+    /// Pause, resume or cancel didn't apply (e.g. the peer runs an older MyDesk).
+    FileControlFailed { message: String },
     Ended { reason: String },
 }
 
@@ -93,7 +124,6 @@ pub struct ActiveSession {
     offers: Arc<Mutex<HashMap<u64, IncomingFile>>>,
     sink: Sink,
     ended: Arc<AtomicBool>,
-    next_out: AtomicU64,
     pub inputs_sent: Arc<AtomicU64>,
 }
 
@@ -146,14 +176,22 @@ impl ActiveSession {
         }
 
         // Control messages.
+        let offers: Arc<Mutex<HashMap<u64, IncomingFile>>> = Arc::default();
         {
-            let (s, sink, end) = (session.clone(), sink.clone(), end.clone());
+            let (s, sink, end, offers) = (session.clone(), sink.clone(), end.clone(), offers.clone());
             tasks.push(
                 tokio::spawn(async move {
                     let handle = |msg: Control| -> bool {
                         match msg {
                             Control::StreamConfig { width, height, fps, .. } => {
                                 sink(SessionEvent::StreamConfig { width, height, fps });
+                            }
+                            // Transfers report their own pauses and cancels;
+                            // an offer still waiting for an answer has no task.
+                            Control::FileControl { id, action: FileAction::Cancel } => {
+                                if offers.lock().unwrap().remove(&id).is_some() {
+                                    sink(SessionEvent::OfferCancelled { id });
+                                }
                             }
                             Control::Bye { reason } => {
                                 end(describe_bye(&reason));
@@ -258,7 +296,6 @@ impl ActiveSession {
         }
 
         // Incoming file offers.
-        let offers: Arc<Mutex<HashMap<u64, IncomingFile>>> = Arc::default();
         {
             let (s, sink, offers) = (session.clone(), sink.clone(), offers.clone());
             tasks.push(
@@ -281,7 +318,6 @@ impl ActiveSession {
             offers,
             sink,
             ended,
-            next_out: AtomicU64::new(1),
             inputs_sent,
         }
     }
@@ -290,25 +326,25 @@ impl ActiveSession {
         let _ = self.input_tx.send(ev);
     }
 
-    /// Offer and send a file in the background.
+    /// Offer and send a file in the background. The core sends one file at
+    /// a time, in the order offered; the rest wait as `Queued`.
     pub fn send_file(&self, path: PathBuf) -> XferId {
-        let xfer = XferId::Out(self.next_out.fetch_add(1, Ordering::Relaxed));
+        let id = self.session.new_file_id();
+        let xfer = XferId::Out(id);
         let (s, sink) = (self.session.clone(), self.sink.clone());
         let h = tokio::spawn(async move {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let total = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
-            sink(SessionEvent::FileStarted { xfer, name, total });
-            let progress = throttled_progress(xfer, total, sink.clone());
-            // The core calls `progress(0)` once the peer has accepted.
-            let accepted = AtomicBool::new(false);
-            let progress = |done: u64| {
-                if !accepted.swap(true, Ordering::Relaxed) {
-                    sink(SessionEvent::FileAccepted { xfer });
+            let opened = std::fs::File::open(&path).and_then(|f| Ok((f.metadata()?.len(), f)));
+            let total = opened.as_ref().map_or(0, |(len, _)| *len);
+            sink(SessionEvent::FileStarted { xfer, name: name.clone(), total });
+            let result = match opened {
+                Ok((_, file)) => {
+                    let report = status_reporter(xfer, total, sink.clone());
+                    s.send_file_with_id(id, file, &name, total, &report).await.map(|()| None)
                 }
-                progress(done);
+                Err(e) => Err(anyhow::anyhow!("opening {}: {e}", path.display())),
             };
-            let result = s.send_file(&path, &progress).await.map(|()| None).map_err(|e| format!("{e:#}"));
-            sink(SessionEvent::FileDone { xfer, result });
+            sink(SessionEvent::FileDone { xfer, result: result.map_err(|e| FileFailure::from_error(&e)) });
         });
         self.tasks.lock().unwrap().push(h.abort_handle());
         xfer
@@ -325,15 +361,27 @@ impl ActiveSession {
             sink(SessionEvent::FileStarted { xfer, name: offer.name.clone(), total: offer.size });
             let result = async {
                 tokio::fs::create_dir_all(&dir).await?;
-                let progress = throttled_progress(xfer, offer.size, sink.clone());
-                s.accept_file(&offer, &dir, &progress).await
+                let report = status_reporter(xfer, offer.size, sink.clone());
+                s.accept_file_with(&offer, &dir, &report).await
             }
             .await
             .map(Some)
-            .map_err(|e| format!("{e:#}"));
+            .map_err(|e| FileFailure::from_error(&e));
             sink(SessionEvent::FileDone { xfer, result });
         });
         self.tasks.lock().unwrap().push(h.abort_handle());
+    }
+
+    /// Pause, resume or cancel a transfer (the peer is told; the transfer's
+    /// task reports the outcome).
+    pub fn file_control(&self, xfer: XferId, action: FileAction) {
+        let (s, sink) = (self.session.clone(), self.sink.clone());
+        tokio::spawn(async move {
+            if let Err(e) = s.file_control(xfer.id(), action).await {
+                tracing::info!("file control {action:?} for {xfer:?}: {e:#}");
+                sink(SessionEvent::FileControlFailed { message: format!("{e:#}") });
+            }
+        });
     }
 
     pub fn reject_file(&self, id: u64) {
@@ -403,19 +451,27 @@ impl StatsLog {
     }
 }
 
-/// Progress callback for the UI: at most one event every [`PROGRESS_EVERY`]
-/// (enough for a live MB/s and time-left), plus the first and the last.
-fn throttled_progress(xfer: XferId, total: u64, sink: Sink) -> impl Fn(u64) + Send + Sync {
+/// Status callback for the UI: every state change as `FileStatus`, and the
+/// bytes as `FileProgress` at most every [`PROGRESS_EVERY`] (enough for a
+/// live MB/s and time left), plus the last.
+fn status_reporter(xfer: XferId, total: u64, sink: Sink) -> impl Fn(FileUpdate) + Send + Sync {
     let start = Instant::now();
-    // Milliseconds since `start` of the last event; u64::MAX = none yet.
-    let last_at = AtomicU64::new(u64::MAX);
-    move |done: u64| {
+    // (last status, ms since `start` of the last progress event; u64::MAX = none yet)
+    let last: Mutex<(Option<FileStatus>, u64)> = Mutex::new((None, u64::MAX));
+    move |u: FileUpdate| {
+        let mut last = last.lock().unwrap();
+        if last.0 != Some(u.status) {
+            last.0 = Some(u.status);
+            sink(SessionEvent::FileStatus { xfer, status: u.status, done: u.bytes });
+        }
+        if u.status != FileStatus::Active {
+            return;
+        }
         let now = start.elapsed().as_millis() as u64;
-        let prev = last_at.load(Ordering::Relaxed);
-        let due = prev == u64::MAX || now.saturating_sub(prev) >= PROGRESS_EVERY.as_millis() as u64;
-        if done >= total || due {
-            last_at.store(now, Ordering::Relaxed);
-            sink(SessionEvent::FileProgress { xfer, done, total });
+        let due = last.1 == u64::MAX || now.saturating_sub(last.1) >= PROGRESS_EVERY.as_millis() as u64;
+        if u.bytes >= total || due {
+            last.1 = now;
+            sink(SessionEvent::FileProgress { xfer, done: u.bytes, total });
         }
     }
 }

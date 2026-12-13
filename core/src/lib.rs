@@ -19,6 +19,14 @@
 //!   File transfers that stall for 60 s now fail instead of hanging.
 //! - `pairing::rank_interface`, `pairing::order_addresses`, `AddrRank`:
 //!   `local_addresses` lists real Wi-Fi/Ethernet first, drops virtual adapters.
+//! - File queue, pause and cancel (`docs/FILE_QUEUE.md`): each side sends one
+//!   file at a time, in offer order; queued and paused files never time out.
+//!   New: `Session::new_file_id`, `send_file_with_id`, `accept_file_with`
+//!   (status callbacks with `FileUpdate` / `FileStatus`), `file_control`,
+//!   `proto::FileAction` and `Control::FileControl` (PROTO_VERSION 3),
+//!   `transport::{Cancelled, cancelled, is_cancelled}`. The old calls keep
+//!   working; their `progress(0)` now marks the start of the data (after the
+//!   accept and the file's turn), not the accept itself.
 //!
 //! Behaviour notes for app authors: see `core/README.md` (receiving `Bye`
 //! closes the session; dropping the last `Session` clone closes the
@@ -33,7 +41,7 @@ pub mod trust;
 
 pub use identity::{DeviceId, Identity};
 pub use pairing::PairingOffer;
-pub use transport::{dial, Dial, FrameStats, IncomingFile, Listener, ListenerConfig, Session};
+pub use transport::{dial, Cancelled, Dial, FileStatus, FileUpdate, FrameStats, IncomingFile, Listener, ListenerConfig, Session};
 pub use trust::{SharedTrust, TrustStore, TrustedDevice};
 
 pub type Result<T> = anyhow::Result<T>;

@@ -4,7 +4,8 @@
 //! parsed on the Kotlin side with `org.json` (see `CoreEvent.kt`). Keep the two
 //! in sync; the unit tests below pin the exact wire shape.
 
-use mydesk_core::proto::{ByeReason, Input, Role, SystemAction, TouchAction};
+use mydesk_core::proto::{ByeReason, FileAction, Input, Role, SystemAction, TouchAction};
+use mydesk_core::{FileStatus, FileUpdate};
 use serde::{Serialize, Serializer};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -19,16 +20,39 @@ pub enum Event {
     Input { input: InputJson },
     /// The peer offers a file. Answer with `acceptFile` / `rejectFile`.
     FileOffer { #[serde(serialize_with = "jlong")] id: u64, name: String, size: u64, mime: String },
-    /// Transfer progress. `id` is `None` for outgoing files (the core assigns
-    /// outgoing ids internally).
-    FileProgress { #[serde(serialize_with = "opt_jlong")] id: Option<u64>, name: String, bytes: u64, total: u64, outgoing: bool },
+    /// Transfer progress and state, for both directions (`docs/FILE_QUEUE.md`).
+    /// `state` is [`state_name`]: "waiting" (outgoing, offered, waiting for
+    /// the peer to accept), "queued", "active" or "paused". Sent on every
+    /// state change and at least every 250 ms while active. The first event
+    /// of an outgoing file is "waiting", right after its offer went out.
+    /// `paused_by_peer` is present only when paused.
+    FileProgress {
+        #[serde(serialize_with = "jlong")]
+        id: u64,
+        name: String,
+        bytes: u64,
+        total: u64,
+        outgoing: bool,
+        state: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        paused_by_peer: Option<bool>,
+    },
     /// An incoming file was written to `path` (inside the dir given to `acceptFile`).
     FileSaved { #[serde(serialize_with = "jlong")] id: u64, name: String, path: String },
     /// An outgoing file was delivered.
-    FileSent { name: String },
-    /// A transfer failed or was cut off. `id` is the offer id for incoming
-    /// files and `None` for outgoing ones (see `FileProgress`).
-    FileFailed { #[serde(serialize_with = "opt_jlong")] id: Option<u64>, name: String, outgoing: bool, msg: String },
+    FileSent { #[serde(serialize_with = "jlong")] id: u64, name: String },
+    /// A transfer ended without the file: failed, or `cancelled` (by this
+    /// device, or by the other one when `by_peer`). A cancel is not an error:
+    /// the app shows it as "Cancelled" in grey.
+    FileFailed {
+        #[serde(serialize_with = "jlong")]
+        id: u64,
+        name: String,
+        outgoing: bool,
+        msg: String,
+        cancelled: bool,
+        by_peer: bool,
+    },
     /// The controller wants a keyframe (loss, or a frame was dropped locally).
     KeyframeRequested,
     /// Clipboard text from the peer.
@@ -46,10 +70,32 @@ fn jlong<S: Serializer>(id: &u64, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_i64(*id as i64)
 }
 
-fn opt_jlong<S: Serializer>(id: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
-    match id {
-        Some(id) => s.serialize_some(&(*id as i64)),
-        None => s.serialize_none(),
+/// `FileProgress.state` for a core status.
+pub fn state_name(s: FileStatus) -> &'static str {
+    match s {
+        FileStatus::Waiting => "waiting",
+        FileStatus::Queued => "queued",
+        FileStatus::Active => "active",
+        FileStatus::Paused { .. } => "paused",
+    }
+}
+
+/// `FileProgress` for a core status report.
+pub fn file_progress(id: u64, name: &str, total: u64, outgoing: bool, u: FileUpdate) -> Event {
+    let paused_by_peer = match u.status {
+        FileStatus::Paused { by_peer } => Some(by_peer),
+        _ => None,
+    };
+    Event::FileProgress { id, name: name.to_string(), bytes: u.bytes, total, outgoing, state: state_name(u.status), paused_by_peer }
+}
+
+/// `NativeBridge.fileControl` action codes: 0 = pause, 1 = resume, 2 = cancel.
+pub fn file_action_from_code(code: i32) -> Option<FileAction> {
+    match code {
+        0 => Some(FileAction::Pause),
+        1 => Some(FileAction::Resume),
+        2 => Some(FileAction::Cancel),
+        _ => None,
     }
 }
 
@@ -210,18 +256,55 @@ mod tests {
             v(&e),
             json!({"type":"FileOffer","id":7,"name":"a b.pdf","size":1u64<<40,"mime":"application/pdf"})
         );
-        let e = Event::FileProgress { id: None, name: "x".into(), bytes: 5, total: 10, outgoing: true };
-        assert_eq!(
-            v(&e),
-            json!({"type":"FileProgress","id":null,"name":"x","bytes":5,"total":10,"outgoing":true})
-        );
         let e = Event::FileSaved { id: 7, name: "a b.pdf".into(), path: "/data/x/a b.pdf".into() };
         assert_eq!(v(&e), json!({"type":"FileSaved","id":7,"name":"a b.pdf","path":"/data/x/a b.pdf"}));
-        assert_eq!(v(&Event::FileSent { name: "n".into() }), json!({"type":"FileSent","name":"n"}));
-        let e = Event::FileFailed { id: Some(7), name: "v.mp4".into(), outgoing: false, msg: "lost".into() };
-        assert_eq!(v(&e), json!({"type":"FileFailed","id":7,"name":"v.mp4","outgoing":false,"msg":"lost"}));
-        let e = Event::FileFailed { id: None, name: "p.jpg".into(), outgoing: true, msg: "declined".into() };
-        assert_eq!(v(&e), json!({"type":"FileFailed","id":null,"name":"p.jpg","outgoing":true,"msg":"declined"}));
+        assert_eq!(v(&Event::FileSent { id: 9, name: "n".into() }), json!({"type":"FileSent","id":9,"name":"n"}));
+        let e = Event::FileFailed { id: 7, name: "v.mp4".into(), outgoing: false, msg: "lost".into(), cancelled: false, by_peer: false };
+        assert_eq!(
+            v(&e),
+            json!({"type":"FileFailed","id":7,"name":"v.mp4","outgoing":false,"msg":"lost","cancelled":false,"byPeer":false})
+        );
+        let e = Event::FileFailed { id: 8, name: "p.jpg".into(), outgoing: true, msg: "Cancelled on Office PC".into(), cancelled: true, by_peer: true };
+        assert_eq!(
+            v(&e),
+            json!({"type":"FileFailed","id":8,"name":"p.jpg","outgoing":true,"msg":"Cancelled on Office PC","cancelled":true,"byPeer":true})
+        );
+    }
+
+    /// `FileProgress` per docs/FILE_QUEUE.md: id always set, a `state`
+    /// string, and `pausedByPeer` only while paused.
+    #[test]
+    fn file_progress_states() {
+        let p = |status, bytes, outgoing| v(&file_progress(5, "x.mp4", 10, outgoing, FileUpdate { status, bytes }));
+        assert_eq!(
+            p(FileStatus::Waiting, 0, true),
+            json!({"type":"FileProgress","id":5,"name":"x.mp4","bytes":0,"total":10,"outgoing":true,"state":"waiting"})
+        );
+        assert_eq!(
+            p(FileStatus::Queued, 0, false),
+            json!({"type":"FileProgress","id":5,"name":"x.mp4","bytes":0,"total":10,"outgoing":false,"state":"queued"})
+        );
+        assert_eq!(
+            p(FileStatus::Active, 4, true),
+            json!({"type":"FileProgress","id":5,"name":"x.mp4","bytes":4,"total":10,"outgoing":true,"state":"active"})
+        );
+        assert_eq!(
+            p(FileStatus::Paused { by_peer: false }, 4, true),
+            json!({"type":"FileProgress","id":5,"name":"x.mp4","bytes":4,"total":10,"outgoing":true,"state":"paused","pausedByPeer":false})
+        );
+        assert_eq!(
+            p(FileStatus::Paused { by_peer: true }, 6, false),
+            json!({"type":"FileProgress","id":5,"name":"x.mp4","bytes":6,"total":10,"outgoing":false,"state":"paused","pausedByPeer":true})
+        );
+    }
+
+    #[test]
+    fn file_action_codes() {
+        assert_eq!(file_action_from_code(0), Some(FileAction::Pause));
+        assert_eq!(file_action_from_code(1), Some(FileAction::Resume));
+        assert_eq!(file_action_from_code(2), Some(FileAction::Cancel));
+        assert_eq!(file_action_from_code(3), None);
+        assert_eq!(file_action_from_code(-1), None);
     }
 
     /// Ids above i64::MAX must reach Kotlin as the jlong it passes back.
@@ -234,10 +317,11 @@ mod tests {
         };
         assert_eq!(back(Event::FileOffer { id, name: "a".into(), size: 1, mime: "x".into() }.to_json()), id);
         assert_eq!(back(Event::FileSaved { id, name: "a".into(), path: "p".into() }.to_json()), id);
-        let p = Event::FileProgress { id: Some(id), name: "a".into(), bytes: 1, total: 2, outgoing: false };
+        let p = file_progress(id, "a", 2, true, FileUpdate { status: FileStatus::Waiting, bytes: 0 });
         assert_eq!(back(p.to_json()), id);
-        let f = Event::FileFailed { id: Some(id), name: "a".into(), outgoing: false, msg: "m".into() };
+        let f = Event::FileFailed { id, name: "a".into(), outgoing: true, msg: "m".into(), cancelled: true, by_peer: false };
         assert_eq!(back(f.to_json()), id);
+        assert_eq!(back(Event::FileSent { id, name: "a".into() }.to_json()), id);
     }
 
     #[test]

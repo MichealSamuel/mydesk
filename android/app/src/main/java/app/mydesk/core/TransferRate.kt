@@ -34,6 +34,9 @@ class RateMeter {
         return Rate(perSec, left)
     }
 
+    /** True while measuring [fileKey] (since its last [update], until a [reset]). */
+    fun isFor(fileKey: Any?): Boolean = key != null && key == fileKey
+
     fun reset() {
         times.clear()
         amounts.clear()
@@ -79,5 +82,28 @@ object TransferText {
             }
         }
         return parts.joinToString(" · ")
+    }
+
+    /**
+     * One file's state for cards and the notification: "Waiting for Office PC
+     * to accept", "Queued", "12 MB of 1.20 GB · 8.4 MB/s · 2 min left",
+     * "Paused on Office PC · 12 MB of 1.20 GB", "Cancelled", ... [peer] is
+     * the other device; [rate] is used only for the active file.
+     */
+    fun status(item: FileItem, peer: String, rate: Rate?): String {
+        val amount = if (item.total > 0) "${size(item.bytes)} of ${size(item.total)}" else size(item.bytes)
+        return when (item.stage) {
+            FileStage.Waiting -> "Waiting for $peer to accept"
+            FileStage.Queued -> "Queued"
+            FileStage.Active -> progress(item.bytes, item.total, rate)
+            FileStage.Paused -> {
+                val who = if (item.byPeer) "Paused on $peer" else "Paused"
+                if (item.bytes > 0) "$who · $amount" else who
+            }
+            FileStage.Saving -> "Moving it to Downloads/MyDesk"
+            FileStage.Done -> if (item.outgoing) "Sent" else "Saved"
+            FileStage.Cancelled -> if (item.byPeer) "Cancelled on $peer" else "Cancelled"
+            FileStage.Failed -> item.msg?.let { "Failed: $it" } ?: "Failed"
+        }
     }
 }

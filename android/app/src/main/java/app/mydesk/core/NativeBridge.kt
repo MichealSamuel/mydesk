@@ -89,7 +89,10 @@ object NativeBridge {
 
     @JvmStatic external fun isConnected(handle: Long): Boolean
 
-    /** Sends a real file by path. Result: FileProgress (outgoing), then FileSent or FileFailed. */
+    /**
+     * Sends a real file by path. Result: FileProgress (outgoing; the first
+     * one has state "waiting" and the file's id), then FileSent or FileFailed.
+     */
     @JvmStatic external fun sendFile(handle: Long, path: String)
 
     /**
@@ -105,6 +108,14 @@ object NativeBridge {
 
     @JvmStatic external fun rejectFile(handle: Long, id: Long)
 
+    /**
+     * Pause, resume or cancel a file in either direction, at any stage
+     * (waiting for accept, queued, sending). [id] is the id from its events.
+     * action: 0 = pause, 1 = resume, 2 = cancel ([FileAction]). Returns null
+     * or an error message. The new state arrives as FileProgress / FileFailed.
+     */
+    @JvmStatic external fun fileControl(handle: Long, id: Long, action: Int): String?
+
     /** JSON array of `{id, name, fingerprint, addedUnix, lastSeenUnix, hasAddress, color}`. */
     @JvmStatic external fun trustedDevicesJson(handle: Long): String?
 
@@ -116,6 +127,13 @@ object StopReason {
     const val USER_STOP = 0
     const val PERMISSION_REVOKED = 1
     const val SCREEN_LOCKED = 2
+}
+
+/** Values for [NativeBridge.fileControl] `action`. */
+object FileAction {
+    const val PAUSE = 0
+    const val RESUME = 1
+    const val CANCEL = 2
 }
 
 /** Values for [NativeBridge.sendFrame] `flags` (same bits as the core's `frame_flags`). */

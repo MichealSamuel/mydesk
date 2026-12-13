@@ -520,18 +520,26 @@ impl MyDeskApp {
             let left = (from.presence != Presence::Unpaired).then_some(from.color);
             let right = (to.presence != Presence::Unpaired).then_some(to.color);
             let lr = Rect::from_x_y_ranges((a.right() + 1.0)..=(b.left() - 3.0), (route.center().y - 5.0)..=(route.center().y + 5.0));
-            sig::link(p, lr, t, &Link::new(LinkState::Transfer(1.0), left, right, t.surface));
+            // A cancelled one never arrived: a still grey line instead of the full route.
+            let state = if r.cancelled { LinkState::Idle } else { LinkState::Transfer(1.0) };
+            sig::link(p, lr, t, &Link::new(state, left, right, t.surface).reduce_motion(r.cancelled || self.settings.reduce_motion));
             // When, right aligned.
             let when = t.ty.mono_small.galley(ui.ctx(), &widgets::ago(r.unix, now), t.ink3, None);
             let when_r = Align2::RIGHT_CENTER.anchor_size(pos2(row.right(), row.center().y), when.size());
             p.galley(when_r.min, when, t.ink3);
             let dir = if r.incoming { "From" } else { "To" };
-            let meta = t.ty.caption.galley(ui.ctx(), &format!("{dir} {} · {}", r.peer, widgets::human_bytes(r.bytes)), t.ink2, None);
+            let (meta, meta_color) = if r.cancelled {
+                (format!("{dir} {} · Cancelled", r.peer), t.ink3)
+            } else {
+                (format!("{dir} {} · {}", r.peer, widgets::human_bytes(r.bytes)), t.ink2)
+            };
+            let meta = t.ty.caption.galley(ui.ctx(), &meta, meta_color, None);
             let meta_r = Align2::RIGHT_CENTER.anchor_size(pos2(when_r.left() - 16.0 - (76.0 - when_r.width()).max(0.0), row.center().y), meta.size());
-            p.galley(meta_r.min, meta, t.ink2);
+            p.galley(meta_r.min, meta, meta_color);
             let name_x = route.right() + 16.0;
-            let name = t.ty.row.galley_trunc(ui.ctx(), &r.name, t.ink, (meta_r.left() - 16.0 - name_x).max(40.0));
-            p.galley(pos2(name_x, row.center().y - name.size().y / 2.0), name, t.ink);
+            let name_color = if r.cancelled { t.ink2 } else { t.ink };
+            let name = t.ty.row.galley_trunc(ui.ctx(), &r.name, name_color, (meta_r.left() - 16.0 - name_x).max(40.0));
+            p.galley(pos2(name_x, row.center().y - name.size().y / 2.0), name, name_color);
             if i + 1 < n || !t.section_cards {
                 p.hline(row.x_range(), row.bottom() - 0.5, Stroke::new(1.0, t.rule));
             }

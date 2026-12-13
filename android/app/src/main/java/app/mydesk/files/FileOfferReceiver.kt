@@ -14,8 +14,9 @@ import app.mydesk.core.MyDeskCore
  */
 class FileOfferReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val id = intent.getLongExtra(EXTRA_OFFER_ID, -1L)
-        if (id < 0) return
+        // Ids are random 64-bit values, so about half are negative: check presence, not sign.
+        if (!intent.hasExtra(EXTRA_OFFER_ID)) return
+        val id = intent.getLongExtra(EXTRA_OFFER_ID, 0L)
         // A no-op when the app is already running (it normally is: the offer came through it).
         MyDeskCore.start(context)
         val handled = when (intent.action) {

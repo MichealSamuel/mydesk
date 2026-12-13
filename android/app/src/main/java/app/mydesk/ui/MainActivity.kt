@@ -122,7 +122,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     val request by MyDeskCore.request.collectAsState()
     val trusted by MyDeskCore.trusted.collectAsState()
     val offers by MyDeskCore.fileOffers.collectAsState()
-    val transfer by MyDeskCore.transfer.collectAsState()
+    val incoming by MyDeskCore.incoming.collectAsState()
     val incomingRate by MyDeskCore.incomingRate.collectAsState()
     val autoAccept by AppSettings.autoAcceptFiles.collectAsState()
     val sessionLog by MyDeskCore.sessionLog.collectAsState()
@@ -292,7 +292,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                         deviceColor = deviceColor,
                         controlServiceOn = setup.controlOn,
                         offers = offers,
-                        transfer = transfer,
+                        incoming = incoming,
                         incomingRate = incomingRate,
                         outgoing = outgoing,
                         log = sessionLog,
@@ -300,6 +300,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                         onEnableControl = { dialog = DialogKind.Accessibility },
                         onAcceptFile = ::acceptFile,
                         onRejectFile = { MyDeskCore.rejectFile(it) },
+                        onFileControl = { id, action -> MyDeskCore.fileControl(id, action) },
                         onSendFiles = { pickFiles.launch(arrayOf("*/*")) },
                         onHome = { sessionHome = true },
                         onStop = { MyDeskCore.stopSession() },
@@ -310,7 +311,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                         if (c is Connection.Sharing) {
                             SessionBanner(
                                 sharing = c,
-                                transfer = transfer,
+                                incoming = incoming,
                                 onOpen = { sessionHome = false },
                                 onStop = { MyDeskCore.stopSession() },
                             )
@@ -322,11 +323,12 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                             connection = c,
                             trusted = trusted,
                             outgoing = outgoing,
-                            transfer = transfer,
+                            incoming = incoming,
                             incomingRate = incomingRate,
                             offers = offers,
                             onAcceptFile = ::acceptFile,
                             onRejectFile = { MyDeskCore.rejectFile(it) },
+                            onFileControl = { id, action -> MyDeskCore.fileControl(id, action) },
                             onScan = { withLan { screen = Screen.Scanner } },
                             onTypeCode = { dialog = DialogKind.TypeCode },
                             onConnect = { d -> withLan { MyDeskCore.dialKnown(d) } },

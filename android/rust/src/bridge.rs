@@ -13,13 +13,13 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
-use mydesk_core::proto::{self, ByeReason, Codec, Control, FrameHeader, Hello, Platform, Role};
-use mydesk_core::transport::IncomingFile;
-use mydesk_core::{dial, Dial, DeviceId, Identity, PairingOffer, Session, SharedTrust, TrustStore};
+use mydesk_core::proto::{self, ByeReason, Codec, Control, FileAction, FrameHeader, Hello, Platform, Role};
+use mydesk_core::transport::{self, IncomingFile};
+use mydesk_core::{dial, Dial, DeviceId, FileStatus, FileUpdate, Identity, PairingOffer, Session, SharedTrust, TrustStore};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use crate::events::{bye_reason_text, panic_message, role_name, Event, InputJson};
+use crate::events::{bye_reason_text, file_action_from_code, file_progress, panic_message, role_name, Event, InputJson};
 
 /// Frames buffered between the encoder thread and the network task. Small on
 /// purpose: latency beats completeness for screen sharing.
@@ -27,10 +27,10 @@ const FRAME_QUEUE: usize = 6;
 /// While frames are being skipped for a keyframe, `KeyframeRequested` is
 /// emitted again this often, in case the encoder missed or ignored it.
 const KEYFRAME_REASK: Duration = Duration::from_millis(300);
-/// Minimum bytes between two FileProgress events for one transfer.
-const PROGRESS_STEP: u64 = 256 * 1024;
-/// Minimum time between two FileProgress events for one transfer.
-const PROGRESS_INTERVAL_MS: u64 = 100;
+/// Minimum time between two FileProgress events of one transfer in the same
+/// state. The core reports an active transfer at least every 100 ms, so the
+/// app gets one at least every 250 ms (docs/FILE_QUEUE.md).
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_EVENTS: usize = 1024;
 /// When the peer says Bye, the core closes the connection right away, so the
 /// input and file loops can fail before the control loop has delivered the
@@ -481,20 +481,15 @@ impl Bridge {
 
     // ---- files -------------------------------------------------------------
 
+    /// Offer a file by path. Events: `FileProgress` (first "waiting" with the
+    /// file's id, right after the offer; then "queued", "active", "paused"),
+    /// then `FileSent` or `FileFailed`, all with that id.
     pub fn send_file(self: &Arc<Self>, path: &str) -> anyhow::Result<()> {
-        let session = self.session()?;
         let path = PathBuf::from(path);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let total = std::fs::metadata(&path).with_context(|| format!("read {}", path.display()))?.len();
-        let me = Arc::clone(self);
-        let failed_name = name.clone();
-        spawn_file_task(self, None, failed_name, true, async move {
-            let progress = progress_fn(Arc::clone(&me), None, name.clone(), total, true);
-            session.send_file(&path, &*progress).await?;
-            me.emit(Event::FileSent { name });
-            Ok(())
-        });
-        Ok(())
+        let file = std::fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let total = file.metadata().with_context(|| format!("read {}", path.display()))?.len();
+        self.send_open_file(file, &name, i64::try_from(total).unwrap_or(i64::MAX))
     }
 
     /// Send a file the app opened itself, e.g. from a Gallery content URI
@@ -504,8 +499,7 @@ impl Bridge {
     /// errors returned here). `size` <= 0 means unknown: the descriptor's
     /// length is used (0 for a pipe, which then fails: pass the size from
     /// `OpenableColumns.SIZE` when the provider gives one). Events exactly as
-    /// for [`Bridge::send_file`]: `FileProgress` (outgoing, the first one once
-    /// the PC accepted), then `FileSent` or `FileFailed`.
+    /// for [`Bridge::send_file`].
     #[cfg(unix)]
     pub fn send_file_fd(self: &Arc<Self>, fd: i32, name: &str, size: i64) -> anyhow::Result<()> {
         let file = owned_fd(fd).ok_or_else(|| anyhow!("invalid file descriptor {fd}"))?;
@@ -523,11 +517,14 @@ impl Bridge {
             "" => "file".to_string(),
             n => n.to_string(),
         };
+        // Known before the offer, so the app keys the file by it from the first event.
+        let id = session.new_file_id();
         let me = Arc::clone(self);
-        spawn_file_task(self, None, name.clone(), true, async move {
-            let progress = progress_fn(Arc::clone(&me), None, name.clone(), total, true);
-            session.send_file_from(file, &name, total, &*progress).await?;
-            me.emit(Event::FileSent { name });
+        let peer = session.peer_hello().device_name.clone();
+        spawn_file_task(self, peer, id, name.clone(), true, async move {
+            let progress = progress_fn(Arc::clone(&me), id, name.clone(), total, true);
+            session.send_file_with_id(id, file, &name, total, &*progress).await?;
+            me.emit(Event::FileSent { id, name });
             Ok(())
         });
         Ok(())
@@ -539,10 +536,10 @@ impl Bridge {
         let dir = PathBuf::from(dir);
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let me = Arc::clone(self);
-        let (failed_id, failed_name) = (offer.id, offer.name.clone());
-        spawn_file_task(self, Some(failed_id), failed_name, false, async move {
-            let progress = progress_fn(Arc::clone(&me), Some(offer.id), offer.name.clone(), offer.size, false);
-            let path = session.accept_file(&offer, &dir, &*progress).await?;
+        let peer = session.peer_hello().device_name.clone();
+        spawn_file_task(self, peer, offer.id, offer.name.clone(), false, async move {
+            let progress = progress_fn(Arc::clone(&me), offer.id, offer.name.clone(), offer.size, false);
+            let path = session.accept_file_with(&offer, &dir, &*progress).await?;
             me.emit(Event::FileSaved { id: offer.id, name: offer.name.clone(), path: path.to_string_lossy().into_owned() });
             Ok(())
         });
@@ -553,6 +550,27 @@ impl Bridge {
         let session = self.session()?;
         let offer = lock(&self.pending_files).remove(&id).ok_or_else(|| anyhow!("unknown file offer {id}"))?;
         spawn_session_reporting(self, "reject file", async move { session.reject_file(&offer, "Declined on the phone").await });
+        Ok(())
+    }
+
+    /// `NativeBridge.fileControl`: pause (0), resume (1) or cancel (2) any
+    /// transfer by id, outgoing or incoming, at any stage. Returns the error
+    /// the app shows, if any. Results arrive as events: `FileProgress` with
+    /// the new state, or `FileFailed { cancelled: true }`; cancelling an
+    /// offer that was never accepted emits that `FileFailed` here.
+    pub fn file_control(&self, id: u64, action: i32) -> anyhow::Result<()> {
+        let action = file_action_from_code(action).ok_or_else(|| anyhow!("unknown file action {action}"))?;
+        let session = self.session()?;
+        let peer = session.peer_hello().device_name.clone();
+        let fut = session.file_control(id, action);
+        runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(3), fut).await })
+            .map_err(|_| anyhow!("{peer} did not respond"))??;
+        if action == FileAction::Cancel {
+            if let Some(offer) = lock(&self.pending_files).remove(&id) {
+                self.emit(cancelled_event(id, offer.name, false, false, &peer));
+            }
+        }
         Ok(())
     }
 
@@ -685,25 +703,38 @@ where
     abort
 }
 
-/// Spawn a file transfer; a failure or panic becomes one FileFailed event,
-/// so the app knows which transfer ended.
-fn spawn_file_task<F>(bridge: &Arc<Bridge>, id: Option<u64>, name: String, outgoing: bool, fut: F)
+/// Spawn a file transfer; a failure, cancel or panic becomes one FileFailed
+/// event with the transfer's id, so the app knows which transfer ended.
+/// `peer` is the other device's name, for "Cancelled on <peer>".
+fn spawn_file_task<F>(bridge: &Arc<Bridge>, peer: String, id: u64, name: String, outgoing: bool, fut: F)
 where
     F: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
     let me = Arc::downgrade(bridge);
     let inner = runtime().spawn(fut);
     runtime().spawn(async move {
-        let msg = match inner.await {
+        let ev = match inner.await {
             Ok(Ok(())) => return,
-            Ok(Err(e)) => format!("{e:#}"),
-            Err(e) if e.is_panic() => format!("panicked: {}", panic_message(&*e.into_panic())),
-            Err(_) => "cancelled".to_string(),
+            Ok(Err(e)) => match transport::cancelled(&e) {
+                Some(c) => cancelled_event(id, name, outgoing, c.by_peer, &peer),
+                None => Event::FileFailed { id, name, outgoing, msg: format!("{e:#}"), cancelled: false, by_peer: false },
+            },
+            Err(e) if e.is_panic() => {
+                let msg = format!("panicked: {}", panic_message(&*e.into_panic()));
+                Event::FileFailed { id, name, outgoing, msg, cancelled: false, by_peer: false }
+            }
+            Err(_) => Event::FileFailed { id, name, outgoing, msg: "stopped".into(), cancelled: false, by_peer: false },
         };
         if let Some(me) = me.upgrade() {
-            me.emit(Event::FileFailed { id, name, outgoing, msg });
+            me.emit(ev);
         }
     });
+}
+
+/// `FileFailed` for a cancelled transfer (not an error: shown in grey).
+fn cancelled_event(id: u64, name: String, outgoing: bool, by_peer: bool, peer: &str) -> Event {
+    let msg = if by_peer { format!("Cancelled on {peer}") } else { "Cancelled".to_string() };
+    Event::FileFailed { id, name, outgoing, msg, cancelled: true, by_peer }
 }
 
 /// Take ownership of a raw descriptor handed over from Java (a detached
@@ -737,30 +768,28 @@ fn capitalise(s: &str) -> String {
     }
 }
 
-/// Throttled progress callback for the core's `&dyn Fn(u64)`: at most one
-/// event per `PROGRESS_STEP` bytes and per `PROGRESS_INTERVAL`, plus the
-/// first and last, so a multi-GB transfer doesn't flood the app's main thread.
-fn progress_fn(
-    bridge: Arc<Bridge>,
-    id: Option<u64>,
-    name: String,
-    total: u64,
-    outgoing: bool,
-) -> Box<dyn Fn(u64) + Send + Sync> {
-    let last = AtomicU64::new(0);
-    let start = Instant::now();
-    // Milliseconds since `start` of the last event; u64::MAX = none yet.
-    let last_at = AtomicU64::new(u64::MAX);
-    Box::new(move |bytes: u64| {
-        let prev = last.load(Ordering::Relaxed);
-        let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
-        let prev_at = last_at.load(Ordering::Relaxed);
-        let first = prev_at == u64::MAX;
-        let due = bytes.saturating_sub(prev) >= PROGRESS_STEP && now.saturating_sub(prev_at) >= PROGRESS_INTERVAL_MS;
-        if first || bytes >= total || bytes < prev || due {
-            last.store(bytes, Ordering::Relaxed);
-            last_at.store(now, Ordering::Relaxed);
-            bridge.emit(Event::FileProgress { id, name: name.clone(), bytes, total, outgoing });
+/// Throttled status callback for the core: every state change, then at most
+/// one event per `PROGRESS_INTERVAL` (the core reports an active transfer at
+/// least every 100 ms), plus the last bytes, so a multi-GB transfer doesn't
+/// flood the app's main thread but its speed stays live.
+fn progress_fn(bridge: Arc<Bridge>, id: u64, name: String, total: u64, outgoing: bool) -> Box<dyn Fn(FileUpdate) + Send + Sync> {
+    // (state and bytes of the last event, when it was sent)
+    let last: Mutex<Option<(FileStatus, u64, Instant)>> = Mutex::new(None);
+    Box::new(move |u: FileUpdate| {
+        let now = Instant::now();
+        let mut last = lock(&last);
+        let due = match *last {
+            None => true,
+            Some((status, bytes, at)) => {
+                status != u.status
+                    || (u.bytes >= total && bytes < total)
+                    || now.saturating_duration_since(at) >= PROGRESS_INTERVAL
+            }
+        };
+        if due {
+            *last = Some((u.status, u.bytes, now));
+            drop(last);
+            bridge.emit(file_progress(id, &name, total, outgoing, u));
         }
     })
 }
@@ -776,6 +805,13 @@ async fn control_loop(bridge: Arc<Bridge>, session: Session) -> anyhow::Result<S
             }
             Control::RequestKeyframe => bridge.emit(Event::KeyframeRequested),
             Control::Clipboard { text } => bridge.emit(Event::Clipboard { text }),
+            // The peer cancelled an offer the app still lists (no transfer task
+            // reports it). Pauses of such offers show once accepted.
+            Control::FileControl { id, action: FileAction::Cancel } => {
+                if let Some(offer) = lock(&bridge.pending_files).remove(&id) {
+                    bridge.emit(cancelled_event(id, offer.name, false, true, &session.peer_hello().device_name));
+                }
+            }
             Control::Bye { reason } => return Ok(bye_reason_text(&reason)),
             // Reports are for rate control (later); file messages are handled
             // inside the core (recv_file_offer / accept_file).

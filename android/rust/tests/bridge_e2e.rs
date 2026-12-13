@@ -172,7 +172,41 @@ fn full_session_over_loopback() {
     assert_eq!(offer_in.name, "photo.jpg");
     let saved = rt.block_on(pc.accept_file(&offer_in, &work.join("pc-in"), &|_| {})).unwrap();
     assert_eq!(std::fs::read(saved).unwrap().len(), 300_000);
-    assert_eq!(next(&phone, 10), Event::FileSent { name: "photo.jpg".into() });
+    assert!(matches!(next(&phone, 10), Event::FileSent { name, .. } if name == "photo.jpg"));
+
+    // fileControl: the phone cancels an offer from the PC before accepting it,
+    // and the PC cancels one from the phone. Both end as cancelled, not failed.
+    let pc2 = pc.clone();
+    let src2 = src.clone();
+    let sending = rt.spawn(async move { pc2.send_file(&src2, &|_| {}).await });
+    let Event::FileOffer { id, .. } = next(&phone, 10) else { panic!("expected FileOffer") };
+    assert!(phone.file_control(id, 7).is_err(), "unknown action");
+    phone.file_control(id, 2).unwrap();
+    match next(&phone, 10) {
+        Event::FileFailed { id: got, outgoing, cancelled, by_peer, msg, .. } => {
+            assert_eq!((got, outgoing, cancelled, by_peer, msg.as_str()), (id, false, true, false, "Cancelled"));
+        }
+        e => panic!("expected FileFailed, got {e:?}"),
+    }
+    let err = rt.block_on(sending).unwrap().unwrap_err();
+    assert_eq!(mydesk_core::transport::cancelled(&err), Some(mydesk_core::Cancelled { by_peer: true }));
+    assert!(phone.accept_file(id, incoming.to_str().unwrap()).is_err(), "a cancelled offer is gone");
+
+    phone.send_file(out.to_str().unwrap()).unwrap();
+    let out_id = match phone.events.pop(Duration::from_secs(10)) {
+        Some(Event::FileProgress { id, state: "waiting", outgoing: true, bytes: 0, .. }) => id,
+        e => panic!("expected the waiting FileProgress first, got {e:?}"),
+    };
+    let offer_in = rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), pc.recv_file_offer()).await }).unwrap().unwrap();
+    assert_eq!(offer_in.id, out_id);
+    rt.block_on(pc.file_control(out_id, mydesk_core::proto::FileAction::Cancel)).unwrap();
+    match next(&phone, 10) {
+        Event::FileFailed { id, outgoing, cancelled, by_peer, msg, .. } => {
+            assert_eq!((id, outgoing, cancelled, by_peer, msg.as_str()), (out_id, true, true, true, "Cancelled on Office PC"));
+        }
+        e => panic!("expected FileFailed, got {e:?}"),
+    }
+    assert!(phone.file_control(out_id, 2).is_err(), "the transfer is gone");
 
     // Phone -> PC from a file descriptor (Gallery content URI path): no copy,
     // the name comes from the app, size -1 = take it from the descriptor.
@@ -186,29 +220,40 @@ fn full_session_over_loopback() {
         phone.send_file_fd(fd, "VID_20241207.mp4", -1).unwrap();
         let offer_in = rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), pc.recv_file_offer()).await }).unwrap().unwrap();
         assert_eq!((offer_in.name.as_str(), offer_in.size, offer_in.mime.as_str()), ("VID_20241207.mp4", 3_000_000, "video/mp4"));
-        // Nothing is reported as progress until the PC accepts.
+        // Until the PC accepts, only the "waiting" event, carrying the offer's id.
         std::thread::sleep(Duration::from_millis(200));
+        match phone.events.pop(Duration::ZERO) {
+            Some(Event::FileProgress { id, state: "waiting", outgoing: true, bytes: 0, paused_by_peer: None, .. }) => {
+                assert_eq!(id, offer_in.id)
+            }
+            e => panic!("expected the waiting FileProgress, got {e:?}"),
+        }
         assert!(phone.events.pop(Duration::ZERO).is_none(), "event before the PC accepted");
         let saved = rt.block_on(pc.accept_file(&offer_in, &work.join("pc-in"), &|_| {})).unwrap();
         assert_eq!(std::fs::read(saved).unwrap(), video);
-        // Progress events (outgoing, ending at the total), then FileSent.
+        // Queued, then active progress (ending at the total), then FileSent.
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut last = None;
+        let mut states = Vec::new();
         loop {
             match phone.events.pop(deadline.saturating_duration_since(Instant::now())).expect("no FileSent") {
-                Event::FileProgress { id, name, bytes, total, outgoing } => {
-                    assert_eq!((id, name.as_str(), total, outgoing), (None, "VID_20241207.mp4", 3_000_000, true));
+                Event::FileProgress { id, name, bytes, total, outgoing, state, .. } => {
+                    assert_eq!((id, name.as_str(), total, outgoing), (offer_in.id, "VID_20241207.mp4", 3_000_000, true));
                     assert!(last.is_none_or(|l| bytes >= l));
                     last = Some(bytes);
+                    if states.last() != Some(&state) {
+                        states.push(state);
+                    }
                 }
-                Event::FileSent { name } => {
-                    assert_eq!(name, "VID_20241207.mp4");
+                Event::FileSent { id, name } => {
+                    assert_eq!((id, name.as_str()), (offer_in.id, "VID_20241207.mp4"));
                     break;
                 }
                 e => panic!("unexpected {e:?}"),
             }
         }
         assert_eq!(last, Some(3_000_000));
+        assert_eq!(states, ["queued", "active"]);
         // The descriptor was closed when the transfer ended.
         assert!(!std::path::Path::new(&format!("/proc/self/fd/{fd}")).exists() || std::fs::read_link(format!("/proc/self/fd/{fd}")).ok() != Some(clip.clone()));
 

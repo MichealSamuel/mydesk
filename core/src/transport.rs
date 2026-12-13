@@ -25,7 +25,7 @@
 //!   `seq` counts every input event the sender sends; the receiver uses it to
 //!   drop pointer moves that arrive after a newer one on the other path.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,13 +36,13 @@ use anyhow::{anyhow, bail, ensure, Context as _};
 use ring::rand::SecureRandom as _;
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::identity::{DeviceId, Identity};
 use crate::pairing::{self, PairingOffer};
-use crate::proto::{self, ByeReason, Control, FrameHeader, Hello, Input, FRAME_HEADER_LEN};
+use crate::proto::{self, ByeReason, Control, FileAction, FrameHeader, Hello, Input, FRAME_HEADER_LEN};
 use crate::tls;
 use crate::trust::{now_unix, SharedTrust, TrustStore, TrustedDevice};
 
@@ -74,14 +74,16 @@ const FILE_CHUNK: usize = 64 << 10;
 /// After the peer has received every byte, how long the sender waits for its
 /// `FileDone` (the receiver drains its buffer to disk and syncs first).
 const FILE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
-/// After `FileAccept`, how long the receiver waits for the data stream to start.
-const FILE_START_TIMEOUT: Duration = Duration::from_secs(60);
-/// A transfer that makes no progress for this long fails with a "stalled"
-/// error instead of hanging: the sender can't write (the receiver stopped
-/// reading) or the receiver gets no bytes. A dead peer is caught sooner by
-/// the QUIC idle timeout. There is deliberately no limit on waiting for the
-/// peer to *accept* an offer: a person decides that.
+/// A transfer that makes no progress for this long *while it is sending*
+/// fails with a "stalled" error instead of hanging: the sender can't write
+/// (the receiver stopped reading) or the receiver gets no bytes. A dead peer
+/// is caught sooner by the QUIC idle timeout. There is deliberately no limit
+/// on waiting for the peer to *accept* an offer (a person decides), on a
+/// queued file waiting for its turn, or on a paused file.
 const FILE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// While a file is sending, its status callback runs at least this often
+/// (with unchanged bytes if nothing moved), so UIs can show a falling speed.
+const FILE_REPORT_EVERY: Duration = Duration::from_millis(100);
 
 /// Send priorities (quinn: higher is sent first; the default is 0). Locally
 /// buffered data of a higher-priority stream always goes before lower ones,
@@ -103,6 +105,10 @@ const CODE_PROTOCOL: u32 = 2;
 const STREAM_STALE: u32 = 1;
 const STREAM_UNEXPECTED: u32 = 2;
 const STREAM_ABORTED: u32 = 3;
+/// A file transfer was cancelled by a person (reset or stop code), so the
+/// other side reports "Cancelled", not an error, even if this arrives before
+/// the `FileControl` message.
+const STREAM_CANCELLED: u32 = 4;
 
 fn lock<T>(m: &StdMutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -941,8 +947,168 @@ impl PacerState {
     }
 }
 
-/// Pending file-transfer handshakes, keyed by file id.
+/// Where a file transfer stands, as reported to the status callback of
+/// [`Session::send_file_with_id`] and [`Session::accept_file_with`]. Done,
+/// failed and cancelled are the result of those calls (see [`cancelled`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    /// Outgoing: offered, waiting for the peer to accept.
+    Waiting,
+    /// Accepted, waiting for its turn: each side sends one file at a time.
+    Queued,
+    /// Data is moving.
+    Active,
+    /// Paused by this side or by the peer (either side may resume). A paused
+    /// file gives up its turn; the stall timeout doesn't apply.
+    Paused { by_peer: bool },
+}
+
+/// One status report: the state and the bytes moved so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileUpdate {
+    pub status: FileStatus,
+    pub bytes: u64,
+}
+
+/// The error a cancelled transfer ends with. Not a failure: UIs show it as
+/// "Cancelled". Find it in an error chain with [`cancelled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled {
+    /// The other device cancelled it.
+    pub by_peer: bool,
+}
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.by_peer { "cancelled on the other device" } else { "cancelled" })
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// `Some` if `err` is (or wraps) a [`Cancelled`] transfer.
+pub fn cancelled(err: &anyhow::Error) -> Option<Cancelled> {
+    err.chain().find_map(|e| e.downcast_ref::<Cancelled>().copied())
+}
+
+pub fn is_cancelled(err: &anyhow::Error) -> bool {
+    cancelled(err).is_some()
+}
+
+/// Pause and cancel flags of one transfer, shared by both directions:
+/// `Some(by_peer)` when set. Either side may resume a pause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Ctl {
+    paused: Option<bool>,
+    cancelled: Option<bool>,
+}
+
+impl Ctl {
+    /// Apply `action`; true if anything changed.
+    fn apply(&mut self, action: FileAction, by_peer: bool) -> bool {
+        if self.cancelled.is_some() {
+            return false;
+        }
+        match action {
+            FileAction::Pause if self.paused.is_none() => self.paused = Some(by_peer),
+            FileAction::Resume if self.paused.is_some() => self.paused = None,
+            FileAction::Cancel => self.cancelled = Some(by_peer),
+            _ => return false,
+        }
+        true
+    }
+
+    /// `base` unless paused.
+    fn status(&self, base: FileStatus) -> FileStatus {
+        match self.paused {
+            Some(by_peer) => FileStatus::Paused { by_peer },
+            None => base,
+        }
+    }
+}
+
+/// A known transfer: our outgoing files and the peer's offers.
+struct Xfer {
+    outgoing: bool,
+    /// Incoming: `accept_file` was called.
+    accepted: bool,
+    ctl: watch::Sender<Ctl>,
+}
+
+/// What [`FileState::apply`] did.
+struct Applied {
+    changed: bool,
+    outgoing: bool,
+    accepted: bool,
+}
+
+/// Hands out the single sending turn of a session, in the order files were
+/// offered (a resumed file rejoins at the back). Dropping a [`Turn`] passes
+/// it on.
 #[derive(Default)]
+struct Turns {
+    state: StdMutex<TurnState>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct TurnState {
+    busy: bool,
+    /// Queue positions of the files waiting for the turn.
+    waiting: BTreeSet<u64>,
+    closed: bool,
+}
+
+struct Turn<'a>(&'a Turns);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).busy = false;
+        self.0.notify.notify_waiters();
+    }
+}
+
+/// Leaves the queue if the waiting `acquire` is dropped (pause, cancel).
+struct InQueue<'a>(&'a Turns, u64);
+
+impl Drop for InQueue<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).waiting.remove(&self.1);
+        self.0.notify.notify_waiters();
+    }
+}
+
+impl Turns {
+    /// Wait for the turn at queue position `pos`; `None` once the session closed.
+    async fn acquire(&self, pos: u64) -> Option<Turn<'_>> {
+        lock(&self.state).waiting.insert(pos);
+        let _queued = InQueue(self, pos);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = lock(&self.state);
+                if st.closed {
+                    return None;
+                }
+                if !st.busy && st.waiting.first() == Some(&pos) {
+                    st.waiting.remove(&pos);
+                    st.busy = true;
+                    return Some(Turn(self));
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        lock(&self.state).closed = true;
+        self.notify.notify_waiters();
+    }
+}
+
+/// Pending file-transfer handshakes and transfer states, keyed by file id.
 struct FileState {
     /// Our outgoing offers waiting for FileAccept (Ok) / FileReject (Err(reason)).
     decisions: StdMutex<HashMap<u64, oneshot::Sender<Result<(), String>>>>,
@@ -950,7 +1116,32 @@ struct FileState {
     confirms: StdMutex<HashMap<u64, oneshot::Sender<bool>>>,
     /// Incoming files we accepted, waiting for their data stream.
     data: StdMutex<HashMap<u64, oneshot::Sender<quinn::RecvStream>>>,
+    xfers: StdMutex<HashMap<u64, Xfer>>,
+    /// Incoming files cancelled here: a data stream the sender opened just
+    /// before it heard is stopped as cancelled, not as unexpected.
+    cancelled_in: StdMutex<HashSet<u64>>,
+    turns: Turns,
+    /// Queue positions for [`Turns`].
+    next_pos: AtomicU64,
+    /// [`FILE_STALL_TIMEOUT`], in ms (tests shorten it).
+    stall_ms: AtomicU64,
     closed: StdMutex<bool>,
+}
+
+impl Default for FileState {
+    fn default() -> Self {
+        Self {
+            decisions: Default::default(),
+            confirms: Default::default(),
+            data: Default::default(),
+            xfers: Default::default(),
+            cancelled_in: Default::default(),
+            turns: Turns::default(),
+            next_pos: AtomicU64::new(0),
+            stall_ms: AtomicU64::new(FILE_STALL_TIMEOUT.as_millis() as u64),
+            closed: StdMutex::new(false),
+        }
+    }
 }
 
 impl FileState {
@@ -959,6 +1150,9 @@ impl FileState {
         lock(&self.decisions).clear();
         lock(&self.confirms).clear();
         lock(&self.data).clear();
+        // Dropping the senders wakes every transfer waiting on its flags.
+        lock(&self.xfers).clear();
+        self.turns.close();
     }
 
     fn register<V>(&self, map: &StdMutex<HashMap<u64, oneshot::Sender<V>>>, id: u64) -> crate::Result<oneshot::Receiver<V>> {
@@ -971,11 +1165,94 @@ impl FileState {
         Ok(rx)
     }
 
+    /// Track our new outgoing file.
+    fn add_outgoing(&self, id: u64) -> crate::Result<watch::Receiver<Ctl>> {
+        let closed = lock(&self.closed);
+        ensure!(!*closed, "session closed");
+        let mut xfers = lock(&self.xfers);
+        ensure!(!xfers.contains_key(&id), "file id {id} already in use");
+        let (tx, rx) = watch::channel(Ctl::default());
+        xfers.insert(id, Xfer { outgoing: true, accepted: false, ctl: tx });
+        Ok(rx)
+    }
+
+    /// Track an offer from the peer (so it can be paused or cancelled before
+    /// anyone accepts it).
+    fn add_offer(&self, id: u64) {
+        if *lock(&self.closed) {
+            return;
+        }
+        lock(&self.xfers).entry(id).or_insert_with(|| Xfer { outgoing: false, accepted: false, ctl: watch::channel(Ctl::default()).0 });
+    }
+
+    /// Mark an offer accepted and watch its flags.
+    fn accept_offer(&self, id: u64) -> crate::Result<watch::Receiver<Ctl>> {
+        let closed = lock(&self.closed);
+        ensure!(!*closed, "session closed");
+        let mut xfers = lock(&self.xfers);
+        let x = xfers.entry(id).or_insert_with(|| Xfer { outgoing: false, accepted: false, ctl: watch::channel(Ctl::default()).0 });
+        ensure!(!x.outgoing && !x.accepted, "file id {id} already in use");
+        x.accepted = true;
+        Ok(x.ctl.subscribe())
+    }
+
+    /// Pause, resume or cancel `id`; `None` if no such transfer.
+    fn apply(&self, id: u64, action: FileAction, by_peer: bool) -> Option<Applied> {
+        let xfers = lock(&self.xfers);
+        let x = xfers.get(&id)?;
+        let changed = x.ctl.send_if_modified(|c| c.apply(action, by_peer));
+        Some(Applied { changed, outgoing: x.outgoing, accepted: x.accepted })
+    }
+
+    fn remember_cancelled(&self, id: u64) {
+        let mut ids = lock(&self.cancelled_in);
+        if ids.len() >= 1024 {
+            ids.clear();
+        }
+        ids.insert(id);
+    }
+
+    fn next_pos(&self) -> u64 {
+        self.next_pos.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn stall_timeout(&self) -> Duration {
+        Duration::from_millis(self.stall_ms.load(Ordering::Relaxed))
+    }
+
     fn forget(&self, id: u64) {
         lock(&self.decisions).remove(&id);
         lock(&self.confirms).remove(&id);
         lock(&self.data).remove(&id);
+        lock(&self.xfers).remove(&id);
     }
+}
+
+/// An outgoing file, between [`Session::send_file_with_id`] and its worker.
+struct OutFile {
+    id: u64,
+    file: tokio::fs::File,
+    name: String,
+    size: u64,
+    mime: String,
+}
+
+/// Status callback of the file APIs.
+type Report<'a> = &'a (dyn Fn(FileUpdate) + Send + Sync);
+
+fn cancel_err(by_peer: bool) -> anyhow::Error {
+    Cancelled { by_peer }.into()
+}
+
+/// The stream was reset or stopped with [`STREAM_CANCELLED`]: by the peer,
+/// unless our own cancel (which made the peer do it) is already recorded.
+fn cancel_seen(ctl: &watch::Receiver<Ctl>) -> anyhow::Error {
+    let by_peer = ctl.borrow().cancelled.unwrap_or(true);
+    cancel_err(by_peer)
+}
+
+fn code_is(code: quinn::VarInt, want: u32) -> bool {
+    code.into_inner() == u64::from(want)
 }
 
 // ---------------------------------------------------------------------------
@@ -1247,10 +1524,11 @@ impl Session {
     /// fails the transfer.
     ///
     /// Waits as long as it takes for the peer to accept or decline (a person
-    /// decides; there is no timeout). `progress(0)` is called once the peer
-    /// has accepted, then with the bytes sent so far. Returns after the peer
-    /// confirms it saved the file. A transfer that makes no progress for 60 s
-    /// fails with a "stalled" error.
+    /// decides; there is no timeout), then for its turn (one file sends at a
+    /// time). `progress(0)` is called when its data starts, then with the
+    /// bytes sent so far. Returns after the peer confirms it saved the file.
+    /// [`Session::send_file_with_id`] also reports the waiting, queued and
+    /// paused states and can be paused and cancelled.
     pub async fn send_file_from(
         &self,
         file: std::fs::File,
@@ -1258,44 +1536,158 @@ impl Session {
         size: u64,
         progress: &(dyn Fn(u64) + Send + Sync),
     ) -> crate::Result<()> {
-        let mut file = tokio::fs::File::from_std(file);
-        let name = if name.trim().is_empty() { "file".to_string() } else { name.to_string() };
-        let mime = guess_mime(&name).to_string();
-
-        let files = &self.inner.files;
-        let id = random_u64();
-        let decision = files.register(&files.decisions, id)?;
-        let confirm = match files.register(&files.confirms, id) {
-            Ok(rx) => rx,
-            Err(e) => {
-                files.forget(id);
-                return Err(e);
+        let report = |u: FileUpdate| {
+            if u.status == FileStatus::Active {
+                progress(u.bytes);
             }
         };
-        let result = async {
-            self.send_control(&Control::FileOffer { id, name, size, mime }).await?;
-            match decision.await {
-                Ok(Ok(())) => {}
-                Ok(Err(reason)) => bail!("file declined by peer: {reason}"),
-                Err(_) => return Err(self.closed_err()),
+        self.send_file_with_id(self.new_file_id(), file, name, size, &report).await
+    }
+
+    /// A fresh id for [`Session::send_file_with_id`], so the caller knows the
+    /// file's id (for [`Session::file_control`]) before it is offered.
+    pub fn new_file_id(&self) -> u64 {
+        random_u64()
+    }
+
+    /// [`Session::send_file_from`] under a chosen id (from
+    /// [`Session::new_file_id`]), reporting every state change and the bytes
+    /// sent to `report`: `Waiting` once the offer is out, `Queued` after the
+    /// peer accepted, `Active` while sending (at least every 100 ms), and
+    /// `Paused`. Files are sent one at a time, in the order they were offered;
+    /// the next one starts when the current one ends or is paused.
+    ///
+    /// Pause, resume or cancel it with [`Session::file_control`] (either side
+    /// can). A cancelled transfer fails with a [`Cancelled`] error. A transfer
+    /// that makes no progress for 60 s while sending fails with a "stalled"
+    /// error; there is no limit while waiting, queued or paused.
+    pub async fn send_file_with_id(
+        &self,
+        id: u64,
+        file: std::fs::File,
+        name: &str,
+        size: u64,
+        report: Report<'_>,
+    ) -> crate::Result<()> {
+        let name = if name.trim().is_empty() { "file".to_string() } else { name.to_string() };
+        let mime = guess_mime(&name).to_string();
+        let out = OutFile { id, file: tokio::fs::File::from_std(file), name, size, mime };
+        let files = &self.inner.files;
+        let ctl = files.add_outgoing(id)?;
+        let handshake = files.register(&files.decisions, id).and_then(|d| Ok((d, files.register(&files.confirms, id)?)));
+        let result = match handshake {
+            Ok((decision, confirm)) => self.run_send(out, ctl, decision, confirm, report).await,
+            Err(e) => Err(e),
+        };
+        files.forget(id);
+        result
+    }
+
+    async fn run_send(
+        &self,
+        out: OutFile,
+        mut ctl: watch::Receiver<Ctl>,
+        mut decision: oneshot::Receiver<Result<(), String>>,
+        mut confirm: oneshot::Receiver<bool>,
+        report: Report<'_>,
+    ) -> crate::Result<()> {
+        let OutFile { id, mut file, name, size, mime } = out;
+        let files = &self.inner.files;
+        let closed = |_| self.closed_err();
+        // Queue position: files take turns in the order they were offered.
+        let mut pos = files.next_pos();
+        self.send_control(&Control::FileOffer { id, name, size, mime }).await?;
+        let mut st = *ctl.borrow_and_update();
+        // Waiting for the accept: no time limit (a person decides).
+        loop {
+            if let Some(by_peer) = st.cancelled {
+                if !by_peer && !self.peer_has_file_control() {
+                    // An older receiver may already be waiting for the data.
+                    let _ = self.send_control(&Control::FileDone { id, ok: false }).await;
+                }
+                return Err(cancel_err(by_peer));
             }
-            let mut stream = self.inner.conn.open_uni().await.map_err(|_| self.closed_err())?;
-            // Before any data is queued: the priority applies from the first byte.
-            let _ = stream.set_priority(PRIO_FILE);
-            let sent = async {
-                let mut head = [0u8; 9];
-                head[0] = KIND_FILE;
-                head[1..].copy_from_slice(&id.to_le_bytes());
-                stall_guard(stream.write_all(&head)).await?;
-                let mut buf = vec![0u8; FILE_CHUNK];
-                let mut sent = 0u64;
-                progress(0);
-                loop {
-                    let n = file.read(&mut buf).await?;
+            report(FileUpdate { status: st.status(FileStatus::Waiting), bytes: 0 });
+            tokio::select! {
+                d = &mut decision => match d {
+                    Ok(Ok(())) => break,
+                    Ok(Err(reason)) => bail!("file declined by peer: {reason}"),
+                    Err(_) => return Err(self.closed_err()),
+                },
+                c = ctl.changed() => {
+                    c.map_err(closed)?;
+                    st = *ctl.borrow_and_update();
+                }
+            }
+        }
+
+        let stall = files.stall_timeout();
+        let mut turn: Option<Turn<'_>> = None;
+        let mut stream: Option<quinn::SendStream> = None;
+        let mut buf = vec![0u8; FILE_CHUNK];
+        // Bytes of `buf` read from the file but not written yet.
+        let mut pending = 0..0;
+        let (mut read, mut sent) = (0u64, 0u64);
+        let mut last_move = tokio::time::Instant::now();
+        let mut tick = tokio::time::interval(FILE_REPORT_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let result: crate::Result<()> = async {
+            loop {
+                if let Some(by_peer) = st.cancelled {
+                    return Err(cancel_err(by_peer));
+                }
+                if st.paused.is_some() {
+                    // Give up the turn; the stream stays open for the resume.
+                    turn = None;
+                    report(FileUpdate { status: st.status(FileStatus::Queued), bytes: sent });
+                    ctl.changed().await.map_err(closed)?;
+                    st = *ctl.borrow_and_update();
+                    if st.paused.is_none() {
+                        pos = files.next_pos(); // rejoin at the back of the queue
+                    }
+                    continue;
+                }
+                if turn.is_none() {
+                    report(FileUpdate { status: FileStatus::Queued, bytes: sent });
+                    tokio::select! {
+                        t = files.turns.acquire(pos) => turn = Some(t.ok_or_else(|| self.closed_err())?),
+                        c = ctl.changed() => {
+                            c.map_err(closed)?;
+                            st = *ctl.borrow_and_update();
+                            continue;
+                        }
+                    }
+                    report(FileUpdate { status: FileStatus::Active, bytes: sent });
+                    last_move = tokio::time::Instant::now();
+                    if stream.is_none() {
+                        let mut s = self.inner.conn.open_uni().await.map_err(|_| self.closed_err())?;
+                        // Before any data is queued: the priority applies from the first byte.
+                        let _ = s.set_priority(PRIO_FILE);
+                        let mut head = [0u8; 9];
+                        head[0] = KIND_FILE;
+                        head[1..].copy_from_slice(&id.to_le_bytes());
+                        s.write_all(&head).await.map_err(|e| anyhow!(e).context("sending file"))?;
+                        stream = Some(s);
+                    }
+                }
+                let s = stream.as_mut().expect("opened with the first turn");
+                if pending.is_empty() {
+                    // The read is cancel-safe: tokio's File keeps a read in flight for the next call.
+                    let n = tokio::select! {
+                        r = file.read(&mut buf) => r?,
+                        c = ctl.changed() => {
+                            c.map_err(closed)?;
+                            st = *ctl.borrow_and_update();
+                            continue;
+                        }
+                    };
                     if n == 0 {
+                        ensure!(read == size, "file shrank while sending ({read} of {size} bytes)");
                         break;
                     }
-                    ensure!(sent + n as u64 <= size, "file grew while sending");
+                    ensure!(read + n as u64 <= size, "file grew while sending");
+                    read += n as u64;
+                    pending = 0..n;
                     let now = Instant::now();
                     let wait = if video_live(&self.inner.pacer, &self.inner.frames, now) {
                         self.inner.pacer.reserve(n, self.inner.conn.rtt(), now)
@@ -1305,44 +1697,106 @@ impl Session {
                     if !wait.is_zero() {
                         tokio::time::sleep(wait).await;
                     }
-                    stall_guard(stream.write_all(&buf[..n])).await?;
-                    sent += n as u64;
-                    progress(sent);
+                    last_move = tokio::time::Instant::now();
                 }
-                ensure!(sent == size, "file shrank while sending ({sent} of {size} bytes)");
-                stream.finish()?;
-                // Until the peer has every byte (up to a flow-control window
-                // is still buffered here). Bounded like the writes above: the
-                // window drains at least this fast unless the link is dead.
-                let buffered = size.min(tls::STREAM_WINDOW);
-                let drain = FILE_STALL_TIMEOUT + Duration::from_secs(buffered / (256 << 10));
-                match tokio::time::timeout(drain, stream.stopped()).await {
-                    Ok(Ok(None)) => Ok(()),
-                    Ok(Ok(Some(code))) => bail!("peer stopped the transfer (code {code})"),
-                    Ok(Err(e)) => Err(anyhow!(e).context("sending file")),
-                    Err(_) => bail!("transfer stalled: the last {} were not delivered", human_size(buffered)),
+                tokio::select! {
+                    w = s.write(&buf[pending.clone()]) => match w {
+                        Ok(n) => {
+                            pending.start += n;
+                            sent += n as u64;
+                            last_move = tokio::time::Instant::now();
+                            report(FileUpdate { status: FileStatus::Active, bytes: sent });
+                        }
+                        Err(quinn::WriteError::Stopped(code)) if code_is(code, STREAM_CANCELLED) => return Err(cancel_seen(&ctl)),
+                        Err(quinn::WriteError::Stopped(code)) => bail!("peer stopped the transfer (code {code})"),
+                        Err(e) => return Err(anyhow!(e).context("sending file")),
+                    },
+                    c = ctl.changed() => {
+                        c.map_err(closed)?;
+                        st = *ctl.borrow_and_update();
+                    }
+                    _ = tokio::time::sleep_until(last_move + stall) => {
+                        bail!("transfer stalled: the peer took no data for {} s", stall.as_secs())
+                    }
+                    _ = tick.tick() => report(FileUpdate { status: FileStatus::Active, bytes: sent }),
                 }
             }
-            .await;
-            if let Err(e) = sent {
-                let _ = stream.reset(STREAM_ABORTED.into());
-                let _ = self.send_control(&Control::FileDone { id, ok: false }).await;
-                return Err(match self.inner.conn.close_reason() {
-                    Some(_) => self.closed_err(),
-                    None => e,
-                });
-            }
-            self.send_control(&Control::FileDone { id, ok: true }).await?;
-            match tokio::time::timeout(FILE_CONFIRM_TIMEOUT, confirm).await {
-                Ok(Ok(true)) => Ok(()),
-                Ok(Ok(false)) => bail!("peer failed to save the file"),
-                Ok(Err(_)) => Err(self.closed_err()),
-                Err(_) => bail!("timed out waiting for the peer to confirm the file"),
+            let s = stream.as_mut().expect("opened with the first turn");
+            s.finish()?;
+            // Until the peer has every byte (up to a flow-control window is
+            // still buffered here). Bounded like the writes above: the window
+            // drains at least this fast unless the link is dead. Pausing no
+            // longer applies; cancelling still does.
+            let buffered = size.min(tls::STREAM_WINDOW);
+            let drain = tokio::time::sleep(stall + Duration::from_secs(buffered / (256 << 10)));
+            tokio::pin!(drain);
+            loop {
+                tokio::select! {
+                    r = s.stopped() => match r {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(code)) if code_is(code, STREAM_CANCELLED) => return Err(cancel_seen(&ctl)),
+                        Ok(Some(code)) => bail!("peer stopped the transfer (code {code})"),
+                        Err(e) => return Err(anyhow!(e).context("sending file")),
+                    },
+                    c = ctl.changed() => {
+                        c.map_err(closed)?;
+                        st = *ctl.borrow_and_update();
+                        if let Some(by_peer) = st.cancelled {
+                            return Err(cancel_err(by_peer));
+                        }
+                    }
+                    _ = &mut drain => bail!("transfer stalled: the last {} were not delivered", human_size(buffered)),
+                }
             }
         }
         .await;
-        files.forget(id);
-        result
+        if let Err(e) = result {
+            // A cancel that raced with a stream error is still a cancel.
+            let flagged = ctl.borrow().cancelled;
+            let e = match flagged {
+                Some(by_peer) if cancelled(&e).is_none() => cancel_err(by_peer),
+                _ => e,
+            };
+            let gave_up = cancelled(&e);
+            if let Some(s) = &mut stream {
+                let code = if gave_up.is_some() { STREAM_CANCELLED } else { STREAM_ABORTED };
+                let _ = s.reset(code.into());
+            }
+            match gave_up {
+                // The peer was told by file_control (or told us).
+                Some(c) if c.by_peer || self.peer_has_file_control() => {}
+                _ => {
+                    let _ = self.send_control(&Control::FileDone { id, ok: false }).await;
+                }
+            }
+            return Err(match (gave_up, self.inner.conn.close_reason()) {
+                (None, Some(_)) => self.closed_err(),
+                _ => e,
+            });
+        }
+        // Every byte arrived: the next file may start while the peer saves this one.
+        drop(turn);
+        self.send_control(&Control::FileDone { id, ok: true }).await?;
+        let deadline = tokio::time::sleep(FILE_CONFIRM_TIMEOUT);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                r = &mut confirm => match r {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => bail!("peer failed to save the file"),
+                    Err(_) => return Err(self.closed_err()),
+                },
+                // A cancel now reaches a receiver that is still saving.
+                c = ctl.changed() => {
+                    c.map_err(closed)?;
+                    st = *ctl.borrow_and_update();
+                    if let Some(by_peer) = st.cancelled {
+                        return Err(cancel_err(by_peer));
+                    }
+                }
+                _ = &mut deadline => bail!("timed out waiting for the peer to confirm the file"),
+            }
+        }
     }
 
     /// Next incoming file offer. The app decides; call [`Session::accept_file`]
@@ -1353,17 +1807,49 @@ impl Session {
     }
 
     /// Accept and write the file into `dir` (name sanitised, no overwrite).
-    /// Returns the final path.
+    /// Returns the final path. `progress(0)` marks the start of the data,
+    /// then it gets the bytes received so far.
     pub async fn accept_file(
         &self,
         offer: &IncomingFile,
         dir: &std::path::Path,
         progress: &(dyn Fn(u64) + Send + Sync),
     ) -> crate::Result<std::path::PathBuf> {
+        let report = |u: FileUpdate| {
+            if u.status == FileStatus::Active {
+                progress(u.bytes);
+            }
+        };
+        self.accept_file_with(offer, dir, &report).await
+    }
+
+    /// [`Session::accept_file`], reporting every state change to `report`:
+    /// `Queued` until the sender's turn comes (no time limit while the
+    /// session lives), `Active` while data arrives (at least every 100 ms),
+    /// `Paused`. Pause, resume or cancel with [`Session::file_control`]; a
+    /// cancelled file is deleted and the call fails with [`Cancelled`].
+    pub async fn accept_file_with(
+        &self,
+        offer: &IncomingFile,
+        dir: &std::path::Path,
+        report: Report<'_>,
+    ) -> crate::Result<std::path::PathBuf> {
         let id = offer.id;
         tokio::fs::create_dir_all(dir).await.with_context(|| format!("creating {}", dir.display()))?;
         let files = &self.inner.files;
-        let data = files.register(&files.data, id)?;
+        let ctl = files.accept_offer(id)?;
+        let early_cancel = ctl.borrow().cancelled;
+        if let Some(by_peer) = early_cancel {
+            files.forget(id);
+            return Err(cancel_err(by_peer));
+        }
+        let data = match files.register(&files.data, id) {
+            Ok(rx) => rx,
+            Err(e) => {
+                files.forget(id);
+                return Err(e);
+            }
+        };
         let (path, mut file) = match create_unique(dir, &sanitize_file_name(&offer.name)).await {
             Ok(v) => v,
             Err(e) => {
@@ -1372,45 +1858,7 @@ impl Session {
                 return Err(e);
             }
         };
-        let result = async {
-            self.send_control(&Control::FileAccept { id }).await?;
-            let mut stream = match tokio::time::timeout(FILE_START_TIMEOUT, data).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(_)) if self.inner.conn.close_reason().is_none() => bail!("the sender cancelled the file"),
-                Ok(Err(_)) => return Err(self.closed_err()),
-                Err(_) => bail!("timed out waiting for file data"),
-            };
-            let mut written = 0u64;
-            progress(0);
-            loop {
-                let chunk = match tokio::time::timeout(FILE_STALL_TIMEOUT, stream.read_chunk(FILE_CHUNK, true)).await {
-                    Ok(r) => r?,
-                    Err(_) => {
-                        let _ = stream.stop(STREAM_ABORTED.into());
-                        bail!(
-                            "transfer stalled: no data for {} s ({} of {})",
-                            FILE_STALL_TIMEOUT.as_secs(),
-                            human_size(written),
-                            human_size(offer.size)
-                        );
-                    }
-                };
-                let Some(chunk) = chunk else { break };
-                let n = chunk.bytes.len() as u64;
-                if written + n > offer.size {
-                    let _ = stream.stop(STREAM_ABORTED.into());
-                    bail!("peer sent more data than offered");
-                }
-                file.write_all(&chunk.bytes).await?;
-                written += n;
-                progress(written);
-            }
-            ensure!(written == offer.size, "file incomplete: {written} of {} bytes", offer.size);
-            file.flush().await?;
-            file.sync_all().await?;
-            Ok(())
-        }
-        .await;
+        let result = self.run_receive(offer, &mut file, ctl, data, report).await;
         files.forget(id);
         drop(file);
         match result {
@@ -1420,14 +1868,168 @@ impl Session {
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&path).await;
-                let _ = self.send_control(&Control::FileDone { id, ok: false }).await;
+                // A cancel was already told with FileControl (or came from the peer).
+                if is_cancelled(&e) {
+                    files.remember_cancelled(id);
+                } else {
+                    let _ = self.send_control(&Control::FileDone { id, ok: false }).await;
+                }
                 Err(e)
             }
         }
     }
 
+    async fn run_receive(
+        &self,
+        offer: &IncomingFile,
+        file: &mut tokio::fs::File,
+        mut ctl: watch::Receiver<Ctl>,
+        mut data: oneshot::Receiver<quinn::RecvStream>,
+        report: Report<'_>,
+    ) -> crate::Result<()> {
+        let closed = |_| self.closed_err();
+        self.send_control(&Control::FileAccept { id: offer.id }).await?;
+        let mut st = *ctl.borrow_and_update();
+        // Until the sender's turn comes: no time limit while the session lives.
+        let mut stream = loop {
+            if let Some(by_peer) = st.cancelled {
+                return Err(cancel_err(by_peer));
+            }
+            report(FileUpdate { status: st.status(FileStatus::Queued), bytes: 0 });
+            tokio::select! {
+                d = &mut data => match d {
+                    Ok(s) => break s,
+                    // The sender gave up before its data stream reached us
+                    // (FileDone { ok: false } from an older sender).
+                    Err(_) if self.inner.conn.close_reason().is_none() && !*lock(&self.inner.files.closed) => {
+                        return Err(cancel_seen(&ctl))
+                    }
+                    Err(_) => return Err(self.closed_err()),
+                },
+                c = ctl.changed() => {
+                    c.map_err(closed)?;
+                    st = *ctl.borrow_and_update();
+                }
+            }
+        };
+        let stall = self.inner.files.stall_timeout();
+        let mut status = st.status(FileStatus::Active);
+        let mut written = 0u64;
+        let mut last_move = tokio::time::Instant::now();
+        let mut tick = tokio::time::interval_at(last_move + FILE_REPORT_EVERY, FILE_REPORT_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        report(FileUpdate { status, bytes: 0 });
+        loop {
+            let active = status == FileStatus::Active;
+            tokio::select! {
+                chunk = stream.read_chunk(FILE_CHUNK, true) => {
+                    let chunk = match chunk {
+                        Ok(Some(c)) => c,
+                        Ok(None) => break,
+                        Err(quinn::ReadError::Reset(code)) if code_is(code, STREAM_CANCELLED) => return Err(cancel_seen(&ctl)),
+                        Err(e) => {
+                            let flagged = ctl.borrow().cancelled;
+                            return Err(flagged.map_or_else(|| e.into(), cancel_err));
+                        }
+                    };
+                    let n = chunk.bytes.len() as u64;
+                    if written + n > offer.size {
+                        let _ = stream.stop(STREAM_ABORTED.into());
+                        bail!("peer sent more data than offered");
+                    }
+                    file.write_all(&chunk.bytes).await?;
+                    written += n;
+                    last_move = tokio::time::Instant::now();
+                    // Resumed and the sender's turn came back.
+                    if status == FileStatus::Queued {
+                        status = FileStatus::Active;
+                    }
+                    report(FileUpdate { status, bytes: written });
+                }
+                c = ctl.changed() => {
+                    c.map_err(closed)?;
+                    st = *ctl.borrow_and_update();
+                    if let Some(by_peer) = st.cancelled {
+                        let _ = stream.stop(STREAM_CANCELLED.into());
+                        return Err(cancel_err(by_peer));
+                    }
+                    status = match st.paused {
+                        Some(by_peer) => FileStatus::Paused { by_peer },
+                        // Resumed: the sender rejoins its queue; Active again with the next bytes.
+                        None if matches!(status, FileStatus::Paused { .. }) => FileStatus::Queued,
+                        None => status,
+                    };
+                    last_move = tokio::time::Instant::now();
+                    report(FileUpdate { status, bytes: written });
+                }
+                _ = tokio::time::sleep_until(last_move + stall), if active => {
+                    let _ = stream.stop(STREAM_ABORTED.into());
+                    bail!(
+                        "transfer stalled: no data for {} s ({} of {})",
+                        stall.as_secs(),
+                        human_size(written),
+                        human_size(offer.size)
+                    );
+                }
+                _ = tick.tick(), if active => report(FileUpdate { status, bytes: written }),
+            }
+        }
+        ensure!(written == offer.size, "file incomplete: {written} of {} bytes", offer.size);
+        file.flush().await?;
+        file.sync_all().await?;
+        // Cancelled while saving: the sender returns Cancelled too, so drop the file.
+        let late_cancel = ctl.borrow().cancelled;
+        late_cancel.map_or(Ok(()), |by_peer| Err(cancel_err(by_peer)))
+    }
+
     pub async fn reject_file(&self, offer: &IncomingFile, reason: &str) -> crate::Result<()> {
+        self.inner.files.forget(offer.id);
         self.send_control(&Control::FileReject { id: offer.id, reason: reason.to_string() }).await
+    }
+
+    /// Pause, resume or cancel a file transfer, outgoing or incoming, at any
+    /// stage: offered (also an incoming offer not accepted yet), queued or
+    /// sending. Applies here and tells the peer, whose UI then shows the
+    /// same state. A paused file gives up its turn; resumed, it continues
+    /// where it stopped. Repeating an action that already applies is a no-op.
+    ///
+    /// The transfer's own call then reports the change, or ends with
+    /// [`Cancelled`]. For an incoming offer that was never accepted, nothing
+    /// else reports: the app removes it itself. When the peer does this,
+    /// the core applies it and `recv_control` also returns the
+    /// `Control::FileControl`, for apps that list offers not accepted yet.
+    pub async fn file_control(&self, id: u64, action: FileAction) -> crate::Result<()> {
+        let modern = self.peer_has_file_control();
+        if !modern && action != FileAction::Cancel {
+            bail!("{} needs a newer MyDesk to pause transfers", self.peer_hello().device_name);
+        }
+        let Some(applied) = self.inner.files.apply(id, action, false) else {
+            bail!("this transfer has already ended");
+        };
+        if !applied.changed {
+            return Ok(());
+        }
+        if modern {
+            self.send_control(&Control::FileControl { id, action }).await
+        } else if !applied.outgoing && !applied.accepted {
+            // An older peer still waits for an answer to its offer.
+            self.inner.files.forget(id);
+            self.send_control(&Control::FileReject { id, reason: "Cancelled".into() }).await
+        } else {
+            // The transfer's own task resets its stream.
+            Ok(())
+        }
+    }
+
+    /// The peer understands `Control::FileControl` (protocol 3).
+    fn peer_has_file_control(&self) -> bool {
+        self.inner.peer_hello.proto_version >= 3
+    }
+
+    /// Tests: shorten the 60 s stall timeout of new transfers.
+    #[doc(hidden)]
+    pub fn set_file_stall_timeout(&self, timeout: Duration) {
+        self.inner.files.stall_ms.store(timeout.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Send `Bye`, wait briefly (≤ 0.5 s) for the peer to close, then close.
@@ -1468,7 +2070,14 @@ async fn control_reader(
         };
         match msg {
             Control::FileOffer { id, name, size, mime } => {
+                files.add_offer(id);
                 let _ = offers.send(IncomingFile { id, name, size, mime });
+            }
+            Control::FileControl { id, action } => {
+                // Wakes the transfer's task; apps also see it, for offers
+                // they haven't accepted (no task yet).
+                files.apply(id, action, true);
+                let _ = control.send(Control::FileControl { id, action });
             }
             Control::FileAccept { id } => {
                 if let Some(tx) = lock(&files.decisions).remove(&id) {
@@ -1487,8 +2096,8 @@ async fn control_reader(
                     let _ = tx.send(ok);
                 }
                 // The sender gave up before its data stream reached us (a reset
-                // stream can vanish unseen): wake the waiting accept_file now
-                // instead of after FILE_START_TIMEOUT.
+                // stream can vanish unseen): wake the waiting accept_file now,
+                // which has no time limit for the stream to start.
                 if !ok {
                     lock(&files.data).remove(&id);
                 }
@@ -1559,7 +2168,12 @@ async fn handle_uni(mut recv: quinn::RecvStream, frames: &FrameQueue, inputs: &I
             match waiter {
                 Some(tx) => {
                     // Hand the stream to accept_file; it reads the rest.
-                    let _ = tx.send(recv);
+                    if let Err(mut recv) = tx.send(recv) {
+                        let _ = recv.stop(STREAM_CANCELLED.into());
+                    }
+                }
+                None if lock(&files.cancelled_in).contains(&id) => {
+                    let _ = recv.stop(STREAM_CANCELLED.into());
                 }
                 None => {
                     let _ = recv.stop(STREAM_UNEXPECTED.into());
@@ -1618,20 +2232,6 @@ async fn input_writer(conn: quinn::Connection, mut events: mpsc::UnboundedReceiv
 
 // ---------------------------------------------------------------------------
 // File helpers
-
-/// A file-data write that may block on flow control: fail instead of
-/// hanging when the receiver stops taking data.
-async fn stall_guard<F>(write: F) -> crate::Result<()>
-where
-    F: std::future::Future<Output = Result<(), quinn::WriteError>>,
-{
-    match tokio::time::timeout(FILE_STALL_TIMEOUT, write).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(quinn::WriteError::Stopped(code))) => bail!("peer stopped the transfer (code {code})"),
-        Ok(Err(e)) => Err(anyhow!(e).context("sending file")),
-        Err(_) => bail!("transfer stalled: the peer took no data for {} s", FILE_STALL_TIMEOUT.as_secs()),
-    }
-}
 
 /// "12.3 MB" (decimal), for error messages.
 fn human_size(n: u64) -> String {

@@ -248,6 +248,20 @@ pub fn link(ui: &mut Ui, t: &Theme, s: &str) -> Response {
     r.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// A compact icon-only control (transfer Pause / Resume / Cancel): no frame
+/// until hovered, `tip` as its tooltip.
+pub fn icon_button(ui: &mut Ui, t: &Theme, icon: Icon, tip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
+    let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let p = ui.painter();
+    if hover > 0.0 {
+        p.rect_filled(rect, CornerRadius::same(t.shape.button_r.min(8)), alpha(t.sunk, hover));
+    }
+    icons::paint(p, icon, rect.shrink(6.0), mix(t.ink2, t.ink, hover));
+    resp
+}
+
 /// A horizontal hairline across the available width.
 pub fn rule(ui: &mut Ui, t: &Theme) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());

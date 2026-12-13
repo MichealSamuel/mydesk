@@ -97,6 +97,11 @@
             android:name=".files.FileOfferReceiver"
             android:exported="false" />
 
+        <!-- Pause / Resume / Cancel on the file transfer notification. -->
+        <receiver
+            android:name=".files.TransferControlReceiver"
+            android:exported="false" />
+
         <service
             android:name=".control.ControlService"
             android:exported="true"

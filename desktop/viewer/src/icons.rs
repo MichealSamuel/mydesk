@@ -23,6 +23,8 @@ pub enum Icon {
     Close,
     Wifi,
     Lock,
+    Pause,
+    Play,
 }
 
 /// Maps the 24-unit icon grid into `rect`.
@@ -158,6 +160,13 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             painter.add(Shape::line(arc(&g, 12.0, 19.5, 9.9, 225.0, 315.0), s));
             painter.add(Shape::line(arc(&g, 12.0, 19.5, 4.95, 225.0, 315.0), s));
             dot(12.0, 19.5, 1.2);
+        }
+        Icon::Pause => {
+            rrect(6.0, 5.0, 4.0, 14.0, 1.0);
+            rrect(14.0, 5.0, 4.0, 14.0, 1.0);
+        }
+        Icon::Play => {
+            painter.add(Shape::closed_line(g.pts(&[(7.0, 4.5), (19.0, 12.0), (7.0, 19.5)]), s));
         }
         Icon::Lock => {
             rrect(5.0, 11.0, 14.0, 10.0, 2.0);

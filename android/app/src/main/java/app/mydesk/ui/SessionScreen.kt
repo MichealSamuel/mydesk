@@ -34,8 +34,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,11 +46,15 @@ import androidx.compose.ui.unit.sp
 import app.mydesk.control.PillStyle
 import app.mydesk.core.Connection
 import app.mydesk.core.CoreEvent
+import app.mydesk.core.FileAction
+import app.mydesk.core.FileItem
+import app.mydesk.core.FileStage
 import app.mydesk.core.MyDeskCore
 import app.mydesk.core.OutgoingBatch
 import app.mydesk.core.Rate
 import app.mydesk.core.SessionItem
 import app.mydesk.core.TransferText
+import app.mydesk.core.prominent
 import kotlinx.coroutines.delay
 
 /** Link quality sampled once a second while sharing. */
@@ -68,7 +74,7 @@ fun SessionScreen(
     deviceColor: Int,
     controlServiceOn: Boolean,
     offers: List<CoreEvent.FileOffer>,
-    transfer: CoreEvent.FileProgress?,
+    incoming: List<FileItem>,
     incomingRate: Rate?,
     outgoing: OutgoingBatch?,
     log: List<SessionItem>,
@@ -76,6 +82,7 @@ fun SessionScreen(
     onEnableControl: () -> Unit,
     onAcceptFile: (CoreEvent.FileOffer) -> Unit,
     onRejectFile: (CoreEvent.FileOffer) -> Unit,
+    onFileControl: (Long, Int) -> Unit,
     onSendFiles: () -> Unit,
     onHome: () -> Unit,
     onStop: () -> Unit,
@@ -178,10 +185,10 @@ fun SessionScreen(
                 IncomingFileCard(o, peer.name, peer.color, onAccept = { onAcceptFile(o) }, onDecline = { onRejectFile(o) })
             }
 
-            if (transfer != null) ReceivingCard(transfer, incomingRate, myself, pc)
+            if (incoming.isNotEmpty()) ReceivingCard(incoming, incomingRate, myself, pc, onFileControl)
 
             if (outgoing != null && outgoing.targetId == peer.id && !outgoing.finished && outgoing.error == null) {
-                SendingCard(outgoing, connecting = false, myself = myself, target = pc)
+                SendingCard(outgoing, connecting = false, myself = myself, target = pc, onControl = onFileControl)
             }
 
             if (log.isNotEmpty()) {
@@ -202,44 +209,234 @@ fun SessionScreen(
     }
 }
 
-/** A file arriving from the PC: the link fills toward this phone, with size, speed and time left. */
+/**
+ * Files arriving from the PC: the one in flight fills the link toward this
+ * phone (size, speed, time left of that file only), with Pause/Resume and
+ * Cancel; the files saved after it wait below as a compact queue.
+ */
 @Composable
-fun ReceivingCard(transfer: CoreEvent.FileProgress, rate: Rate?, myself: DeviceIdentity, from: DeviceIdentity) {
+fun ReceivingCard(
+    files: List<FileItem>,
+    rate: Rate?,
+    myself: DeviceIdentity,
+    from: DeviceIdentity,
+    onControl: (Long, Int) -> Unit,
+) {
     val t = MyDeskTheme.tokens
+    val lead = files.prominent() ?: return
     MdCard(spacing = 12.dp) {
-        SectionLabel("Receiving ${transfer.name}")
-        val p = if (transfer.total > 0) (transfer.bytes.toFloat() / transfer.total).coerceIn(0f, 1f) else 0f
-        LinkRenderer(LinkState.Transfer(p, LinkEnd.Start), start = myself, end = from)
+        SectionLabel(if (lead.stage == FileStage.Saving) "Saving ${lead.name}" else "Receiving ${lead.name}")
+        LinkRenderer(LinkState.Transfer(lead.fraction, LinkEnd.Start), start = myself, end = from)
         Column(Modifier.semantics(mergeDescendants = true) { }) {
-            Text(TransferText.progress(transfer.bytes, transfer.total, rate), style = t.type.small, color = t.ink)
+            Text(
+                TransferText.status(lead, from.name, rate.takeIf { lead.stage == FileStage.Active }),
+                style = t.type.small,
+                color = fileStatusColor(lead),
+            )
             Text("Saving to Downloads/MyDesk", style = t.type.small, color = t.ink2)
         }
+        if (lead.controllable) FileControls(lead, onControl)
+        FileQueue(files.filter { it.id != lead.id }, from.name, onControl)
     }
 }
 
-/** Files on their way to [target]: "Sending" from the tap on, then size, speed and time left. */
+/**
+ * Files on their way to [target]: "Sending" from the tap on, then the file
+ * in flight with size, speed and time left (only it counts: the others wait
+ * their turn), Pause/Resume and Cancel, and the rest as a compact queue.
+ */
 @Composable
-fun SendingCard(batch: OutgoingBatch, connecting: Boolean, myself: DeviceIdentity, target: DeviceIdentity) {
+fun SendingCard(
+    batch: OutgoingBatch,
+    connecting: Boolean,
+    myself: DeviceIdentity,
+    target: DeviceIdentity,
+    onControl: (Long, Int) -> Unit,
+) {
     val t = MyDeskTheme.tokens
+    val lead = batch.files.prominent()
     MdCard(spacing = 12.dp) {
-        SectionLabel(batch.current?.let { "Sending ${it.name}" } ?: "Sending to ${batch.targetName}")
+        SectionLabel(lead?.let { "Sending ${it.name}" } ?: "Sending to ${batch.targetName}")
         LinkRenderer(
-            LinkState.Transfer(batch.progress, LinkEnd.End, "${(batch.done + 1).coerceAtMost(batch.total)} of ${batch.total}"),
+            LinkState.Transfer(batch.progress, LinkEnd.End, "${(batch.ended + 1).coerceAtMost(batch.total)} of ${batch.total}"),
             start = myself,
             end = target,
         )
         Text(outgoingStatus(batch, connecting), style = t.type.small, color = t.ink2)
+        if (lead != null && lead.controllable && !connecting) FileControls(lead, onControl)
+        FileQueue(batch.files.filter { it.id != lead?.id }, batch.targetName, onControl, unannounced = batch.unannounced)
     }
 }
 
-/** "Opening the files…", "Waiting for Office PC to accept", or "12 MB of 1.20 GB · 8.4 MB/s · 2 min left". */
+/**
+ * "Opening the files…", "Waiting for Office PC to accept", "Queued",
+ * "Paused on Office PC", or "12 MB of 1.20 GB · 8.4 MB/s · 2 min left".
+ */
 fun outgoingStatus(batch: OutgoingBatch, connecting: Boolean): String {
-    val cur = batch.current
+    val lead = batch.files.prominent()
     return when {
-        batch.preparing -> "Opening the files…"
+        batch.preparing && lead == null -> "Opening the files…"
         connecting -> "Connecting to ${batch.targetName}…"
-        cur != null -> TransferText.progress(cur.bytes, cur.total, batch.rate)
+        lead != null -> TransferText.status(lead, batch.targetName, batch.rate.takeIf { lead.stage == FileStage.Active })
         else -> "Waiting for ${batch.targetName} to accept"
+    }
+}
+
+/** Pause (or Resume) and Cancel for the file a card puts first. Cancel is neutral, not red: it is not an error. */
+@Composable
+fun FileControls(item: FileItem, onControl: (Long, Int) -> Unit) {
+    val paused = item.stage == FileStage.Paused
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        MdButton(
+            if (paused) "Resume" else "Pause",
+            { onControl(item.id, if (paused) FileAction.RESUME else FileAction.PAUSE) },
+            modifier = Modifier.weight(1f),
+            kind = if (paused) ButtonKind.Tonal else ButtonKind.Secondary,
+            height = 44.dp,
+            icon = if (paused) MdIcons.Play else MdIcons.Pause,
+            iconSize = 16.dp,
+        )
+        MdButton(
+            "Cancel",
+            { onControl(item.id, FileAction.CANCEL) },
+            modifier = Modifier.weight(1f),
+            kind = ButtonKind.Secondary,
+            height = 44.dp,
+            icon = MdIcons.Close,
+            iconSize = 16.dp,
+        )
+    }
+}
+
+/** Rows shown before "3 more queued" folds the rest away. */
+private const val QUEUE_PREVIEW = 3
+
+/**
+ * The other files of a card, one compact row each with its state (files
+ * still to come first, in order, then finished ones). Long lists fold into
+ * "3 more queued"; [unannounced] files the core has not listed yet count
+ * there too.
+ */
+@Composable
+fun FileQueue(files: List<FileItem>, peer: String, onControl: (Long, Int) -> Unit, unannounced: Int = 0) {
+    if (files.isEmpty() && unannounced <= 0) return
+    val t = MyDeskTheme.tokens
+    var expanded by remember { mutableStateOf(false) }
+    val ordered = files.filter { !it.ended } + files.filter { it.ended }
+    val shown = if (expanded) ordered else ordered.take(QUEUE_PREVIEW)
+    val hidden = ordered.drop(shown.size)
+    val waiting = unannounced.coerceAtLeast(0)
+    Column {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(t.rule))
+        shown.forEach { FileRow(it, peer, onControl) }
+        val moreCount = hidden.size + waiting
+        val label = when {
+            hidden.isNotEmpty() && hidden.all { !it.ended } -> "$moreCount more queued"
+            hidden.isNotEmpty() -> "$moreCount more"
+            expanded && ordered.size > QUEUE_PREVIEW -> if (waiting > 0) "Show less · $waiting more queued" else "Show less"
+            waiting > 0 -> "$waiting more queued"
+            else -> null
+        }
+        if (label != null) {
+            val canToggle = hidden.isNotEmpty() || (expanded && ordered.size > QUEUE_PREVIEW)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 44.dp)
+                    .then(
+                        if (canToggle) {
+                            Modifier.clickable(role = Role.Button, onClickLabel = if (expanded) "Show fewer files" else "Show all files") {
+                                expanded = !expanded
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    label,
+                    style = t.type.small.copy(fontWeight = t.type.itemTitle.fontWeight),
+                    color = if (canToggle) t.accentInk else t.ink2,
+                    modifier = Modifier.weight(1f),
+                )
+                if (canToggle && hidden.isNotEmpty()) {
+                    Icon(MdIcons.Chevron, contentDescription = null, tint = t.accentInk, modifier = Modifier.size(14.dp))
+                }
+            }
+        }
+    }
+}
+
+/** One file of a queue: name, state (red only when it failed), and small Pause/Resume and Cancel. */
+@Composable
+private fun FileRow(item: FileItem, peer: String, onControl: (Long, Int) -> Unit) {
+    val t = MyDeskTheme.tokens
+    Row(
+        Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp).padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Column(Modifier.weight(1f).semantics(mergeDescendants = true) { }) {
+            Text(
+                item.name,
+                style = t.type.bodyStrong.copy(fontSize = 14.sp),
+                color = if (item.stage == FileStage.Cancelled) t.ink2 else t.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                TransferText.status(item, peer, null),
+                style = t.type.small,
+                color = fileStatusColor(item),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (item.controllable) {
+            val paused = item.stage == FileStage.Paused
+            SmallIconButton(
+                if (paused) MdIcons.Play else MdIcons.Pause,
+                if (paused) "Resume ${item.name}" else "Pause ${item.name}",
+            ) { onControl(item.id, if (paused) FileAction.RESUME else FileAction.PAUSE) }
+            SmallIconButton(MdIcons.Close, "Cancel ${item.name}") { onControl(item.id, FileAction.CANCEL) }
+        }
+    }
+    Box(Modifier.fillMaxWidth().height(1.dp).background(t.rule))
+}
+
+/** A 36 dp secondary-style icon button inside a 44 dp touch target, labelled for TalkBack. */
+@Composable
+private fun SmallIconButton(icon: ImageVector, label: String, onClick: () -> Unit) {
+    val t = MyDeskTheme.tokens
+    val shape = RoundedCornerShape(t.shapes.smallButton)
+    Box(
+        Modifier
+            .size(44.dp)
+            .clip(shape)
+            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.size(36.dp).clip(shape).background(t.secondaryFill).borderIf(1.dp, t.secondaryBorder, shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = t.ink, modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
+/** Failed is red; sent or saved is green; cancelled, paused and waiting stay neutral grey. */
+@Composable
+fun fileStatusColor(item: FileItem): Color {
+    val t = MyDeskTheme.tokens
+    return when (item.stage) {
+        FileStage.Failed -> t.stopText
+        FileStage.Done -> t.onlineText
+        FileStage.Active -> t.ink
+        else -> t.ink2
     }
 }
 
@@ -333,7 +530,7 @@ fun IncomingFileCard(offer: CoreEvent.FileOffer, fromName: String, fromColor: In
 @Composable
 fun SessionBanner(
     sharing: Connection.Sharing,
-    transfer: CoreEvent.FileProgress?,
+    incoming: List<FileItem>,
     onOpen: () -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
@@ -341,7 +538,13 @@ fun SessionBanner(
     val t = MyDeskTheme.tokens
     val shape = RoundedCornerShape(t.shapes.row)
     val what = if (sharing.control) "in control" else "viewing"
-    val detail = transfer?.takeIf { it.total > 0 }?.let { " · receiving ${(it.bytes * 100 / it.total).coerceIn(0L, 100L)}%" }.orEmpty()
+    val lead = incoming.prominent()
+    val detail = when {
+        lead == null -> ""
+        lead.stage == FileStage.Paused -> " · receiving paused"
+        lead.stage == FileStage.Active && lead.total > 0 -> " · receiving ${(lead.bytes * 100 / lead.total).coerceIn(0L, 100L)}%"
+        else -> ""
+    }
     Row(
         modifier
             .fillMaxWidth()

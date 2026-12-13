@@ -55,13 +55,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mydesk.AppSettings
 import app.mydesk.core.Connection
+import app.mydesk.core.FileStage
 import app.mydesk.core.MyDeskCore
 import app.mydesk.core.TrustedDevice
+import app.mydesk.core.prominent
 import app.mydesk.ui.ButtonKind
 import app.mydesk.ui.BrandMark
 import app.mydesk.ui.DeviceAvatar
 import app.mydesk.ui.DeviceIdentity
 import app.mydesk.ui.DeviceKind
+import app.mydesk.ui.FileControls
+import app.mydesk.ui.FileQueue
 import app.mydesk.ui.LinkEnd
 import app.mydesk.ui.LinkRenderer
 import app.mydesk.ui.LinkState
@@ -192,11 +196,23 @@ fun SendSheet(items: List<SharedItem>, onClose: () -> Unit) {
             if (started && batch != null) {
                 val target = DeviceIdentity(batch.targetName, batch.targetColor, DeviceKind.Desktop)
                 val connecting = connection is Connection.Connecting
+                val allCancelled = batch.files.isNotEmpty() && batch.files.all { it.stage == FileStage.Cancelled }
                 val title = when {
+                    batch.cancelled -> "Cancelled"
                     batch.error != null -> "Could not send to ${batch.targetName}"
-                    batch.finished -> "Sent to ${batch.targetName}"
+                    batch.finished && batch.done == batch.total -> "Sent to ${batch.targetName}"
+                    batch.finished && allCancelled -> "Cancelled"
+                    batch.finished && batch.done > 0 -> "Sent ${batch.done} of ${batch.total} to ${batch.targetName}"
+                    batch.finished -> "Could not send to ${batch.targetName}"
                     else -> "Sending to ${batch.targetName}…"
                 }
+                // A finished batch that lost files says why (the first failure), or that they were cancelled.
+                val finishedNote = when {
+                    batch.done == batch.total -> "Delivered over your local network."
+                    else -> batch.files.firstOrNull { it.stage == FileStage.Failed }?.let { "${it.name}: ${it.msg ?: "failed"}" }
+                        ?: "${batch.total - batch.done} cancelled"
+                }
+                val lostToError = batch.finished && batch.files.any { it.stage == FileStage.Failed } && batch.done < batch.total
                 val shape = RoundedCornerShape(t.shapes.box + 4.dp)
                 Column(
                     Modifier
@@ -217,9 +233,10 @@ fun SendSheet(items: List<SharedItem>, onClose: () -> Unit) {
                         Column(Modifier.weight(1f)) {
                             Text(title, style = t.type.bodyStrong, color = t.ink)
                             Text(
-                                batch.error ?: if (batch.finished) "Delivered over your local network." else outgoingStatus(batch, connecting),
+                                batch.error ?: if (batch.finished) finishedNote else outgoingStatus(batch, connecting),
                                 style = t.type.small,
-                                color = if (batch.error != null) t.stopText else t.ink2,
+                                // Red only for errors: a Cancel is grey.
+                                color = if ((batch.error != null && !batch.cancelled) || lostToError) t.stopText else t.ink2,
                                 modifier = Modifier.padding(top = 2.dp),
                             )
                             if (batch.error == null && !batch.finished) {
@@ -231,9 +248,19 @@ fun SendSheet(items: List<SharedItem>, onClose: () -> Unit) {
                                 )
                             }
                         }
-                        val shownIndex = (batch.done + if (batch.finished) 0 else 1).coerceAtMost(batch.total)
+                        val shownIndex = (batch.ended + if (batch.finished) 0 else 1).coerceAtMost(batch.total)
                         Text("$shownIndex of ${batch.total}", style = t.type.monoSmall.copy(fontSize = t.type.caption.fontSize), color = t.accentInk)
                     }
+                }
+                if (batch.error == null && !batch.finished) {
+                    // The same controls as the app's Sending card: the file in flight, then the queue.
+                    val lead = batch.files.prominent()
+                    if (lead != null && lead.controllable && !connecting) {
+                        Spacer(Modifier.height(12.dp))
+                        FileControls(lead) { id, action -> MyDeskCore.fileControl(id, action) }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    FileQueue(batch.files.filter { it.id != lead?.id }, batch.targetName, { id, action -> MyDeskCore.fileControl(id, action) }, batch.unannounced)
                 }
                 Spacer(Modifier.height(14.dp))
                 if (batch.finished) {

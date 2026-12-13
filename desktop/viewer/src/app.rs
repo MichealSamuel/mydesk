@@ -19,13 +19,13 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, TextureHandle};
-use mydesk_core::{DeviceId, SharedTrust};
+use mydesk_core::{DeviceId, FileStatus, SharedTrust};
 
 use crate::backend::{Backend, BackendConfig, Cmd, NoticeKind, PeerInfo, Quality, UiEvent};
 use crate::config::{self, Paths, RecentTransfer, Settings};
 use crate::input::WheelAccumulator;
 use crate::qr::QrModules;
-use crate::session::{SessionEvent, XferId};
+use crate::session::{FileFailure, SessionEvent, XferId};
 use crate::sig::{Avatar, HeroPhase, Kind, Presence};
 use crate::theme::{self, Theme, ThemeId};
 use crate::video::VideoDecoder;
@@ -112,13 +112,12 @@ struct Transfer {
     name: String,
     total: u64,
     done: u64,
-    /// When data started flowing (the accept), for speed and time left.
-    started: Instant,
-    /// Outgoing: the peer accepted our offer. Incoming: always true.
-    accepted: bool,
-    /// Last time `done` grew (or the transfer was accepted).
+    /// Waiting for the accept, queued, sending or paused (while `Running`).
+    status: FileStatus,
+    /// Last time `done` grew (or the transfer became active).
     moved: Instant,
-    /// Recent `(when, done)` samples, oldest first.
+    /// Recent `(when, done)` samples while active, oldest first: speed and
+    /// time left count only the time this file was actually sending.
     samples: std::collections::VecDeque<(Instant, u64)>,
     state: TransferState,
 }
@@ -127,38 +126,36 @@ enum TransferState {
     Running,
     Done(Option<PathBuf>),
     Failed(String),
+    Cancelled { by_peer: bool },
 }
 
 impl Transfer {
     fn new(xfer: XferId, name: String, total: u64, now: Instant) -> Self {
-        let mut t = Self {
-            xfer,
-            name,
-            total,
-            done: 0,
-            started: now,
-            accepted: false,
-            moved: now,
-            samples: Default::default(),
-            state: TransferState::Running,
+        let status = match xfer {
+            XferId::Out(_) => FileStatus::Waiting,
+            XferId::In(_) => FileStatus::Queued,
         };
-        if matches!(xfer, XferId::In(_)) {
-            t.accept(now);
-        }
-        t
+        Self { xfer, name, total, done: 0, status, moved: now, samples: Default::default(), state: TransferState::Running }
     }
 
-    fn accept(&mut self, now: Instant) {
-        self.accepted = true;
-        self.started = now;
-        self.moved = now;
-        self.samples.clear();
-        self.samples.push_back((now, self.done));
+    fn running(&self) -> bool {
+        matches!(self.state, TransferState::Running)
+    }
+
+    fn set_status(&mut self, status: FileStatus, done: u64, now: Instant) {
+        if status == FileStatus::Active && self.status != FileStatus::Active {
+            // A fresh speed estimate for each stretch of sending.
+            self.moved = now;
+            self.samples.clear();
+            self.samples.push_back((now, done));
+        }
+        self.status = status;
+        self.done = self.done.max(done);
     }
 
     fn progress(&mut self, done: u64, now: Instant) {
-        if !self.accepted {
-            self.accept(now);
+        if self.status != FileStatus::Active {
+            self.set_status(FileStatus::Active, done, now);
         }
         if done > self.done {
             self.moved = now;
@@ -171,36 +168,56 @@ impl Transfer {
         }
     }
 
-    /// Bytes per second over the last few seconds (falls while stalled).
+    /// Bytes per second over the last few seconds of sending (falls while stalled).
     fn speed(&self, now: Instant) -> Option<f64> {
         let &(t0, d0) = self.samples.front()?;
         let span = now.saturating_duration_since(t0).as_secs_f64();
-        (self.accepted && span >= 0.5).then(|| self.done.saturating_sub(d0) as f64 / span)
+        (self.status == FileStatus::Active && span >= 0.5).then(|| self.done.saturating_sub(d0) as f64 / span)
     }
 
     fn stalled_for(&self, now: Instant) -> Option<Duration> {
         let quiet = now.saturating_duration_since(self.moved);
-        (matches!(self.state, TransferState::Running) && self.accepted && self.done < self.total && quiet >= TRANSFER_STALL)
+        (self.running() && self.status == FileStatus::Active && self.done < self.total && quiet >= TRANSFER_STALL)
             .then_some(quiet)
+    }
+
+    /// " · 10.0 MB/s · 46 s left" while sending at a known speed. Only the
+    /// active file has one: queued files don't add to anyone's time left.
+    fn rate_line(&self, now: Instant) -> Option<String> {
+        let rate = self.speed(now).filter(|r| *r > 0.0)?;
+        let left = self.total.saturating_sub(self.done) as f64 / rate;
+        Some(format!(" \u{b7} {} \u{b7} {}", widgets::human_rate(rate), widgets::human_time_left(left)))
     }
 
     /// The status line under a running transfer.
     fn status(&self, peer: &str, now: Instant) -> String {
         let incoming = matches!(self.xfer, XferId::In(_));
-        if !self.accepted {
-            return format!("Waiting for {peer} to accept\u{2026}");
-        }
         let way = if incoming { format!("From {peer}") } else { format!("To {peer}") };
+        match self.status {
+            FileStatus::Waiting => return format!("Waiting for {peer} to accept\u{2026}"),
+            FileStatus::Queued => return format!("{way} \u{b7} Queued"),
+            FileStatus::Paused { by_peer: false } => return format!("{way} \u{b7} Paused"),
+            FileStatus::Paused { by_peer: true } => return format!("{way} \u{b7} Paused on {peer}"),
+            FileStatus::Active => {}
+        }
         if let Some(quiet) = self.stalled_for(now) {
             return format!("{way} \u{b7} stalled, no data for {} s", quiet.as_secs());
         }
-        match self.speed(now) {
-            Some(rate) if rate > 0.0 => {
-                let left = self.total.saturating_sub(self.done) as f64 / rate;
-                format!("{way} \u{b7} {} \u{b7} {}", widgets::human_rate(rate), widgets::human_time_left(left))
-            }
-            _ if incoming => format!("{way} \u{b7} saving to Downloads"),
-            _ => format!("{way} \u{b7} starting\u{2026}"),
+        match self.rate_line(now) {
+            Some(line) => format!("{way}{line}"),
+            None if incoming => format!("{way} \u{b7} saving to Downloads"),
+            None => format!("{way} \u{b7} starting\u{2026}"),
+        }
+    }
+
+    /// The short state shown in a toast body (no progress line yet).
+    fn toast_status(&self, peer: &str) -> Option<String> {
+        match self.status {
+            FileStatus::Waiting => Some(format!("Waiting for {peer} to accept\u{2026}")),
+            FileStatus::Queued => Some(format!("Queued \u{b7} {}", widgets::human_bytes(self.total))),
+            FileStatus::Paused { by_peer: false } => Some("Paused".into()),
+            FileStatus::Paused { by_peer: true } => Some(format!("Paused on {peer}")),
+            FileStatus::Active => None,
         }
     }
 }
@@ -493,7 +510,7 @@ impl MyDeskApp {
             }
             SessionEvent::FileStarted { xfer, name, total } => {
                 let tr = Transfer::new(xfer, name.clone(), total, Instant::now());
-                let waiting = !tr.accepted;
+                let body = tr.toast_status(&peer).unwrap_or_else(|| widgets::human_bytes(total));
                 self.transfers.push(tr);
                 // The Files panel shows progress; a toast only when it is closed.
                 if !self.files_open && self.toast_for(xfer).is_none() {
@@ -505,51 +522,40 @@ impl MyDeskApp {
                         XferId::Out(_) => format!("Sending {name}"),
                         XferId::In(_) => format!("Receiving {name}"),
                     };
-                    t.body = if waiting {
-                        format!("Waiting for {peer} to accept\u{2026}")
-                    } else {
-                        widgets::human_bytes(total)
-                    };
+                    t.body = body;
                     t.actions.clear();
                     t.progress = Some(0.0);
                     t.expires = None;
                 }
             }
-            SessionEvent::FileAccepted { xfer } => {
+            SessionEvent::FileStatus { xfer, status, done } => {
                 let now = Instant::now();
-                let total = self.transfers.iter_mut().find(|t| t.xfer == xfer).map(|tr| {
-                    tr.accept(now);
-                    tr.total
+                let body = self.transfers.iter_mut().find(|t| t.xfer == xfer).map(|tr| {
+                    tr.set_status(status, done, now);
+                    tr.toast_status(&peer)
+                        .unwrap_or_else(|| format!("{} of {}", widgets::human_bytes(tr.done), widgets::human_bytes(tr.total)))
                 });
-                if let (Some(total), Some(t)) = (total, self.toast_for(xfer)) {
-                    t.body = widgets::human_bytes(total);
+                if let (Some(body), Some(t)) = (body, self.toast_for(xfer)) {
+                    t.body = body;
                 }
             }
             SessionEvent::FileProgress { xfer, done, total } => {
                 let now = Instant::now();
-                let line = self.transfers.iter_mut().find(|t| t.xfer == xfer).map(|tr| {
+                let line = self.transfers.iter_mut().find(|t| t.xfer == xfer).and_then(|tr| {
                     tr.progress(done, now);
-                    tr.speed(now).filter(|r| *r > 0.0).map(|rate| {
-                        let left = total.saturating_sub(done) as f64 / rate;
-                        format!(" \u{b7} {} \u{b7} {}", widgets::human_rate(rate), widgets::human_time_left(left))
-                    })
+                    tr.rate_line(now)
                 });
                 if let Some(t) = self.toast_for(xfer) {
                     t.progress = Some(if total == 0 { 1.0 } else { done as f32 / total as f32 });
-                    t.body = format!(
-                        "{} of {}{}",
-                        widgets::human_bytes(done),
-                        widgets::human_bytes(total),
-                        line.flatten().unwrap_or_default()
-                    );
+                    t.body = format!("{} of {}{}", widgets::human_bytes(done), widgets::human_bytes(total), line.unwrap_or_default());
                 }
             }
             SessionEvent::FileDone { xfer, result } => {
-                let (name, total) = self
+                let (name, total, done) = self
                     .transfers
                     .iter()
                     .find(|t| t.xfer == xfer)
-                    .map(|t| (t.name.clone(), t.total))
+                    .map(|t| (t.name.clone(), t.total, t.done))
                     .unwrap_or_default();
                 if let Some(tr) = self.transfers.iter_mut().find(|t| t.xfer == xfer) {
                     tr.state = match &result {
@@ -557,19 +563,22 @@ impl MyDeskApp {
                             tr.done = tr.total;
                             TransferState::Done(p.clone())
                         }
-                        Err(e) => TransferState::Failed(e.clone()),
+                        Err(FileFailure::Cancelled { by_peer }) => TransferState::Cancelled { by_peer: *by_peer },
+                        Err(FileFailure::Error(e)) => TransferState::Failed(e.clone()),
                     };
                 }
-                if let Ok(path) = &result {
+                let cancelled = matches!(result, Err(FileFailure::Cancelled { .. }));
+                if result.is_ok() || cancelled {
                     self.settings.push_recent(RecentTransfer {
                         name: name.clone(),
                         incoming: matches!(xfer, XferId::In(_)),
                         peer: peer.clone(),
-                        bytes: total,
+                        bytes: if cancelled { done } else { total },
                         unix: config::now_unix(),
-                        path: path.clone(),
+                        path: result.as_ref().ok().cloned().flatten(),
                         peer_color,
                         peer_platform,
+                        cancelled,
                     });
                     self.save_settings();
                 }
@@ -590,13 +599,31 @@ impl MyDeskApp {
                             t.title = format!("Sent {name}");
                             t.body = format!("To {peer} · {}", widgets::human_bytes(total));
                         }
-                        Err(e) => {
+                        // Not an error: a calm note, no red.
+                        Err(FileFailure::Cancelled { by_peer }) => {
+                            t.kind = NoticeKind::Info;
+                            t.title = format!("{name} cancelled");
+                            t.body = if by_peer { format!("Cancelled on {peer}") } else { "Cancelled".into() };
+                            t.expires = Some(Instant::now() + Duration::from_secs(4));
+                        }
+                        Err(FileFailure::Error(e)) => {
                             t.kind = NoticeKind::Error;
                             t.title = format!("{name} wasn't transferred");
                             t.body = e;
                         }
                     }
                 }
+            }
+            SessionEvent::OfferCancelled { id } => {
+                // The offer's Accept/Decline toast becomes a short note.
+                if let Some(t) = self.toast_for(XferId::In(id)) {
+                    t.actions.clear();
+                    t.title = format!("{peer} cancelled the file");
+                    t.expires = Some(Instant::now() + Duration::from_secs(4));
+                }
+            }
+            SessionEvent::FileControlFailed { message } => {
+                self.toast(NoticeKind::Info, "Couldn't change the transfer", message);
             }
             SessionEvent::Ended { reason } => {
                 self.session = None;
@@ -660,19 +687,33 @@ mod tests {
         let mut out = Transfer::new(XferId::Out(1), "video.mp4".into(), 560 * mb, t0);
         assert_eq!(out.status("Redmi 14C", s(30.0)), "Waiting for Redmi 14C to accept\u{2026}");
         assert!(out.stalled_for(s(30.0)).is_none(), "waiting for accept is not a stall");
-        out.accept(s(30.0));
-        assert_eq!(out.status("Redmi 14C", s(30.1)), "To Redmi 14C \u{b7} starting\u{2026}");
+        out.set_status(FileStatus::Queued, 0, s(30.0));
+        assert_eq!(out.status("Redmi 14C", s(90.0)), "To Redmi 14C \u{b7} Queued");
+        assert!(out.stalled_for(s(90.0)).is_none(), "queued is not a stall");
+        out.set_status(FileStatus::Active, 0, s(100.0));
+        assert_eq!(out.status("Redmi 14C", s(100.1)), "To Redmi 14C \u{b7} starting\u{2026}");
         for i in 1..=10u64 {
-            out.progress(i * 10 * mb, s(30.0 + i as f64));
+            out.progress(i * 10 * mb, s(100.0 + i as f64));
         }
-        // 10 MB/s, 460 MB left.
-        assert_eq!(out.status("Redmi 14C", s(40.0)), "To Redmi 14C \u{b7} 10.0 MB/s \u{b7} 46 s left");
+        // 10 MB/s, 460 MB left: the time queued doesn't count.
+        assert_eq!(out.status("Redmi 14C", s(110.0)), "To Redmi 14C \u{b7} 10.0 MB/s \u{b7} 46 s left");
         assert!(out.samples.len() <= 5, "old samples are dropped");
         // No bytes for 6 s: stalled.
-        assert_eq!(out.status("Redmi 14C", s(46.0)), "To Redmi 14C \u{b7} stalled, no data for 6 s");
+        assert_eq!(out.status("Redmi 14C", s(116.0)), "To Redmi 14C \u{b7} stalled, no data for 6 s");
+        // Paused: no stall, no time left; resumed later, the speed starts over.
+        out.set_status(FileStatus::Paused { by_peer: true }, 100 * mb, s(116.0));
+        assert_eq!(out.status("Redmi 14C", s(400.0)), "To Redmi 14C \u{b7} Paused on Redmi 14C");
+        assert!(out.stalled_for(s(400.0)).is_none() && out.rate_line(s(400.0)).is_none());
+        out.set_status(FileStatus::Paused { by_peer: false }, 100 * mb, s(400.0));
+        assert_eq!(out.status("Redmi 14C", s(401.0)), "To Redmi 14C \u{b7} Paused");
+        out.set_status(FileStatus::Active, 100 * mb, s(500.0));
+        out.progress(120 * mb, s(501.0));
+        assert_eq!(out.status("Redmi 14C", s(501.0)), "To Redmi 14C \u{b7} 20.0 MB/s \u{b7} 22 s left");
 
         let inc = Transfer::new(XferId::In(7), "a.pdf".into(), mb, t0);
-        assert!(inc.accepted);
-        assert_eq!(inc.status("Redmi 14C", s(0.1)), "From Redmi 14C \u{b7} saving to Downloads");
+        assert_eq!(inc.status("Redmi 14C", s(0.1)), "From Redmi 14C \u{b7} Queued");
+        let mut inc = inc;
+        inc.set_status(FileStatus::Active, 0, s(0.2));
+        assert_eq!(inc.status("Redmi 14C", s(0.3)), "From Redmi 14C \u{b7} saving to Downloads");
     }
 }

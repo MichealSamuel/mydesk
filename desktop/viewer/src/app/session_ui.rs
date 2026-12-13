@@ -10,7 +10,8 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, Event, Frame, Layout, Margin, Rect, Sense, Shadow, Stroke,
     StrokeKind, TextureOptions, UiBuilder, Vec2,
 };
-use mydesk_core::proto::{Input, SystemAction};
+use mydesk_core::proto::{FileAction, Input, SystemAction};
+use mydesk_core::FileStatus;
 
 use super::chrome::files_panel_w;
 use super::{MyDeskApp, SessionView, Transfer, TransferState, STALL_AFTER};
@@ -149,22 +150,26 @@ impl MyDeskApp {
             } else {
                 Frame::NONE.fill(t.surface)
             };
+            let mut action = None;
             egui::Panel::right("files").exact_size(files_panel_w(t)).resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| {
                 let full = ui.max_rect();
                 if inset {
                     t.card_frame().corner_radius(CornerRadius::same(28)).inner_margin(Margin::same(20)).show(ui, |ui| {
                         ui.set_min_height(full.height() - 44.0);
                         ui.set_width(full.width() - 42.0);
-                        files_panel(ui, t, &peer.name, peer_av, me, &self.transfers, &self.settings, reduce);
+                        action = files_panel(ui, t, &peer.name, peer_av, me, &self.transfers, &self.settings, reduce);
                     });
                 } else {
                     ui.painter().vline(full.left() + 0.5, full.y_range(), Stroke::new(1.0, t.rule));
                     Frame::NONE.inner_margin(Margin { left: 22, right: 22, top: 20, bottom: 20 }).show(ui, |ui| {
                         ui.set_min_height(full.height() - 40.0);
-                        files_panel(ui, t, &peer.name, peer_av, me, &self.transfers, &self.settings, reduce);
+                        action = files_panel(ui, t, &peer.name, peer_av, me, &self.transfers, &self.settings, reduce);
                     });
                 }
             });
+            if let Some((xfer, a)) = action {
+                self.backend.send(Cmd::FileControl(xfer, a));
+            }
         }
 
         // ------------------------------------------------------------- stage
@@ -523,8 +528,19 @@ pub(super) fn drop_overlay(ui: &egui::Ui, t: &Theme, s: &Slot, video: Rect, corn
     }
 }
 
+/// Returns a Pause / Resume / Cancel click on one of the transfers.
 #[allow(clippy::too_many_arguments)]
-fn files_panel(ui: &mut egui::Ui, t: &Theme, peer: &str, peer_av: Avatar, me: Avatar, transfers: &[Transfer], settings: &Settings, reduce: bool) {
+fn files_panel(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    peer: &str,
+    peer_av: Avatar,
+    me: Avatar,
+    transfers: &[Transfer],
+    settings: &Settings,
+    reduce: bool,
+) -> Option<(XferId, FileAction)> {
+    let mut action = None;
     let dl = settings.effective_download_dir();
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.label(t.ty.heading.rich("Files", t.ink));
@@ -564,10 +580,10 @@ fn files_panel(ui: &mut egui::Ui, t: &Theme, peer: &str, peer_av: Avatar, me: Av
             ui.label(t.ty.caption.rich(&format!("Nothing yet. Drop files on the phone to send them; files from it are saved to {}.", short_dir(&dl)), t.ink2));
         }
         for tr in transfers.iter().rev() {
-            transfer_row(ui, t, tr, peer, peer_av, me, reduce);
+            action = transfer_row(ui, t, tr, peer, peer_av, me, reduce).or(action);
         }
     });
-    if transfers.iter().any(|tr| matches!(tr.state, TransferState::Running)) {
+    if transfers.iter().any(Transfer::running) {
         // Speed, time left and the stall timer move without new events.
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
@@ -584,12 +600,24 @@ fn files_panel(ui: &mut egui::Ui, t: &Theme, peer: &str, peer_av: Avatar, me: Av
     p.galley(inner.min + vec2(32.0, 0.0), g, t.ink);
     let g = t.ty.small.galley(ui.ctx(), "Grab a file on one screen, open your hand at the other to drop it.", t.ink2, Some(inner.width() - 32.0));
     p.galley(inner.min + vec2(32.0, h + 2.0), g, t.ink2);
+    action
 }
 
-pub(super) fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &str, peer_av: Avatar, me: Avatar, reduce: bool) {
+/// One transfer card. Running ones carry Pause / Resume and Cancel; the
+/// click is returned for the caller to send.
+pub(super) fn transfer_row(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    tr: &Transfer,
+    peer: &str,
+    peer_av: Avatar,
+    me: Avatar,
+    reduce: bool,
+) -> Option<(XferId, FileAction)> {
     let incoming = matches!(tr.xfer, XferId::In(_));
     let (from, to) = if incoming { (peer_av, me) } else { (me, peer_av) };
     let boxed = t.section_cards;
+    let mut action = None;
     match &tr.state {
         TransferState::Running => {
             let frame = if boxed {
@@ -601,6 +629,8 @@ pub(super) fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &s
             } else {
                 Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 6 })
             };
+            let active = tr.status == FileStatus::Active;
+            let paused = matches!(tr.status, FileStatus::Paused { .. });
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 10.0;
@@ -608,7 +638,21 @@ pub(super) fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &s
                 ui.horizontal(|ui| {
                     let size = format!("{} of {}", widgets::human_bytes(tr.done), widgets::human_bytes(tr.total));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if widgets::icon_button(ui, t, Icon::Close, "Cancel").clicked() {
+                            action = Some((tr.xfer, FileAction::Cancel));
+                        }
+                        let (icon, tip, a) = if paused {
+                            (Icon::Play, "Resume", FileAction::Resume)
+                        } else {
+                            (Icon::Pause, "Pause", FileAction::Pause)
+                        };
+                        if widgets::icon_button(ui, t, icon, tip).clicked() {
+                            action = Some((tr.xfer, a));
+                        }
+                        ui.add_space(6.0);
                         ui.label(t.ty.mono_small.rich(&size, t.ink2));
+                        ui.add_space(6.0);
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(egui::Label::new(t.ty.row.rich(&tr.name, t.ink)).truncate());
                         });
@@ -618,8 +662,11 @@ pub(super) fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &s
                 let h = 22.0;
                 let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
                 let p = ui.painter();
-                let pct_text = if tr.accepted { format!("{:.0}%", f * 100.0) } else { String::new() };
-                let pct = t.ty.mono_small.weight(600).galley(ui.ctx(), &pct_text, t.accent_ink, None);
+                let started = tr.status != FileStatus::Waiting;
+                let pct_text = if started { format!("{:.0}%", f * 100.0) } else { String::new() };
+                // Moving only while data moves; a waiting, queued or paused file sits still and greyer.
+                let pct_color = if active { t.accent_ink } else { t.ink3 };
+                let pct = t.ty.mono_small.weight(600).galley(ui.ctx(), &pct_text, pct_color, None);
                 let pct_w = 38.0;
                 let a = Rect::from_min_size(row.min, Vec2::splat(h));
                 let b = Rect::from_min_size(pos2(row.right() - pct_w - h, row.top()), Vec2::splat(h));
@@ -627,8 +674,9 @@ pub(super) fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &s
                 sig::avatar(p, b, t, &to);
                 let lr = Rect::from_x_y_ranges((a.right() + 6.0)..=(b.left() - 6.0), row.y_range());
                 let ground = if boxed { t.raised } else { t.surface };
-                sig::link(p, lr, t, &Link::new(LinkState::Transfer(f), Some(from.color), Some(to.color), ground).reduce_motion(reduce));
-                p.galley(pos2(row.right() - pct.size().x, row.center().y - pct.size().y / 2.0), pct, t.accent_ink);
+                let link = Link::new(LinkState::Transfer(f), Some(from.color), Some(to.color), ground).reduce_motion(reduce || !active);
+                sig::link(p, lr, t, &link);
+                p.galley(pos2(row.right() - pct.size().x, row.center().y - pct.size().y / 2.0), pct, pct_color);
                 let now = std::time::Instant::now();
                 let color = if tr.stalled_for(now).is_some() { t.stop_text } else { t.ink2 };
                 ui.label(t.ty.small.rich(&tr.status(peer, now), color));
@@ -637,8 +685,9 @@ pub(super) fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &s
                 widgets::rule(ui, t);
             }
         }
-        TransferState::Done(_) | TransferState::Failed(_) => {
+        TransferState::Done(_) | TransferState::Failed(_) | TransferState::Cancelled { .. } => {
             let failed = matches!(tr.state, TransferState::Failed(_));
+            let cancelled = matches!(tr.state, TransferState::Cancelled { .. });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
@@ -646,6 +695,10 @@ pub(super) fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &s
                 if failed {
                     p.circle_filled(r.center(), 11.0, t.caution_bg);
                     icons::paint(p, Icon::Close, r.shrink(6.0), t.stop_text);
+                } else if cancelled {
+                    // Grey, not red: a cancel is a choice, not a failure.
+                    p.circle_filled(r.center(), 11.0, t.sunk);
+                    icons::paint(p, Icon::Close, r.shrink(6.0), t.ink3);
                 } else {
                     p.circle_filled(r.center(), 11.0, t.online_bg);
                     icons::paint(p, Icon::Check, r.shrink(5.0), t.online_text);
@@ -654,13 +707,23 @@ pub(super) fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &s
                 let show_w = if path.is_some() { 44.0 } else { 0.0 };
                 ui.allocate_ui_with_layout(vec2(ui.available_width() - show_w, 36.0), Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add(egui::Label::new(t.ty.row.rich(&tr.name, t.ink)).truncate());
+                    ui.add(egui::Label::new(t.ty.row.rich(&tr.name, if cancelled { t.ink2 } else { t.ink })).truncate());
+                    let way = if incoming { "From" } else { "To" };
                     let sub = match (&tr.state, incoming) {
                         (TransferState::Failed(e), _) => format!("Failed · {e}"),
+                        (TransferState::Cancelled { by_peer: true }, _) => format!("{way} {peer} · Cancelled on {peer}"),
+                        (TransferState::Cancelled { by_peer: false }, _) => format!("{way} {peer} · Cancelled"),
                         (_, true) => format!("From {peer} · {} · saved", widgets::human_bytes(tr.total)),
                         (_, false) => format!("To {peer} · {} · delivered", widgets::human_bytes(tr.total)),
                     };
-                    ui.add(egui::Label::new(t.ty.small.rich(&sub, if failed { t.stop_text } else { t.ink2 })).truncate());
+                    let color = if failed {
+                        t.stop_text
+                    } else if cancelled {
+                        t.ink3
+                    } else {
+                        t.ink2
+                    };
+                    ui.add(egui::Label::new(t.ty.small.rich(&sub, color)).truncate());
                 });
                 if let Some(path) = path {
                     if widgets::link(ui, t, "Show").on_hover_text("Show in folder").clicked() {
@@ -670,6 +733,7 @@ pub(super) fn transfer_row(ui: &mut egui::Ui, t: &Theme, tr: &Transfer, peer: &s
             });
         }
     }
+    action
 }
 
 /// "Downloads" or the last two path components.

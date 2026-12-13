@@ -111,15 +111,42 @@ handshake.
   confirmation. `send_file_from(std::fs::File, name, size, progress)` sends an
   already open file (Android: a content-URI descriptor, no copy first);
   `send_file(path)` wraps it. The sender waits for the accept with no time
-  limit (a person decides); `progress(0)` marks the accept, so apps can show
-  "Waiting for … to accept" until then. A transfer that makes no progress
-  for 60 s fails with a "transfer stalled" error on either side (the sender
-  can't write, or the receiver gets no bytes) instead of hanging; a dead
-  peer is caught sooner by the idle timeout. The receiver sanitises the name: it strips path components,
+  limit (a person decides). The receiver sanitises the name: it strips path components,
   leading dots, and control and Windows-reserved characters, and prefixes
   reserved names (`CON`, `NUL`…). It never overwrites a file; it appends
   ` (1)`, ` (2)`… instead. Partial files are deleted on failure. File IDs are
   random u64s.
+- **File queue, pause, cancel** (`docs/FILE_QUEUE.md`): all offers go out at
+  once, but each side sends data for **one accepted file at a time**, in the
+  order the files were offered (a session-wide turn; the next file starts
+  when the current one has been delivered, fails, is cancelled or is
+  paused). `Session::file_control(id, Pause | Resume | Cancel)` works from
+  either side, for outgoing and incoming ids, at any stage (offered, queued,
+  sending); it sends `Control::FileControl` (protocol 3, appended after
+  `Bye`) and the peer applies the same state. A paused file gives up its
+  turn and keeps its data stream open; resumed, it rejoins the back of the
+  queue and continues where it stopped. A cancel resets (sender) or stops
+  (receiver) the stream with code 4, so the other side reports it as
+  cancelled even before the control message lands; the partial file is
+  deleted, and the calls fail with `transport::Cancelled { by_peer }` (find
+  it with `transport::cancelled(&err)`), which UIs show as "Cancelled", not
+  as an error. With a peer older than protocol 3, pause is refused and a
+  cancel falls back to `FileReject` / `FileDone { ok: false }` / stream reset.
+- **Status:** `send_file_with_id(id, …, report)` (id from
+  `Session::new_file_id()`, so the UI knows it before the offer) and
+  `accept_file_with(offer, dir, report)` report `FileUpdate { status, bytes }`
+  on every change: `Waiting` (offered), `Queued`, `Active` (at least every
+  100 ms) and `Paused { by_peer }`. The receiver shows `Queued` until the
+  sender's turn comes and its data arrives. The old `progress(u64)`
+  callbacks get the bytes while active; `progress(0)` marks the start of the
+  data. When the peer pauses or cancels an offer nobody has accepted yet,
+  `recv_control` also returns its `FileControl`, so apps can update the offer.
+- **Timeouts:** a file that makes no progress for 60 s *while sending* fails
+  with a "transfer stalled" error on either side (the sender can't write, or
+  the receiver gets no bytes) instead of hanging. Waiting for the accept,
+  waiting for the turn (queued) and paused files have no time limit while
+  the session lives; closing the session ends them at once. A dead peer is
+  caught sooner by the idle timeout.
 - **Bye:** `close()` sends `Bye`, waits up to 0.5 s for the peer to close,
   then closes. When the peer receives `Bye`, `recv_control` returns it and the
   connection closes. Dropping the last `Session` clone also closes the

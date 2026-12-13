@@ -98,6 +98,9 @@ pub struct RecentTransfer {
     pub peer_platform: Option<Platform>,
     /// Saved location, for incoming files.
     pub path: Option<PathBuf>,
+    /// Cancelled (here or on the peer); `bytes` is how far it got.
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 impl Default for Settings {

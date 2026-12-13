@@ -4,7 +4,9 @@
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const PROTO_VERSION: u32 = 2;
+/// 3: `Control::FileControl` (pause, resume, cancel a file transfer). Older
+/// peers can't decode it, so it is only sent to peers announcing 3 or more.
+pub const PROTO_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Platform {
@@ -81,6 +83,17 @@ pub enum Control {
     /// Text clipboard sync (images later).
     Clipboard { text: String },
     Bye { reason: ByeReason },
+    /// Either side pauses, resumes or cancels a file transfer, outgoing or
+    /// incoming, at any stage (offered, queued or sending). Appended last so
+    /// the indexes of the variants above stay the same on the wire.
+    FileControl { id: u64, action: FileAction },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileAction {
+    Pause,
+    Resume,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,5 +219,10 @@ mod tests {
     fn control_roundtrip() {
         let m = Control::SessionRequest { role: Role::Control };
         assert_eq!(decode::<Control>(&encode(&m).unwrap()).unwrap(), m);
+        let m = Control::FileControl { id: u64::MAX, action: FileAction::Cancel };
+        assert_eq!(decode::<Control>(&encode(&m).unwrap()).unwrap(), m);
+        // Appended after Bye: older variants keep their wire index.
+        assert_eq!(encode(&Control::Bye { reason: ByeReason::UserStop }).unwrap()[0], 13);
+        assert_eq!(encode(&m).unwrap()[0], 14);
     }
 }

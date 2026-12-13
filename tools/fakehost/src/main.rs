@@ -53,8 +53,9 @@ struct Cli {
     #[arg(long, default_value_os_t = std::env::temp_dir().join("mydesk-fakehost-downloads"))]
     download_dir: PathBuf,
     /// Send this file to the controller once the session is accepted.
+    /// Repeat to offer several at once (the core sends them one at a time).
     #[arg(long)]
-    send_file: Option<PathBuf>,
+    send_file: Vec<PathBuf>,
     /// Decline the session request (tests the controller's denied path).
     #[arg(long)]
     decline: bool,
@@ -261,10 +262,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 if !cli.no_video {
                     spawn_encoder(&cli, session.clone(), stop.clone(), want_keyframe.clone(), counters.clone());
                 }
-                if let Some(path) = cli.send_file.clone() {
+                for (i, path) in cli.send_file.iter().cloned().enumerate() {
                     let (s, sent, kbps, delay) = (session.clone(), sent.clone(), cli.throttle_kbps, cli.send_file_delay_ms);
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        // A few ms apart, so they are offered in the order given.
+                        tokio::time::sleep(Duration::from_millis(delay + 20 * i as u64)).await;
                         let throttle = throttle(kbps);
                         let accepted = std::sync::Mutex::new(None::<Instant>);
                         let progress = |done: u64| {

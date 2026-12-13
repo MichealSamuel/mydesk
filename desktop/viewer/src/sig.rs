@@ -324,9 +324,8 @@ pub enum LinkState {
     Searching,
     /// Asking; waiting for Allow on the phone.
     Pending,
-    /// Paired, not in a session (part of the renderer API, THEMES §5;
-    /// no screen shows an idle pair yet).
-    #[allow(dead_code)]
+    /// Paired, not in a session (part of the renderer API, THEMES §5). Also
+    /// the still line of a cancelled transfer in the history.
     Idle,
     /// In a session (`rtt_ms` and `fps` feed Night Studio's meter).
     Live { rtt_ms: Option<f32>, fps: f32 },

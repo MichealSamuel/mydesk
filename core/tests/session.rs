@@ -481,3 +481,381 @@ async fn refused_file_data_fails_the_sender_instead_of_hanging() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// File queue, pause and cancel (docs/FILE_QUEUE.md)
+
+use mydesk_core::proto::FileAction;
+use mydesk_core::transport::{cancelled, IncomingFile};
+use mydesk_core::{Cancelled, FileStatus, FileUpdate};
+
+/// Every status report of one transfer, in order.
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<FileUpdate>>>);
+
+impl Log {
+    fn push(&self, u: FileUpdate) {
+        self.0.lock().unwrap().push(u);
+    }
+
+    fn last(&self) -> Option<FileUpdate> {
+        self.0.lock().unwrap().last().copied()
+    }
+
+    fn saw(&self, f: impl Fn(&FileUpdate) -> bool) -> bool {
+        self.0.lock().unwrap().iter().any(f)
+    }
+
+    /// Wait until the latest report matches.
+    async fn until(&self, what: &str, f: impl Fn(&FileUpdate) -> bool) {
+        let wait = async {
+            while !self.last().is_some_and(|u| f(&u)) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(10), wait).await.is_err() {
+            panic!("timed out waiting for {what}; last report {:?}", self.last());
+        }
+    }
+
+    async fn until_status(&self, what: &str, status: FileStatus) {
+        self.until(what, |u| u.status == status).await
+    }
+}
+
+fn spawn_send(s: &Session, file: std::fs::File, name: &str, size: u64, log: &Log) -> (u64, tokio::task::JoinHandle<anyhow::Result<()>>) {
+    let id = s.new_file_id();
+    let (s, log, name) = (s.clone(), log.clone(), name.to_string());
+    let task = tokio::spawn(async move {
+        let report = move |u| log.push(u);
+        s.send_file_with_id(id, file, &name, size, &report).await
+    });
+    (id, task)
+}
+
+fn spawn_accept(s: &Session, offer: IncomingFile, dir: &Path, log: &Log) -> tokio::task::JoinHandle<anyhow::Result<std::path::PathBuf>> {
+    let (s, log, dir) = (s.clone(), log.clone(), dir.to_path_buf());
+    tokio::spawn(async move {
+        let report = move |u| log.push(u);
+        s.accept_file_with(&offer, &dir, &report).await
+    })
+}
+
+/// A file whose bytes the test hands over when it likes (a pipe fed by a
+/// thread), so a transfer can be held "sending" for as long as needed.
+/// Dropping the sender ends the file.
+#[cfg(unix)]
+fn fed_file() -> (std::fs::File, std::sync::mpsc::Sender<Vec<u8>>) {
+    use std::io::Write as _;
+    let (r, mut w) = std::io::pipe().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for chunk in rx {
+            if w.write_all(&chunk).is_err() {
+                return; // the transfer ended and closed the pipe
+            }
+        }
+    });
+    (std::fs::File::from(std::os::fd::OwnedFd::from(r)), tx)
+}
+
+fn pattern(len: usize, seed: u32) -> Vec<u8> {
+    (0..len as u32).map(|i| (i.wrapping_mul(31).wrapping_add(seed) % 251) as u8).collect()
+}
+
+fn temp_file_with(content: &[u8]) -> std::fs::File {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let mut f = tempfile::tempfile().unwrap();
+    f.write_all(content).unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    f
+}
+
+async fn joined<T>(what: &str, task: tokio::task::JoinHandle<anyhow::Result<T>>) -> anyhow::Result<T> {
+    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap_or_else(|_| panic!("{what} did not end promptly")).unwrap()
+}
+
+fn assert_cancelled<T: std::fmt::Debug>(what: &str, r: anyhow::Result<T>, by_peer: bool) {
+    let err = r.expect_err(what);
+    assert_eq!(cancelled(&err), Some(Cancelled { by_peer }), "{what}: {err:#}");
+}
+
+fn dir_is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().next().is_none()
+}
+
+async fn paired() -> (Pc, Session, Session) {
+    let (pc, offer) = pc(None, true).await;
+    let phone = Identity::generate();
+    let phone_trust = TrustStore::in_memory().shared();
+    let (pc_s, phone_s) = pair(&pc, &phone, &phone_trust, offer.unwrap()).await;
+    (pc, pc_s, phone_s)
+}
+
+/// A batch of files arrives complete, strictly one at a time, in the order
+/// offered (not the order accepted).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_sends_one_file_at_a_time_in_offer_order() {
+    with_timeout(async {
+        let (_pc, pc_s, phone_s) = paired().await;
+        let dir = tempfile::tempdir().unwrap();
+
+        // A first file holds the turn while the batch is offered and accepted.
+        let (held, feed) = fed_file();
+        let held_data = pattern(1_000_000, 99);
+        let held_log = Log::default();
+        let (_, held_send) = spawn_send(&phone_s, held, "held.bin", held_data.len() as u64, &held_log);
+        let offer = pc_s.recv_file_offer().await.unwrap();
+        let held_recv = spawn_accept(&pc_s, offer, dir.path(), &Log::default());
+        feed.send(held_data[..100_000].to_vec()).unwrap();
+        held_log.until("the held file to send", |u| u.status == FileStatus::Active && u.bytes > 0).await;
+
+        // Sender-side record of (file, started/finished writing), in order.
+        let events: Arc<std::sync::Mutex<Vec<(usize, bool)>>> = Arc::default();
+        let mut sends = Vec::new();
+        let mut contents = Vec::new();
+        let mut logs = Vec::new();
+        let mut offers = Vec::new();
+        for i in 0..4usize {
+            let content = pattern(2_000_000 + i * 100_000, i as u32);
+            let size = content.len() as u64;
+            let (s, ev, log) = (phone_s.clone(), events.clone(), Log::default());
+            let file = temp_file_with(&content);
+            let id = s.new_file_id();
+            let log2 = log.clone();
+            sends.push(tokio::spawn(async move {
+                let started = std::sync::atomic::AtomicBool::new(false);
+                let report = move |u: FileUpdate| {
+                    if u.status == FileStatus::Active && !started.swap(true, Ordering::SeqCst) {
+                        ev.lock().unwrap().push((i, true));
+                    }
+                    if u.bytes == size && log2.last().is_none_or(|l| l.bytes < size) {
+                        ev.lock().unwrap().push((i, false));
+                    }
+                    log2.push(u);
+                };
+                s.send_file_with_id(id, file, &format!("part{i}.bin"), size, &report).await
+            }));
+            // Offered one after the other.
+            log.until_status("the offer", FileStatus::Waiting).await;
+            offers.push(pc_s.recv_file_offer().await.unwrap());
+            contents.push(content);
+            logs.push(log);
+        }
+        // Accept in reverse order: they still go in offer order.
+        let mut recvs = Vec::new();
+        let rlogs: Vec<Log> = (0..4).map(|_| Log::default()).collect();
+        for (i, offer) in offers.into_iter().enumerate().rev() {
+            recvs.push((i, spawn_accept(&pc_s, offer, dir.path(), &rlogs[i])));
+        }
+        for (i, log) in logs.iter().enumerate() {
+            log.until_status(&format!("part{i} queued"), FileStatus::Queued).await;
+            rlogs[i].until_status(&format!("part{i} queued at the receiver"), FileStatus::Queued).await;
+        }
+        // Queued files really wait: nothing moves while the held file sends.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(events.lock().unwrap().is_empty(), "a queued file started early: {:?}", events.lock().unwrap());
+
+        feed.send(held_data[100_000..].to_vec()).unwrap();
+        drop(feed);
+        held_send.await.unwrap().unwrap();
+        assert_eq!(std::fs::read(held_recv.await.unwrap().unwrap()).unwrap(), held_data);
+        for s in sends {
+            s.await.unwrap().unwrap();
+        }
+        for (i, r) in recvs {
+            let path = r.await.unwrap().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), contents[i], "part{i}");
+        }
+        let ev = events.lock().unwrap().clone();
+        let expect: Vec<(usize, bool)> = (0..4).flat_map(|i| [(i, true), (i, false)]).collect();
+        assert_eq!(ev, expect, "files overlapped or ran out of order");
+        // The receivers saw the data in the same order.
+        let first_byte = |log: &Log| log.0.lock().unwrap().iter().position(|u| u.bytes > 0);
+        assert!(rlogs.iter().all(|l| first_byte(l).is_some()));
+        for log in &logs {
+            assert!(!log.saw(|u| matches!(u.status, FileStatus::Paused { .. })));
+        }
+    })
+    .await;
+}
+
+/// A queued file waits longer than the stall timeout (standing in for the
+/// old 60 s start timeout, shortened here) without failing; pausing the
+/// sending file lets the next one run; a paused file never stalls; the
+/// other side resumes it and it completes with the right bytes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_and_paused_files_never_time_out_and_resume_completes() {
+    with_timeout(async {
+        let (_pc, pc_s, phone_s) = paired().await;
+        let stall = Duration::from_millis(300);
+        pc_s.set_file_stall_timeout(stall);
+        phone_s.set_file_stall_timeout(stall);
+        let dir = tempfile::tempdir().unwrap();
+
+        let a_data = pattern(3_000_000, 1);
+        let (a_file, feed) = fed_file();
+        let (a_out, a_in) = (Log::default(), Log::default());
+        let (a_id, a_send) = spawn_send(&phone_s, a_file, "a.bin", a_data.len() as u64, &a_out);
+        let a_recv = spawn_accept(&pc_s, pc_s.recv_file_offer().await.unwrap(), dir.path(), &a_in);
+        feed.send(a_data[..200_000].to_vec()).unwrap();
+        a_in.until("a sending", |u| u.status == FileStatus::Active && u.bytes >= 200_000).await;
+
+        let b_data = pattern(2_500_000, 2);
+        let (b_out, b_in) = (Log::default(), Log::default());
+        let (_, b_send) = spawn_send(&phone_s, temp_file_with(&b_data), "b.bin", b_data.len() as u64, &b_out);
+        let b_recv = spawn_accept(&pc_s, pc_s.recv_file_offer().await.unwrap(), dir.path(), &b_in);
+        b_in.until_status("b queued", FileStatus::Queued).await;
+
+        // a trickles in (never stalls) while b stays queued for > 3x the stall timeout.
+        let mut fed = 200_000;
+        for _ in 0..20 {
+            feed.send(a_data[fed..fed + 20_000].to_vec()).unwrap();
+            fed += 20_000;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(b_out.last().unwrap().status, FileStatus::Queued);
+        assert_eq!(b_in.last().unwrap().status, FileStatus::Queued);
+        assert!(!b_send.is_finished() && !b_recv.is_finished(), "a queued file failed");
+
+        // Pausing a passes the turn to b, which completes.
+        phone_s.file_control(a_id, FileAction::Pause).await.unwrap();
+        a_out.until_status("a paused", FileStatus::Paused { by_peer: false }).await;
+        a_in.until_status("a paused at the receiver", FileStatus::Paused { by_peer: true }).await;
+        b_send.await.unwrap().unwrap();
+        assert_eq!(std::fs::read(b_recv.await.unwrap().unwrap()).unwrap(), b_data);
+
+        // The rest of a is ready, but a stays paused for > 3x the stall timeout.
+        feed.send(a_data[fed..].to_vec()).unwrap();
+        drop(feed);
+        tokio::time::sleep(stall * 3).await;
+        assert!(!a_send.is_finished() && !a_recv.is_finished(), "a paused file failed");
+        assert_eq!(a_out.last().unwrap().status, FileStatus::Paused { by_peer: false });
+        let paused_at = a_in.last().unwrap().bytes;
+        assert!(paused_at < a_data.len() as u64);
+
+        // The receiver resumes it: a continues where it stopped.
+        pc_s.file_control(a_id, FileAction::Resume).await.unwrap();
+        a_send.await.unwrap().unwrap();
+        assert_eq!(std::fs::read(a_recv.await.unwrap().unwrap()).unwrap(), a_data);
+        // Resumed: queued for the sender's turn, then active again.
+        let states: Vec<FileStatus> = a_in.0.lock().unwrap().iter().map(|u| u.status).collect();
+        let paused = states.iter().position(|s| *s == FileStatus::Paused { by_peer: true }).unwrap();
+        let requeued = paused + states[paused..].iter().position(|s| *s == FileStatus::Queued).expect("queued after the resume");
+        assert!(states[requeued..].contains(&FileStatus::Active));
+        assert!(a_in.0.lock().unwrap().windows(2).all(|w| w[1].bytes >= w[0].bytes), "no restart from 0");
+        assert!(a_out.saw(|u| u.status == FileStatus::Waiting));
+        // Pausing an unknown or finished file is an error, repeating one is not.
+        assert!(phone_s.file_control(a_id, FileAction::Pause).await.is_err());
+    })
+    .await;
+}
+
+/// Cancel at each stage (offered, queued, sending), by the sender or by the
+/// receiver: both sides end promptly with `Cancelled`, the partial file is
+/// deleted, and the session keeps working.
+#[cfg(unix)]
+async fn cancel_at_each_stage(by_sender: bool) {
+    let (_pc, pc_s, phone_s) = paired().await;
+    let dir = tempfile::tempdir().unwrap();
+    let canceller = if by_sender { &phone_s } else { &pc_s };
+
+    // 1. Offered, not accepted yet.
+    let (id, send) = spawn_send(&phone_s, temp_file_with(&pattern(1000, 3)), "offered.bin", 1000, &Log::default());
+    let offer = pc_s.recv_file_offer().await.unwrap();
+    canceller.file_control(id, FileAction::Cancel).await.unwrap();
+    assert_cancelled("offered: sender", joined("offered send", send).await, !by_sender);
+    if by_sender {
+        // The receiver's app learns it for the offer it still lists.
+        let msg = tokio::time::timeout(Duration::from_secs(5), pc_s.recv_control()).await.unwrap().unwrap();
+        assert_eq!(msg, Control::FileControl { id, action: FileAction::Cancel });
+    }
+    let late = pc_s.accept_file(&offer, dir.path(), &|_| {}).await;
+    assert_cancelled("offered: accepting after the cancel", late, by_sender);
+    assert!(dir_is_empty(dir.path()));
+
+    // A file that holds the turn, then a queued one behind it.
+    let a_data = pattern(2_000_000, 4);
+    let (a_file, feed) = fed_file();
+    let (a_out, a_in) = (Log::default(), Log::default());
+    let (a_id, a_send) = spawn_send(&phone_s, a_file, "active.bin", a_data.len() as u64, &a_out);
+    let a_recv = spawn_accept(&pc_s, pc_s.recv_file_offer().await.unwrap(), dir.path(), &a_in);
+    feed.send(a_data[..300_000].to_vec()).unwrap();
+    a_in.until("a sending", |u| u.status == FileStatus::Active && u.bytes >= 300_000).await;
+
+    // 2. Queued.
+    let (q_out, q_in) = (Log::default(), Log::default());
+    let (q_id, q_send) = spawn_send(&phone_s, temp_file_with(&pattern(1_000_000, 5)), "queued.bin", 1_000_000, &q_out);
+    let q_recv = spawn_accept(&pc_s, pc_s.recv_file_offer().await.unwrap(), dir.path(), &q_in);
+    q_out.until_status("queued", FileStatus::Queued).await;
+    q_in.until_status("queued at the receiver", FileStatus::Queued).await;
+    canceller.file_control(q_id, FileAction::Cancel).await.unwrap();
+    assert_cancelled("queued: sender", joined("queued send", q_send).await, !by_sender);
+    assert_cancelled("queued: receiver", joined("queued receive", q_recv).await, by_sender);
+    assert!(!dir.path().join("queued.bin").exists(), "queued file not deleted");
+
+    // 3. Sending (the sender is waiting for more bytes from its source).
+    canceller.file_control(a_id, FileAction::Cancel).await.unwrap();
+    assert_cancelled("sending: sender", joined("active send", a_send).await, !by_sender);
+    assert_cancelled("sending: receiver", joined("active receive", a_recv).await, by_sender);
+    assert!(dir_is_empty(dir.path()), "partial file not deleted");
+    assert!(a_in.last().unwrap().bytes < a_data.len() as u64);
+    drop(feed);
+    // Cancelling again, or an unknown id: no-op / error, never a hang.
+    assert!(canceller.file_control(a_id, FileAction::Cancel).await.is_err());
+
+    // The session still sends files.
+    let content = pattern(500_000, 6);
+    let (_, send) = spawn_send(&phone_s, temp_file_with(&content), "after.bin", content.len() as u64, &Log::default());
+    let saved = spawn_accept(&pc_s, pc_s.recv_file_offer().await.unwrap(), dir.path(), &Log::default());
+    joined("send after cancels", send).await.unwrap();
+    assert_eq!(std::fs::read(joined("receive after cancels", saved).await.unwrap()).unwrap(), content);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_by_sender_at_each_stage() {
+    with_timeout(cancel_at_each_stage(true)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_by_receiver_at_each_stage() {
+    with_timeout(cancel_at_each_stage(false)).await;
+}
+
+/// Closing the session ends queued and waiting transfers at once (they have
+/// no time limit of their own).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_close_ends_waiting_and_queued_transfers() {
+    with_timeout(async {
+        let (_pc, pc_s, phone_s) = paired().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (a_file, feed) = fed_file();
+        let a_in = Log::default();
+        let (_, a_send) = spawn_send(&phone_s, a_file, "a.bin", 1_000_000, &Log::default());
+        let a_recv = spawn_accept(&pc_s, pc_s.recv_file_offer().await.unwrap(), dir.path(), &a_in);
+        feed.send(vec![1; 10_000]).unwrap();
+        a_in.until("a sending", |u| u.bytes > 0).await;
+        let q_in = Log::default();
+        let (_, q_send) = spawn_send(&phone_s, temp_file_with(&[2; 1000]), "q.bin", 1000, &Log::default());
+        let q_recv = spawn_accept(&pc_s, pc_s.recv_file_offer().await.unwrap(), dir.path(), &q_in);
+        q_in.until_status("queued", FileStatus::Queued).await;
+        let (_, w_send) = spawn_send(&phone_s, temp_file_with(&[3; 1000]), "w.bin", 1000, &Log::default());
+        let _unanswered = pc_s.recv_file_offer().await.unwrap();
+
+        phone_s.close(ByeReason::UserStop).await;
+        for (what, t) in [("active send", a_send), ("queued send", q_send), ("waiting send", w_send)] {
+            let r = joined(what, t).await;
+            assert!(r.is_err() && cancelled(&r.unwrap_err()).is_none(), "{what}: a closed session is not a cancel");
+        }
+        assert!(joined("active receive", a_recv).await.is_err());
+        assert!(joined("queued receive", q_recv).await.is_err());
+        assert!(dir_is_empty(dir.path()));
+        drop(feed);
+    })
+    .await;
+}

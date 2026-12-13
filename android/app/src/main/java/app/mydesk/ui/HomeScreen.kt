@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mydesk.core.Connection
 import app.mydesk.core.CoreEvent
+import app.mydesk.core.FileItem
 import app.mydesk.core.OutgoingBatch
 import app.mydesk.core.Rate
 import app.mydesk.core.TrustedDevice
@@ -63,11 +64,12 @@ fun HomeScreen(
     connection: Connection,
     trusted: List<TrustedDevice>,
     outgoing: OutgoingBatch?,
-    transfer: CoreEvent.FileProgress?,
+    incoming: List<FileItem>,
     incomingRate: Rate?,
     offers: List<CoreEvent.FileOffer>,
     onAcceptFile: (CoreEvent.FileOffer) -> Unit,
     onRejectFile: (CoreEvent.FileOffer) -> Unit,
+    onFileControl: (Long, Int) -> Unit,
     onScan: () -> Unit,
     onTypeCode: () -> Unit,
     onConnect: (TrustedDevice) -> Unit,
@@ -142,8 +144,8 @@ fun HomeScreen(
         offers.forEach { o ->
             IncomingFileCard(o, from?.name ?: "Your PC", from?.color, onAccept = { onAcceptFile(o) }, onDecline = { onRejectFile(o) })
         }
-        if (transfer != null) {
-            ReceivingCard(transfer, incomingRate, myself, DeviceIdentity(from?.name ?: "Your PC", from?.color, DeviceKind.Desktop))
+        if (incoming.isNotEmpty()) {
+            ReceivingCard(incoming, incomingRate, myself, DeviceIdentity(from?.name ?: "Your PC", from?.color, DeviceKind.Desktop), onFileControl)
         }
         if (outgoing != null && !outgoing.finished && outgoing.error == null) {
             SendingCard(
@@ -151,6 +153,7 @@ fun HomeScreen(
                 connecting = connection is Connection.Connecting,
                 myself = myself,
                 target = DeviceIdentity(outgoing.targetName, outgoing.targetColor, DeviceKind.Desktop),
+                onControl = onFileControl,
             )
         }
 

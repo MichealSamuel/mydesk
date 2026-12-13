@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use mydesk_core::pairing::PairingOffer;
 use mydesk_core::proto::{buttons, Input, SystemAction, COORD_MAX};
-use mydesk_core::{Identity, TrustStore};
+use mydesk_core::{FileStatus, Identity, TrustStore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -192,7 +192,7 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
 
     let stats = active.video.stats.clone();
     let mut sends_pending = args.send_files.len();
-    // Transfer timing: from accept to done.
+    // Transfer timing: from the data starting (accepted and its turn) to done.
     let mut began: std::collections::HashMap<XferId, Instant> = Default::default();
     let mut sent_secs: Vec<(XferId, f64)> = Vec::new();
     let out_paths: std::collections::HashMap<XferId, PathBuf> = out_ids.into_iter().zip(args.send_files.iter().cloned()).collect();
@@ -215,8 +215,8 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
                         eprintln!("accepting file {name} ({size} bytes)");
                         active.accept_file(id, &download_dir);
                     }
-                    SessionEvent::FileStarted { xfer: xfer @ XferId::In(_), .. } | SessionEvent::FileAccepted { xfer } => {
-                        began.insert(xfer, Instant::now());
+                    SessionEvent::FileStatus { xfer, status: FileStatus::Active, .. } => {
+                        began.entry(xfer).or_insert_with(Instant::now);
                     }
                     SessionEvent::FileDone { xfer, result } => {
                         let secs = began.get(&xfer).map_or(0.0, |t| t.elapsed().as_secs_f64());
@@ -230,7 +230,7 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
                                 eprintln!("received {} in {secs:.2} s", path.display());
                                 summary.files_received.push(file_summary(&path, secs));
                             }
-                            (_, Err(e)) => anyhow::bail!("file transfer failed: {e}"),
+                            (_, Err(e)) => anyhow::bail!("file transfer failed: {e:?}"),
                             _ => {}
                         }
                     }
@@ -238,7 +238,9 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
                         ended = Some(reason);
                         break;
                     }
-                    SessionEvent::FileStarted { .. } | SessionEvent::FileProgress { .. } => {}
+                    SessionEvent::OfferCancelled { id } => eprintln!("offer {id} cancelled by the peer"),
+                    SessionEvent::FileControlFailed { message } => eprintln!("file control failed: {message}"),
+                    SessionEvent::FileStarted { .. } | SessionEvent::FileStatus { .. } | SessionEvent::FileProgress { .. } => {}
                 }
             }
             _ = tick.tick() => {}
