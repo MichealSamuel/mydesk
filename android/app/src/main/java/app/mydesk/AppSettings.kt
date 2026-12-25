@@ -46,6 +46,9 @@ object AppSettings {
     private const val KEY_COLOR = "device_color"
     private const val KEY_NAME = "device_name"
     private const val KEY_AUTO_ACCEPT = "auto_accept_files"
+    private const val KEY_DUCK = "floating_duck"
+    private const val KEY_DUCK_RIGHT = "duck_right"
+    private const val KEY_DUCK_Y = "duck_y"
 
     private var prefs: SharedPreferences? = null
 
@@ -65,6 +68,11 @@ object AppSettings {
     /** Settings > Files: "Automatically accept files from your devices" (default on). */
     val autoAcceptFiles: StateFlow<Boolean> = _autoAcceptFiles
 
+    private val _floatingDuck = MutableStateFlow(true)
+
+    /** Settings > Floating duck: the duck at the screen edge during a session (default on). */
+    val floatingDuck: StateFlow<Boolean> = _floatingDuck
+
     fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -77,6 +85,21 @@ object AppSettings {
         _deviceColor.value = p.getInt(KEY_COLOR, 0).mod(COLOR_SLOTS)
         _deviceName.value = p.getString(KEY_NAME, null)?.takeIf { it.isNotBlank() }
         _autoAcceptFiles.value = p.getBoolean(KEY_AUTO_ACCEPT, false)
+        _floatingDuck.value = p.getBoolean(KEY_DUCK, true)
+    }
+
+    fun setFloatingDuck(on: Boolean) {
+        _floatingDuck.value = on
+        prefs?.edit()?.putBoolean(KEY_DUCK, on)?.apply()
+    }
+
+    /** Where the user left the duck: right edge (else left), and its height as a fraction 0..1. */
+    fun duckRight(): Boolean = prefs?.getBoolean(KEY_DUCK_RIGHT, true) ?: true
+
+    fun duckY(): Float = (prefs?.getFloat(KEY_DUCK_Y, 0.35f) ?: 0.35f).coerceIn(0f, 1f)
+
+    fun setDuckPosition(right: Boolean, y: Float) {
+        prefs?.edit()?.putBoolean(KEY_DUCK_RIGHT, right)?.putFloat(KEY_DUCK_Y, y.coerceIn(0f, 1f))?.apply()
     }
 
     fun setAutoAcceptFiles(on: Boolean) {

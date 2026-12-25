@@ -30,6 +30,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -40,30 +41,36 @@ import kotlinx.coroutines.delay
 
 /**
  * Full-screen Accept prompt (docs/design/v2/a/PhoneAccept.dc.html): the
- * pairing hero, the fingerprint check, the three permissions (See screen is
- * locked on), the scam warning, Allow / Deny and the footnote.
+ * pairing hero, the fingerprint check, the permissions, the scam warning,
+ * Allow / Deny and the footnote. "Share my screen" (on by default) comes
+ * first: off means a files-only session (docs/SESSION_MODES.md), with no
+ * capture prompt; control needs the screen, so it turns off with it.
  */
 @Composable
 fun AcceptScreen(
     request: PendingRequest,
     deviceColor: Int,
-    onAllow: (allowControl: Boolean, allowFiles: Boolean) -> Unit,
+    onAllow: (shareScreen: Boolean, allowControl: Boolean, allowFiles: Boolean) -> Unit,
     onDeny: () -> Unit,
 ) {
     val t = MyDeskTheme.tokens
     val reduced = LocalReducedMotion.current
+    var screen by rememberSaveable(request) { mutableStateOf(request.wantsScreen) }
     var control by rememberSaveable(request) { mutableStateOf(request.wantsControl) }
     var files by rememberSaveable(request) { mutableStateOf(true) }
+    // Nothing to allow with both off: Allow waits for one of them.
+    val anything = screen || files
     // Not saveable: after a configuration change the consent must not be launched twice.
     var linked by remember(request) { mutableStateOf(false) }
     val name = request.peer.name
     val allow by rememberUpdatedState(onAllow)
 
-    // Allow: let the link complete (hero animation), then ask Android for capture.
+    // Allow: let the link complete (hero animation), then ask Android for
+    // capture (only when the screen is shared).
     LaunchedEffect(linked) {
         if (linked) {
             if (!reduced) delay(340)
-            allow(control && request.wantsControl, files)
+            allow(screen, screen && control && request.wantsControl, files)
         }
     }
 
@@ -89,7 +96,11 @@ fun AcceptScreen(
             )
 
             Text(
-                if (request.wantsControl) "$name wants to see and control this phone" else "$name wants to see this phone",
+                when {
+                    !request.wantsScreen -> "$name wants to send and receive files"
+                    request.wantsControl -> "$name wants to see and control this phone"
+                    else -> "$name wants to see this phone"
+                },
                 style = t.type.title,
                 color = t.ink,
                 modifier = Modifier.padding(top = 22.dp),
@@ -122,13 +133,26 @@ fun AcceptScreen(
                     .borderIf(1.dp, t.rule, groupShape)
                     .padding(horizontal = 14.dp),
             ) {
-                PermissionRow(MdIcons.Eye, "See screen", "Always on while connected", checked = true, locked = true) {}
+                PermissionRow(
+                    MdIcons.Eye,
+                    "Share my screen",
+                    if (screen) "$name sees this phone's screen" else "Off: files only, your screen stays private",
+                    checked = screen,
+                    locked = false,
+                ) { screen = it }
                 if (request.wantsControl) {
                     HorizontalDivider(color = t.rule, thickness = 1.dp)
-                    PermissionRow(MdIcons.Pointer, "Control", "Tap, type and swipe", checked = control, locked = false) { control = it }
+                    PermissionRow(
+                        MdIcons.Pointer,
+                        "Allow control",
+                        if (screen) "Tap, type and swipe" else "Needs Share my screen",
+                        checked = control && screen,
+                        locked = false,
+                        enabled = screen,
+                    ) { control = it }
                 }
                 HorizontalDivider(color = t.rule, thickness = 1.dp)
-                PermissionRow(MdIcons.Folder, "Files", "Send and receive files", checked = files, locked = false) { files = it }
+                PermissionRow(MdIcons.Folder, "Allow files", "Send and receive files", checked = files, locked = false) { files = it }
             }
 
             CautionNote(
@@ -139,10 +163,14 @@ fun AcceptScreen(
             Spacer(Modifier.weight(1f).defaultMinSize(minHeight = 16.dp))
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                MdButton("Allow", { linked = true }, height = 54.dp, enabled = !linked)
+                MdButton("Allow", { linked = true }, height = 54.dp, enabled = !linked && anything)
                 MdButton("Deny", onDeny, kind = ButtonKind.Secondary, height = 48.dp, enabled = !linked, fontSize = 16)
                 Text(
-                    "Android will ask once more to start screen sharing.",
+                    when {
+                        !anything -> "Turn on screen sharing or files to allow."
+                        screen -> "Android will ask once more to start screen sharing."
+                        else -> "Files only: nothing on your screen is shared."
+                    },
                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                     style = t.type.small,
                     color = t.ink2,
@@ -153,6 +181,7 @@ fun AcceptScreen(
     }
 }
 
+/** [enabled] false greys the row out and ignores taps (Control without the screen). */
 @Composable
 private fun PermissionRow(
     icon: ImageVector,
@@ -160,6 +189,7 @@ private fun PermissionRow(
     subtitle: String,
     checked: Boolean,
     locked: Boolean,
+    enabled: Boolean = true,
     onChange: (Boolean) -> Unit,
 ) {
     val t = MyDeskTheme.tokens
@@ -167,9 +197,10 @@ private fun PermissionRow(
         Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 54.dp)
+            .alpha(if (enabled) 1f else 0.5f)
             .toggleable(
                 value = checked,
-                enabled = !locked,
+                enabled = !locked && enabled,
                 role = if (t.toggleIsCheckbox) Role.Checkbox else Role.Switch,
                 onValueChange = onChange,
             )

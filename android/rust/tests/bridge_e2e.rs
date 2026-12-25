@@ -135,9 +135,15 @@ fn full_session_over_loopback() {
     assert!(got[1].0.is_keyframe());
     assert_eq!((got[1].0.width, got[1].0.height, got[1].0.pts_us), (1080, 2400, 33_000));
 
-    // Keyframe request and input.
+    // Keyframe request; input is dropped while only viewing.
     rt.block_on(pc.send_control(&Control::RequestKeyframe)).unwrap();
     assert_eq!(next(&phone, 10), Event::KeyframeRequested);
+    pc.send_input(&Input::System(SystemAction::Back)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(phone.events.pop(Duration::ZERO).is_none(), "input passed on in view only");
+    // Control granted: input flows.
+    phone.send_grant(true, true).unwrap();
+    assert!(matches!(rt.block_on(pc.recv_control()).unwrap(), Control::SessionDecision { granted: Some(Role::Control), .. }));
     pc.send_input(&Input::System(SystemAction::Home)).unwrap();
     assert_eq!(next(&phone, 10), Event::Input { input: InputJson::System { action: "Home" } });
     pc.send_input(&Input::Text("hi".into())).unwrap();
@@ -418,4 +424,79 @@ fn reconnect_right_after_stop() {
     assert!(!live.is_empty());
     phone.stop(ByeReason::UserStop, true);
     acceptor.abort();
+}
+
+/// Share modes (docs/SESSION_MODES.md): accept as files only (no video, no
+/// input passed on, files work), share the screen mid-session (the decision
+/// reaches the PC before the StreamConfig, frames flow), stop it again. A PC
+/// older than protocol 4 gets ViewOnly instead of FilesOnly.
+#[test]
+fn files_only_and_screen_switches() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let work = tmpdir("modes-work");
+    for modern in [true, false] {
+        let phone_dir = tmpdir(if modern { "modes-phone" } else { "modes-phone-old" });
+        let pc_id = Identity::generate();
+        let hello = Hello { proto_version: if modern { mydesk_core::proto::PROTO_VERSION } else { 3 }, ..pc_hello() };
+        let listener = rt
+            .block_on(Listener::bind(
+                &pc_id,
+                ListenerConfig { bind: "127.0.0.1:0".parse().unwrap(), pairing: None, trust: TrustStore::in_memory().shared(), hello },
+            ))
+            .unwrap();
+        let offer = PairingOffer::new(pc_id.device_id(), vec![listener.local_addr().unwrap()], "Office PC");
+        listener.set_pairing(Some(offer.clone()));
+        let phone = Bridge::new(phone_dir.to_str().unwrap(), "Pixel Test", 4).unwrap();
+        let listener = Arc::new(listener);
+        let l2 = Arc::clone(&listener);
+        let accept = rt.spawn(async move { l2.accept().await });
+        phone.dial_uri(&offer.to_uri()).unwrap();
+        assert!(matches!(next(&phone, 30), Event::Connected { .. }));
+        let pc = rt.block_on(accept).unwrap().unwrap();
+        rt.block_on(pc.send_control(&Control::SessionRequest { role: Role::Control })).unwrap();
+        assert_eq!(next(&phone, 10), Event::SessionRequest { role: "Control" });
+
+        // Files only: control asked for but never granted.
+        phone.send_grant(false, true).unwrap();
+        let want = if modern { Role::FilesOnly } else { Role::ViewOnly };
+        match rt.block_on(pc.recv_control()).unwrap() {
+            Control::SessionDecision { accepted: true, granted, .. } => assert_eq!(granted, Some(want)),
+            m => panic!("unexpected {m:?}"),
+        }
+        assert_eq!(phone.granted(), Some(Role::FilesOnly));
+        if !modern {
+            continue;
+        }
+        // A frame from an encoder still winding down goes nowhere; input is dropped.
+        let key = [0u8, 0, 0, 1, 0x65, 9, 9, 9, 9];
+        phone.send_frame(&key, 0, frame_flags::KEYFRAME, 720, 1280).unwrap();
+        pc.send_input(&Input::Text("nope".into())).unwrap();
+        assert!(rt.block_on(async { tokio::time::timeout(Duration::from_millis(300), pc.recv_frame()).await }).is_err());
+        assert!(phone.events.pop(Duration::ZERO).is_none(), "input passed on in files only");
+        // Files still go.
+        let out = work.join("files-only.bin");
+        std::fs::write(&out, vec![3u8; 200_000]).unwrap();
+        phone.send_file(out.to_str().unwrap()).unwrap();
+        let offer_in = rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), pc.recv_file_offer()).await }).unwrap().unwrap();
+        let saved = rt.block_on(pc.accept_file(&offer_in, &work.join("pc-in-modes"), &|_| {})).unwrap();
+        assert_eq!(std::fs::read(saved).unwrap().len(), 200_000);
+        assert!(matches!(next(&phone, 10), Event::FileSent { .. }));
+
+        // Share the screen again: decision first, then the config, then frames.
+        for round in 0..3 {
+            phone.send_grant(true, true).unwrap();
+            phone.send_stream_config(720, 1280, 30, 4000).unwrap();
+            assert!(matches!(rt.block_on(pc.recv_control()).unwrap(), Control::SessionDecision { granted: Some(Role::Control), .. }), "round {round}");
+            assert!(matches!(rt.block_on(pc.recv_control()).unwrap(), Control::StreamConfig { width: 720, .. }), "round {round}");
+            phone.send_frame(&key, 1000, frame_flags::KEYFRAME, 720, 1280).unwrap();
+            let (h, data) = rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), pc.recv_frame()).await }).unwrap().unwrap();
+            assert!(h.is_keyframe() && data == key);
+            pc.send_input(&Input::System(SystemAction::Home)).unwrap();
+            assert_eq!(next(&phone, 10), Event::Input { input: InputJson::System { action: "Home" } });
+            // And stop it.
+            phone.send_grant(false, false).unwrap();
+            assert!(matches!(rt.block_on(pc.recv_control()).unwrap(), Control::SessionDecision { granted: Some(Role::FilesOnly), .. }));
+        }
+        phone.stop(ByeReason::UserStop, false);
+    }
 }

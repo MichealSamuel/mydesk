@@ -13,6 +13,12 @@ import app.mydesk.core.MyDeskCore
  */
 class TransferControlReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == ACTION_STOP_SESSION) {
+            // "Stop" on the files-only session notification: ends the whole session.
+            MyDeskCore.start(context)
+            MyDeskCore.stopSession()
+            return
+        }
         if (!intent.hasExtra(EXTRA_FILE_ID)) return
         val id = intent.getLongExtra(EXTRA_FILE_ID, 0L)
         val action = when (intent.action) {
@@ -30,6 +36,7 @@ class TransferControlReceiver : BroadcastReceiver() {
         const val ACTION_PAUSE = "app.mydesk.files.PAUSE_TRANSFER"
         const val ACTION_RESUME = "app.mydesk.files.RESUME_TRANSFER"
         const val ACTION_CANCEL = "app.mydesk.files.CANCEL_TRANSFER"
+        const val ACTION_STOP_SESSION = "app.mydesk.files.STOP_SESSION"
 
         /** Any Long (ids are random 64-bit values, negative too), so presence is checked, not a sentinel. */
         const val EXTRA_FILE_ID = "file_id"

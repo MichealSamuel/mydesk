@@ -1,5 +1,10 @@
 package app.mydesk.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -25,8 +30,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -34,14 +42,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import app.mydesk.AppSettings
 import app.mydesk.ThemeChoice
 import app.mydesk.ThemeId
+import app.mydesk.core.MyDeskCore
+import kotlinx.coroutines.delay
 
 data class SetupState(
     val controlOn: Boolean,
@@ -190,6 +202,10 @@ fun SettingsScreen(
             CautionNote("Notifications are off, so you will only see incoming files when MyDesk is open.")
         }
 
+        // Floating duck
+        SectionLabel("Floating duck", Modifier.padding(top = 10.dp))
+        FloatingDuckCard(controlOn = setup.controlOn)
+
         // Setup
         SectionLabel("Permissions", Modifier.padding(top = 10.dp))
         MdCard(radius = t.shapes.listCard, padding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), spacing = 0.dp) {
@@ -208,6 +224,73 @@ fun SettingsScreen(
             style = t.type.caption,
             color = t.ink2,
         )
+    }
+}
+
+/**
+ * Settings > Floating duck: the switch, and "Display over other apps", which
+ * the duck needs when MyDesk control (its accessibility overlay) is off.
+ * The grant is re-read every second while this screen shows, so coming
+ * back from the system page updates it.
+ */
+@Composable
+private fun FloatingDuckCard(controlOn: Boolean) {
+    val t = MyDeskTheme.tokens
+    val context = LocalContext.current
+    val duckOn by AppSettings.floatingDuck.collectAsState()
+    var overlayOk by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    LaunchedEffect(context) {
+        while (true) {
+            overlayOk = Settings.canDrawOverlays(context)
+            delay(1_000)
+        }
+    }
+    MdCard(radius = t.shapes.listCard, padding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), spacing = 0.dp) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 64.dp)
+                .toggleable(value = duckOn, role = Role.Switch, onValueChange = { AppSettings.setFloatingDuck(it) })
+                .padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Show the duck during sessions", style = t.type.bodyStrong, color = t.ink)
+                Text(
+                    if (duckOn) {
+                        "When you leave MyDesk, a duck peeks from the screen edge. Tap it to stop, send files or pause a transfer; drag it to move it."
+                    } else {
+                        "Off. While your PC is in control, a red bar with Stop still shows at the top of the screen."
+                    },
+                    style = t.type.caption,
+                    color = t.ink2,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            SwitchMark(duckOn)
+        }
+        if (duckOn) {
+            HorizontalDivider(color = t.rule, thickness = 1.dp)
+            val status = when {
+                overlayOk -> "Allowed"
+                controlOn -> "Off · the duck shows only while Remote control is on"
+                else -> "Off · needed for the duck"
+            }
+            SetupRow("Display over other apps", status, overlayOk, "Allow") { openOverlaySettings(context) }
+        }
+    }
+}
+
+private fun openOverlaySettings(context: Context) {
+    try {
+        context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.fromParts("package", context.packageName, null)))
+    } catch (e: ActivityNotFoundException) {
+        try {
+            context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+        } catch (e2: ActivityNotFoundException) {
+            MyDeskCore.say("Could not open Settings")
+        }
     }
 }
 

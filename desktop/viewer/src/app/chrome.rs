@@ -138,7 +138,8 @@ impl MyDeskApp {
         }
         let mut actions: Vec<(u64, ToastAction)> = Vec::new();
         let mut dismiss: Vec<u64> = Vec::new();
-        let right_inset = if self.session.is_some() && self.pairing.is_none() && self.files_open { files_panel_w(t) } else { 0.0 };
+        // Files only has no side panel: its transfers are in the middle.
+        let right_inset = if self.session.is_some() && self.pairing.is_none() && self.files_open && !self.files_only() { files_panel_w(t) } else { 0.0 };
         let me = self.me();
         let peer = self.session.as_ref().map(|s| Self::peer_avatar(&s.peer, sig::Presence::Online));
         let reduce = self.reduce_motion();
@@ -219,7 +220,7 @@ impl MyDeskApp {
             match a {
                 ToastAction::AcceptFile(f) => {
                     self.backend.send(Cmd::AcceptFile(f));
-                    if self.files_open {
+                    if self.files_visible() {
                         dismiss.push(id);
                     } else if let Some(t) = self.toasts.iter_mut().find(|t| t.id == id) {
                         t.actions.clear();

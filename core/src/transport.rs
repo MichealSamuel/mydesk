@@ -2026,6 +2026,14 @@ impl Session {
         self.inner.peer_hello.proto_version >= 3
     }
 
+    /// The peer understands `Role::FilesOnly` and mid-session
+    /// `SessionDecision`s (protocol 4). An older controller would fail to
+    /// decode `FilesOnly` and drop the connection: hosts send it `ViewOnly`
+    /// and simply no video instead.
+    pub fn peer_knows_share_modes(&self) -> bool {
+        self.inner.peer_hello.proto_version >= 4
+    }
+
     /// Tests: shorten the 60 s stall timeout of new transfers.
     #[doc(hidden)]
     pub fn set_file_stall_timeout(&self, timeout: Duration) {

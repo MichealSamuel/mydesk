@@ -27,6 +27,8 @@ pub struct HeadlessArgs {
     pub send_files: Vec<PathBuf>,
     pub download_dir: Option<PathBuf>,
     pub expect_files: usize,
+    /// Wait for this many `SessionEvent::Mode` changes too.
+    pub expect_mode_changes: usize,
     pub timeout: Duration,
     /// Send an input probe this often (0 = off), for latency measurements:
     /// even probes are pointer moves `Pointer { x: k, y: PROBE_Y }` (datagrams),
@@ -49,12 +51,22 @@ struct FileSummary {
     mb_per_s: f64,
 }
 
+/// The phone changed what it shares, after `frames_decoded` frames.
+#[derive(Serialize, Default)]
+struct ModeChange {
+    role: String,
+    frames_decoded: u64,
+}
+
 #[derive(Serialize, Default)]
 struct Summary {
     ok: bool,
     error: Option<String>,
     peer: String,
     newly_paired: bool,
+    /// The role granted at the Accept (`FilesOnly`, `ViewOnly`, `Control`).
+    role: String,
+    mode_changes: Vec<ModeChange>,
     stream: Option<(u32, u32, u32)>,
     frames_decoded: u64,
     decode_errors: u64,
@@ -171,12 +183,14 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
         eprintln!("warning: saving trust store: {e:#}");
     }
 
-    let early = tokio::time::timeout(remaining(), request_control(&session)).await.context("timed out waiting for the decision")??;
-    eprintln!("session accepted");
+    let (role, early) = tokio::time::timeout(remaining(), request_control(&session)).await.context("timed out waiting for the decision")??;
+    eprintln!("session accepted ({role:?})");
+    summary.role = format!("{role:?}");
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let active = ActiveSession::start(
         session.clone(),
+        role,
         early,
         false,
         Box::new(|| {}),
@@ -209,6 +223,11 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
                     SessionEvent::StreamConfig { width, height, fps, .. } => {
                         eprintln!("stream config {width}x{height} @ {fps}");
                         summary.stream = Some((width, height, fps));
+                    }
+                    SessionEvent::Mode(role) => {
+                        let frames_decoded = stats.decoded.load(Ordering::Relaxed);
+                        eprintln!("phone now shares {role:?} (after {frames_decoded} frames)");
+                        summary.mode_changes.push(ModeChange { role: format!("{role:?}"), frames_decoded });
                     }
                     SessionEvent::Rtt(r) => summary.rtt_ms = r.as_secs_f64() * 1000.0,
                     SessionEvent::FileOffer { id, name, size } => {
@@ -262,7 +281,11 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
             }
             script_sent = true;
         }
-        if decoded >= args.frames && sends_pending == 0 && summary.files_received.len() >= args.expect_files {
+        if decoded >= args.frames
+            && sends_pending == 0
+            && summary.files_received.len() >= args.expect_files
+            && summary.mode_changes.len() >= args.expect_mode_changes
+        {
             break;
         }
         if Instant::now() >= deadline {
@@ -298,6 +321,12 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
         args.frames
     );
     anyhow::ensure!(sends_pending == 0, "{sends_pending} file(s) not sent before the timeout");
+    anyhow::ensure!(
+        summary.mode_changes.len() >= args.expect_mode_changes,
+        "saw {} of {} expected share mode changes",
+        summary.mode_changes.len(),
+        args.expect_mode_changes
+    );
     anyhow::ensure!(
         summary.files_received.len() >= args.expect_files,
         "received {} of {} expected file(s)",

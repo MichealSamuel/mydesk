@@ -37,8 +37,10 @@ import kotlin.math.sign
 
 /**
  * "MyDesk control": turns controller input into gestures, keys and text, and
- * shows the red "<PC> is in control · Stop" indicator in the status bar as an
- * accessibility overlay (TYPE_ACCESSIBILITY_OVERLAY needs no SYSTEM_ALERT_WINDOW).
+ * hosts the floating duck (DuckBubble.kt) as an accessibility overlay
+ * (TYPE_ACCESSIBILITY_OVERLAY needs no SYSTEM_ALERT_WINDOW). While the PC is
+ * in control and the duck can't be shown, the red "<PC> is in control · Stop"
+ * pill in the status bar is the cue instead.
  *
  * Pointer input is streamed, never waiting for gesture callbacks: a press
  * dispatches a held stroke at once (willContinue), moves are coalesced into
@@ -100,8 +102,11 @@ class ControlService : AccessibilityService() {
         flushTypedFallback()
     }
 
-    /** The status bar pill / dot (ControlPill.kt). */
+    /** The status bar pill / dot (ControlPill.kt): the control cue when the duck is off. */
     private var overlay: ControlOverlay? = null
+
+    /** The peer in control, as the core last said (setControlled). */
+    private var controlledPeer: Peer? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -137,6 +142,7 @@ class ControlService : AccessibilityService() {
         main.removeCallbacks(typingTask)
         overlay?.hide()
         overlay = null
+        DuckBubble.serviceGone(this)
     }
 
     // ---- input ---------------------------------------------------------------
@@ -640,9 +646,19 @@ class ControlService : AccessibilityService() {
 
     // ---- "being controlled" indicator -----------------------------------------
 
-    /** Show the indicator for [peer], or hide it when null. */
+    /**
+     * Control started for [peer], or ended (null). The duck shows it (red
+     * rim and badge); DuckBubble then calls [showPill] for the fallback.
+     */
     fun setControlled(peer: Peer?) {
-        if (peer == null) {
+        controlledPeer = peer
+        DuckBubble.refresh()
+    }
+
+    /** The red pill: shown only while someone is in control and the duck is not on screen. */
+    fun showPill(visible: Boolean) {
+        val peer = controlledPeer
+        if (!visible || peer == null) {
             overlay?.hide()
             return
         }

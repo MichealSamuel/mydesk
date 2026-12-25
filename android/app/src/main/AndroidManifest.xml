@@ -32,6 +32,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!--
+        "Display over other apps" (the user grants it in Settings): the floating
+        duck during sessions when MyDesk control (an accessibility overlay, no
+        permission needed) is off.
+    -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
     <!-- Lets the user exempt MyDesk from battery optimisation so sessions survive Doze. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
@@ -81,6 +88,14 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+
+        <!-- "Send files" on the floating duck: opens the system picker, invisible itself. -->
+        <activity
+            android:name=".control.DuckSendActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.MyDesk.Translucent" />
 
         <service
             android:name=".capture.ScreenCaptureService"

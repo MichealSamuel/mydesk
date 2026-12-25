@@ -103,6 +103,28 @@ object Notifications {
             .build()
     }
 
+    /** TransferService while a files-only session is live and nothing moves: who, and Stop. */
+    fun filesSession(ctx: Context, peerName: String): Notification {
+        val stop = PendingIntent.getBroadcast(
+            ctx,
+            23,
+            Intent(ctx, TransferControlReceiver::class.java).setAction(TransferControlReceiver.ACTION_STOP_SESSION),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(ctx, CHANNEL_TRANSFERS)
+            .setSmallIcon(R.drawable.ic_stat_mydesk)
+            .setContentTitle("Connected to $peerName")
+            .setContentText("Files only: your screen is not shared")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(openAppIntent(ctx))
+            .addAction(0, "Stop", stop)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
     /**
      * Notification of TransferService: what moves, with a progress bar, the
      * speed and the time left. [ongoing] is false for the plain fallback

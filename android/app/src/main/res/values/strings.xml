@@ -3,7 +3,7 @@
     <string name="app_name">MyDesk</string>
     <string name="share_label">Send to PC with MyDesk</string>
     <string name="accessibility_label">MyDesk control</string>
-    <string name="accessibility_description">Lets a PC you paired with MyDesk tap, swipe, scroll, type text and press Back/Home on this phone, only during a session you allowed. A small red \"is in control\" indicator with a Stop button is shown at the top of the screen while it is in use. MyDesk does not collect or send anything you see or type to anyone else.</string>
+    <string name="accessibility_description">Lets a PC you paired with MyDesk tap, swipe, scroll, type text and press Back/Home on this phone, only during a session you allowed. While it is in use, the MyDesk duck at the edge of the screen (or a small red \"is in control\" indicator at the top) shows it, with Stop. MyDesk does not collect or send anything you see or type to anyone else.</string>
     <string name="channel_session">Session requests</string>
     <string name="channel_sharing">Screen sharing</string>
     <string name="channel_files">Files</string>

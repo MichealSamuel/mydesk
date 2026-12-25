@@ -243,6 +243,20 @@ pub extern "system" fn Java_app_mydesk_core_NativeBridge_sendDecision<'caller>(
     with_bridge!(env, handle, "sendDecision", |e, b| Ok(b.send_decision(accepted, allow_control)?))
 }
 
+/// Accept the last request, or change what is shared mid-session:
+/// `screen` false = files only (no video, no input); otherwise view only, or
+/// control when `control` is set and the PC asked for it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_mydesk_core_NativeBridge_sendGrant<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    screen: jboolean,
+    control: jboolean,
+) {
+    with_bridge!(env, handle, "sendGrant", |e, b| Ok(b.send_grant(screen, control)?))
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_mydesk_core_NativeBridge_sendStreamConfig<'caller>(
     mut env: EnvUnowned<'caller>,

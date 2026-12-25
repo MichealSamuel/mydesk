@@ -32,6 +32,12 @@ import app.mydesk.core.StopReason
  * mediaProjection) -> getMediaProjection -> registerCallback ->
  * createVirtualDisplay (once per projection). Rotation is handled by
  * re-creating the encoder and pointing the same VirtualDisplay at its surface.
+ *
+ * Runs only while the screen is shared: a files-only session never starts
+ * it (no consent prompt, no capture), and "Stop screen sharing" stops it
+ * while the session goes on ([stopScreenOnly]). When the capture ends by
+ * itself, [MyDeskCore.onScreenCaptureLost] decides between files only and
+ * ending the session.
  */
 class ScreenCaptureService : Service() {
 
@@ -51,7 +57,7 @@ class ScreenCaptureService : Service() {
             main.post {
                 if (stopping) return@post
                 val locked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
-                stopCapture(if (locked) StopReason.SCREEN_LOCKED else StopReason.USER_STOP, notifyPeer = true)
+                captureLost(if (locked) StopReason.SCREEN_LOCKED else StopReason.USER_STOP)
             }
         }
 
@@ -68,7 +74,9 @@ class ScreenCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopCapture(StopReason.USER_STOP, notifyPeer = true)
+                // The notification's Stop ends the whole session, as before.
+                stopCapture()
+                MyDeskCore.stopSession(StopReason.USER_STOP)
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -89,6 +97,8 @@ class ScreenCaptureService : Service() {
 
     private fun startCapture(resultCode: Int, data: Intent, peer: String, control: Boolean) {
         instance = this
+        // Shared again after "Stop screen sharing" (this instance may be reused).
+        stopping = false
         // Must be foreground with type mediaProjection before getMediaProjection (Android 14+).
         ServiceCompat.startForeground(
             this,
@@ -119,7 +129,7 @@ class ScreenCaptureService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "capture start failed", e)
             MyDeskCore.say("Could not start screen sharing: ${e.message}")
-            stopCapture(StopReason.PERMISSION_REVOKED, notifyPeer = true)
+            captureLost(StopReason.PERMISSION_REVOKED)
         }
     }
 
@@ -167,7 +177,7 @@ class ScreenCaptureService : Service() {
             vd.surface = enc.inputSurface
         } catch (e: Exception) {
             Log.e(TAG, "encoder restart failed", e)
-            stopCapture(StopReason.USER_STOP, notifyPeer = true)
+            captureLost(StopReason.USER_STOP)
             return
         } finally {
             old?.stop()
@@ -191,10 +201,26 @@ class ScreenCaptureService : Service() {
 
     /** The session ended from the core side (Bye, disconnect, Stop in the UI). */
     fun stopFromCore() {
-        stopCapture(null, notifyPeer = false)
+        stopCapture()
     }
 
-    private fun stopCapture(reason: Int?, notifyPeer: Boolean) {
+    /**
+     * "Stop screen sharing": end the capture only; the session goes on as
+     * files only (MyDeskCore has already told the PC).
+     */
+    fun stopScreenOnly() {
+        stopCapture()
+    }
+
+    /** The capture ended by itself: release it, then let MyDeskCore decide what the session does. */
+    private fun captureLost(reason: Int) {
+        if (stopping) return
+        stopCapture()
+        MyDeskCore.onScreenCaptureLost(reason)
+    }
+
+    /** Releases the projection, display and encoder, and stops the service. Tells nobody. */
+    private fun stopCapture() {
         if (stopping) return
         stopping = true
         main.removeCallbacks(reconfigure)
@@ -209,15 +235,13 @@ class ScreenCaptureService : Service() {
             it.stop()
         }
         projection = null
-        if (notifyPeer && reason != null && MyDeskCore.handle != 0L) NativeBridge.stop(MyDeskCore.handle, reason)
-        MyDeskCore.onCaptureStopped()
         if (instance === this) instance = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
-        if (!stopping) stopCapture(StopReason.USER_STOP, notifyPeer = true)
+        if (!stopping) captureLost(StopReason.USER_STOP)
         super.onDestroy()
     }
 

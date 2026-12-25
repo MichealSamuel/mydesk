@@ -132,6 +132,9 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     var afterLan by remember { mutableStateOf<(() -> Unit)?>(null) }
     var acceptControl by rememberSaveable { mutableStateOf(true) }
     var acceptFiles by rememberSaveable { mutableStateOf(true) }
+    // The capture consent in flight is for "Share screen" in a files-only
+    // session, not for the Accept screen.
+    var resumingScreen by rememberSaveable { mutableStateOf(false) }
     // Home was chosen during a session; the session keeps running (banner on Home).
     var sessionHome by rememberSaveable { mutableStateOf(false) }
     var seenSession by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -178,19 +181,34 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) MyDeskCore.sendUris(uris)
     }
+    /** After a session starts: the control service if control needs it, else (once) the battery exemption. */
+    fun afterSessionStarted(control: Boolean) {
+        if (control && !ControlService.isActive(activity)) {
+            dialog = DialogKind.Accessibility
+        } else if (!isIgnoringBattery(activity) && !prefs.getBoolean("asked_battery", false)) {
+            prefs.edit().putBoolean("asked_battery", true).apply()
+            dialog = DialogKind.Battery
+        }
+    }
+
     val projectionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val data = result.data
+        val resuming = resumingScreen
+        resumingScreen = false
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            val sharing = MyDeskCore.onCaptureGranted(acceptControl, acceptFiles)
+            // Share screen again (files only -> screen), or the Accept screen's Allow.
+            val sharing = if (resuming) MyDeskCore.resumeScreenShare() else MyDeskCore.onCaptureGranted(acceptControl, acceptFiles)
             if (sharing != null) {
                 ScreenCaptureService.start(activity, result.resultCode, data, sharing.peer.name, sharing.control)
-                if (sharing.control && !ControlService.isActive(activity)) {
-                    dialog = DialogKind.Accessibility
-                } else if (!isIgnoringBattery(activity) && !prefs.getBoolean("asked_battery", false)) {
-                    prefs.edit().putBoolean("asked_battery", true).apply()
-                    dialog = DialogKind.Battery
+                if (resuming) {
+                    if (sharing.control && !ControlService.isActive(activity)) dialog = DialogKind.Accessibility
+                } else {
+                    afterSessionStarted(sharing.control)
                 }
             }
+        } else if (resuming) {
+            // The session goes on as files only.
+            MyDeskCore.say("Screen sharing was not started")
         } else {
             MyDeskCore.decline()
             MyDeskCore.say("Screen sharing was not started")
@@ -217,7 +235,8 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
         }
     }
 
-    fun startProjectionConsent() {
+    /** Android's capture consent; [resume]: for "Share screen" in a running files-only session. */
+    fun startProjectionConsent(resume: Boolean) {
         val mpm = activity.getSystemService(MediaProjectionManager::class.java) ?: return
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             // Full display only: opt out of single-app capture (API 34+).
@@ -225,10 +244,12 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
         } else {
             mpm.createScreenCaptureIntent()
         }
+        resumingScreen = resume
         try {
             projectionLauncher.launch(intent)
         } catch (e: ActivityNotFoundException) {
-            MyDeskCore.decline()
+            resumingScreen = false
+            if (!resume) MyDeskCore.decline()
             MyDeskCore.say("This phone does not support screen sharing")
         }
     }
@@ -298,6 +319,8 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                         log = sessionLog,
                         onViewOnly = { MyDeskCore.switchToViewOnly() },
                         onEnableControl = { dialog = DialogKind.Accessibility },
+                        onStopScreen = { MyDeskCore.stopScreenShare() },
+                        onShareScreen = { startProjectionConsent(resume = true) },
                         onAcceptFile = ::acceptFile,
                         onRejectFile = { MyDeskCore.rejectFile(it) },
                         onFileControl = { id, action -> MyDeskCore.fileControl(id, action) },
@@ -349,10 +372,16 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
             AcceptScreen(
                 request = r,
                 deviceColor = deviceColor,
-                onAllow = { control, files ->
+                onAllow = { screenOn, control, files ->
                     acceptControl = control
                     acceptFiles = files
-                    startProjectionConsent()
+                    if (screenOn) {
+                        startProjectionConsent(resume = false)
+                    } else {
+                        // Files only: no capture consent, no capture service.
+                        val sharing = MyDeskCore.acceptRequest(screen = false, allowControl = false, allowFiles = files)
+                        if (sharing != null) afterSessionStarted(control = false)
+                    }
                 },
                 onDeny = { MyDeskCore.decline() },
             )

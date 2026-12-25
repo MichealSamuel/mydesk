@@ -150,6 +150,7 @@ pub fn role_name(r: Role) -> &'static str {
     match r {
         Role::ViewOnly => "ViewOnly",
         Role::Control => "Control",
+        Role::FilesOnly => "FilesOnly",
     }
 }
 
@@ -222,6 +223,8 @@ mod tests {
         assert_eq!(v(&e), json!({"type":"SessionRequest","role":"Control"}));
         let e = Event::SessionRequest { role: role_name(Role::ViewOnly) };
         assert_eq!(v(&e), json!({"type":"SessionRequest","role":"ViewOnly"}));
+        let e = Event::SessionRequest { role: role_name(Role::FilesOnly) };
+        assert_eq!(v(&e), json!({"type":"SessionRequest","role":"FilesOnly"}));
     }
 
     #[test]

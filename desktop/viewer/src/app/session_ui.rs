@@ -1,6 +1,8 @@
 //! The live session (`v2/a/PcSession.dc.html`): header with the link in Live
 //! (or Stall) state, the stage with the streamed phone framed in its colour,
-//! the phone nav bar, the drag-over overlay and the Files panel.
+//! the phone nav bar, the drag-over overlay and the Files panel. A files-only
+//! session (`docs/SESSION_MODES.md`) has no stage: the phone, a drop zone and
+//! the transfers sit in the middle instead. View only has no nav bar or input.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -10,7 +12,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, Event, Frame, Layout, Margin, Rect, Sense, Shadow, Stroke,
     StrokeKind, TextureOptions, UiBuilder, Vec2,
 };
-use mydesk_core::proto::{FileAction, Input, SystemAction};
+use mydesk_core::proto::{FileAction, Input, Role, SystemAction};
 use mydesk_core::FileStatus;
 
 use super::chrome::files_panel_w;
@@ -31,10 +33,14 @@ impl MyDeskApp {
         let me = self.me();
         let my_name = self.settings.device_name.clone();
         let Some(s) = &mut self.session else { return };
+        let role = s.role;
+        let files_only = !role.shares_screen();
 
-        // Upload the newest decoded picture.
+        // Upload the newest decoded picture. In files only, a frame still in
+        // flight from before the screen stopped is dropped, never shown.
         if let Some(frame) = s.video.latest.lock().unwrap().take() {
             match &mut s.texture {
+                _ if files_only => {}
                 Some(tex) => tex.set(frame.image, TextureOptions::LINEAR),
                 None => s.texture = Some(ctx.load_texture("video", frame.image, TextureOptions::LINEAR)),
             }
@@ -60,7 +66,13 @@ impl MyDeskApp {
             }
         }
         let rtt_ms = s.rtt.map(|r| r.as_secs_f32() * 1000.0);
-        let fps = if s.fps > 0.5 { s.fps.round() } else { s.stream.map_or(0.0, |x| x.2 as f32) };
+        let fps = if files_only {
+            0.0
+        } else if s.fps > 0.5 {
+            s.fps.round()
+        } else {
+            s.stream.map_or(0.0, |x| x.2 as f32)
+        };
         let readout = if stalled {
             let secs = s.last_frame.1.map_or(0, |t| t.elapsed().as_secs());
             format!("no video for {secs} s")
@@ -68,12 +80,21 @@ impl MyDeskApp {
             match rtt_ms {
                 Some(ms) => {
                     let ms = if ms < 1.0 { "<1 ms".to_string() } else { format!("{ms:.0} ms") };
-                    format!("{ms} · {fps:.0} fps · local network")
+                    if files_only {
+                        format!("{ms} · files only · local network")
+                    } else {
+                        format!("{ms} · {fps:.0} fps · local network")
+                    }
                 }
                 None => "connecting…".to_string(),
             }
         };
         let state = if stalled { LinkState::Stall } else { LinkState::Live { rtt_ms, fps } };
+        let title = match role {
+            Role::Control => format!("Controlling {}", s.peer.name),
+            Role::ViewOnly => format!("Viewing {}", s.peer.name),
+            Role::FilesOnly => format!("Files with {}", s.peer.name),
+        };
         let peer = s.peer.clone();
         let peer_av = Self::peer_avatar(&peer, Presence::Online);
 
@@ -97,26 +118,29 @@ impl MyDeskApp {
                 if Btn::new(widgets::Kind::Danger, "Stop").icon(Icon::StopSquare).show(&mut right, t).on_hover_text("End the session").clicked() {
                     stop = true;
                 }
-                let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                let fk = if fullscreen { widgets::Kind::Toggled } else { widgets::Kind::Secondary };
-                let fs_label = if t.shape.lip > 0.0 { "Full screen" } else { "" };
-                if Btn::new(fk, fs_label).icon(Icon::Fullscreen).show(&mut right, t).on_hover_text("Full screen").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-                }
-                let files_kind = if self.files_open { widgets::Kind::Toggled } else { widgets::Kind::Secondary };
-                if Btn::new(files_kind, "Files").icon(Icon::Folder).show(&mut right, t).clicked() {
-                    toggle_files = true;
-                }
-                let qbtn = Btn::new(widgets::Kind::Secondary, s.quality.label()).trailing(Icon::ChevronDown).show(&mut right, t).on_hover_text("Stream quality preset");
-                egui::Popup::menu(&qbtn).show(|ui| {
-                    ui.set_min_width(200.0);
-                    for q in [Quality::BestQuality, Quality::Balanced, Quality::BestPerformance] {
-                        let f = if q == s.quality { t.ty.ui.sized(13.0) } else { t.ty.ui.sized(13.0).weight(500) };
-                        if ui.selectable_label(q == s.quality, f.rich(q.label(), t.ink)).clicked() {
-                            quality = Some(q);
-                        }
+                // Full screen, Files and the quality preset are about the video.
+                if !files_only {
+                    let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    let fk = if fullscreen { widgets::Kind::Toggled } else { widgets::Kind::Secondary };
+                    let fs_label = if t.shape.lip > 0.0 { "Full screen" } else { "" };
+                    if Btn::new(fk, fs_label).icon(Icon::Fullscreen).show(&mut right, t).on_hover_text("Full screen").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
                     }
-                });
+                    let files_kind = if self.files_open { widgets::Kind::Toggled } else { widgets::Kind::Secondary };
+                    if Btn::new(files_kind, "Files").icon(Icon::Folder).show(&mut right, t).clicked() {
+                        toggle_files = true;
+                    }
+                    let qbtn = Btn::new(widgets::Kind::Secondary, s.quality.label()).trailing(Icon::ChevronDown).show(&mut right, t).on_hover_text("Stream quality preset");
+                    egui::Popup::menu(&qbtn).show(|ui| {
+                        ui.set_min_width(200.0);
+                        for q in [Quality::BestQuality, Quality::Balanced, Quality::BestPerformance] {
+                            let f = if q == s.quality { t.ty.ui.sized(13.0) } else { t.ty.ui.sized(13.0).weight(500) };
+                            if ui.selectable_label(q == s.quality, f.rich(q.label(), t.ink)).clicked() {
+                                quality = Some(q);
+                            }
+                        }
+                    });
+                }
                 let right_edge = right.min_rect().left() - 20.0;
 
                 let left_rect = Rect::from_min_max(rect.min, pos2(right_edge, rect.max.y));
@@ -129,9 +153,9 @@ impl MyDeskApp {
                 }
                 let link = Link::new(state, Some(me.color), Some(peer_av.color), t.sunk).reduce_motion(reduce).label(&readout);
                 if t.readout_in_link {
-                    identity_bar(&mut left, t, &me, &my_name, &peer_av, &peer.name, &link, stalled);
+                    identity_bar(&mut left, t, &me, &my_name, &peer_av, &peer.name, &link, stalled, role);
                 } else {
-                    compact_link(&mut left, t, &me, &peer_av, &peer.name, &link, stalled);
+                    compact_link(&mut left, t, &me, &peer_av, &title, &link, stalled);
                 }
             });
         if let Some(q) = quality {
@@ -140,6 +164,22 @@ impl MyDeskApp {
         }
         if toggle_files {
             self.files_open = !self.files_open;
+        }
+
+        // ------------------------------------------------ files only: no stage
+        if files_only {
+            let mut action = None;
+            let center = Frame::NONE.fill(t.bg).inner_margin(Margin { left: 24, right: 24, top: 8, bottom: 24 });
+            egui::CentralPanel::default().frame(center).show(ui, |ui| {
+                action = files_stage(ui, t, &peer.name, peer_av, me, rtt_ms, &self.transfers, &self.settings, reduce);
+            });
+            if let Some((xfer, a)) = action {
+                self.backend.send(Cmd::FileControl(xfer, a));
+            }
+            if stop {
+                self.backend.send(Cmd::Stop);
+            }
+            return;
         }
 
         // ------------------------------------------------------- files panel
@@ -193,8 +233,14 @@ impl MyDeskApp {
                 StageFrame::Bezel => (40.0, 6.0),
                 StageFrame::Block => (48.0, 6.0),
             };
-            let bar_w = btn + 2.0 * bar_pad;
-            let gap = if t.stage_frame == StageFrame::Ring { 40.0 } else { 28.0 };
+            // View only: no nav bar, and no input from this PC.
+            let control = role.allows_input();
+            let bar_w = if control { btn + 2.0 * bar_pad } else { 0.0 };
+            let gap = match (control, t.stage_frame) {
+                (false, _) => 0.0,
+                (true, StageFrame::Ring) => 40.0,
+                (true, _) => 28.0,
+            };
             let bezel = match t.stage_frame {
                 StageFrame::Ring => 2.0,
                 StageFrame::Bezel => 5.0,
@@ -220,7 +266,8 @@ impl MyDeskApp {
                 StageFrame::Block => (video.width() * 0.117).clamp(10.0, 34.0),
                 _ => (video.width() * 0.1).clamp(10.0, 30.0),
             };
-            stage_frame_paint(ui, t, &slot, video, corner, &peer.name, &my_name, me.color, reduce);
+            let verb = if role.allows_input() { "is controlling" } else { "is viewing" };
+            stage_frame_paint(ui, t, &slot, video, corner, &peer.name, &my_name, me.color, verb);
 
             let resp = ui.interact(video, ui.scope_id().with("video"), Sense::click_and_drag());
             match &s.texture {
@@ -245,17 +292,24 @@ impl MyDeskApp {
             let bar_h = 4.0 * btn + 3.0 * 4.0 + 2.0 * bar_pad;
             let bar = Rect::from_min_size(pos2(x0, video.center().y - bar_h / 2.0), vec2(bar_w, bar_h));
             let bar_r = if t.stage_frame == StageFrame::Block { 20 } else { 14 };
-            if t.shape.lip > 0.0 {
+            if control && t.shape.lip > 0.0 {
                 ui.painter().rect_filled(bar.translate(vec2(0.0, 4.0)), CornerRadius::same(bar_r), t.rule_strong);
             }
-            ui.painter().rect(bar, CornerRadius::same(bar_r), t.stage_bar, Stroke::new(if t.stage_bar_border == Color32::TRANSPARENT { 0.0 } else { 1.0 }, t.stage_bar_border), StrokeKind::Inside);
+            if control {
+                ui.painter().rect(bar, CornerRadius::same(bar_r), t.stage_bar, Stroke::new(if t.stage_bar_border == Color32::TRANSPARENT { 0.0 } else { 1.0 }, t.stage_bar_border), StrokeKind::Inside);
+            }
             let mut y = bar.top() + bar_pad;
-            for (icon, tip, action) in [
-                (Icon::ChevronLeft, "Back", Some(SystemAction::Back)),
-                (Icon::Circle, "Home", Some(SystemAction::Home)),
-                (Icon::Square, "Recent apps", Some(SystemAction::Recents)),
-                (Icon::Keyboard, "Type on the phone", None),
-            ] {
+            let nav: &[(Icon, &str, Option<SystemAction>)] = if control {
+                &[
+                    (Icon::ChevronLeft, "Back", Some(SystemAction::Back)),
+                    (Icon::Circle, "Home", Some(SystemAction::Home)),
+                    (Icon::Square, "Recent apps", Some(SystemAction::Recents)),
+                    (Icon::Keyboard, "Type on the phone", None),
+                ]
+            } else {
+                &[]
+            };
+            for &(icon, tip, action) in nav {
                 let r = Rect::from_min_size(pos2(bar.left() + bar_pad, y), Vec2::splat(btn));
                 let on = action.is_none() && s.keyboard_capture;
                 if stage_button(ui, t, r, icon, tip, on).clicked() {
@@ -267,14 +321,16 @@ impl MyDeskApp {
                 y += btn + 4.0;
             }
 
-            if resp.hovered() || s.dragging {
-                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            if control {
+                if resp.hovered() || s.dragging {
+                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
+                if resp.clicked() || resp.drag_started() {
+                    resp.request_focus();
+                }
+                let keyboard = s.keyboard_capture || resp.has_focus() || resp.hovered();
+                collect_input(ui, s, video, keyboard, &mut inputs);
             }
-            if resp.clicked() || resp.drag_started() {
-                resp.request_focus();
-            }
-            let keyboard = s.keyboard_capture || resp.has_focus() || resp.hovered();
-            collect_input(ui, s, video, keyboard, &mut inputs);
             let mut hovered: Vec<Option<PathBuf>> = ui.input(|i| i.raw.hovered_files.iter().map(|f| f.path.clone()).collect());
             if hovered.is_empty() && preview_drop() {
                 hovered = vec![None, None];
@@ -302,13 +358,13 @@ fn preview_drop() -> bool {
     FLAG.as_ref().is_some_and(|p| p.exists())
 }
 
-/// A and C: `[PC]──link──[phone]  Controlling Galaxy S24 / ● 7 ms · 60 fps`.
-fn compact_link(ui: &mut egui::Ui, t: &Theme, me: &Avatar, peer: &Avatar, peer_name: &str, link: &Link<'_>, stalled: bool) {
+/// A and C: `[PC]──link──[phone]  Controlling Galaxy S24 / ● 7 ms · 60 fps`
+/// (`title` also reads "Viewing …" or "Files with …").
+fn compact_link(ui: &mut egui::Ui, t: &Theme, me: &Avatar, peer: &Avatar, title: &str, link: &Link<'_>, stalled: bool) {
     let pill = t.header_fill.is_none();
     let av = 34.0 + if pill { 2.0 } else { 0.0 };
     let lw = t.session_link_w;
-    let title = format!("Controlling {peer_name}");
-    let natural = t.ty.row.sized(15.0).galley(ui.ctx(), &title, t.ink, None).size().x.max(t.ty.mono_small.galley(ui.ctx(), link.label.unwrap_or(""), t.ink, None).size().x + 14.0);
+    let natural = t.ty.row.sized(15.0).galley(ui.ctx(), title, t.ink, None).size().x.max(t.ty.mono_small.galley(ui.ctx(), link.label.unwrap_or(""), t.ink, None).size().x + 14.0);
     let title_w = natural.min(ui.available_width() - (2.0 * av + lw + 40.0)).max(120.0);
     let w = 2.0 * av + lw + 14.0 + title_w + if pill { 26.0 } else { 0.0 };
     let h = if pill { 52.0 } else { 40.0 };
@@ -334,7 +390,7 @@ fn compact_link(ui: &mut egui::Ui, t: &Theme, me: &Avatar, peer: &Avatar, peer_n
     quiet.label = None;
     sig::link(p, lr_draw, t, &quiet);
     let tx = b.right() + 14.0;
-    let g1 = t.ty.row.sized(15.0).galley_trunc(ui.ctx(), &title, t.ink, title_w);
+    let g1 = t.ty.row.sized(15.0).galley_trunc(ui.ctx(), title, t.ink, title_w);
     let readout = link.label.unwrap_or("");
     let rc = if stalled { t.caution_text } else if pill { t.online_text } else { t.ink2 };
     let g2 = t.ty.mono_small.galley_trunc(ui.ctx(), readout, rc, title_w - 14.0);
@@ -348,9 +404,10 @@ fn compact_link(ui: &mut egui::Ui, t: &Theme, me: &Avatar, peer: &Avatar, peer_n
 }
 
 /// B: the split identity bar: this PC, the live channel with meter and
-/// readout, then the phone with "You're in control".
+/// readout, then the phone with "You're in control" (or "View only",
+/// "Files only").
 #[allow(clippy::too_many_arguments)]
-fn identity_bar(ui: &mut egui::Ui, t: &Theme, me: &Avatar, my_name: &str, peer: &Avatar, peer_name: &str, link: &Link<'_>, stalled: bool) {
+fn identity_bar(ui: &mut egui::Ui, t: &Theme, me: &Avatar, my_name: &str, peer: &Avatar, peer_name: &str, link: &Link<'_>, stalled: bool, role: Role) {
     let w = ui.available_width();
     let h = 50.0;
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -372,7 +429,12 @@ fn identity_bar(ui: &mut egui::Ui, t: &Theme, me: &Avatar, my_name: &str, peer: 
     p.galley(pos2(lx, top), ln, t.ink);
     p.galley(pos2(lx, top + ln_h + 1.0), ls, t.ink2);
     let rn = t.ty.row.galley_trunc(ui.ctx(), peer_name, t.ink, name_w);
-    let (status, sc) = if stalled { ("Waiting for video", t.caution_text) } else { ("You're in control", t.accent) };
+    let (status, sc) = match role {
+        _ if stalled => ("Waiting for video", t.caution_text),
+        Role::Control => ("You're in control", t.accent),
+        Role::ViewOnly => ("View only", t.ink2),
+        Role::FilesOnly => ("Files only", t.ink2),
+    };
     let rs = t.ty.small.galley(ui.ctx(), status, sc, None);
     let rx = b.left() - 10.0;
     let rn_w = rn.size().x;
@@ -381,7 +443,7 @@ fn identity_bar(ui: &mut egui::Ui, t: &Theme, me: &Avatar, my_name: &str, peer: 
     let sy = top + ln_h + 1.0;
     p.galley(pos2(rx - rs_w, sy), rs, sc);
     let dot = pos2(rx - rs_w - 8.0, sy + 7.0);
-    if !stalled && t.glow != Color32::TRANSPARENT {
+    if !stalled && role == Role::Control && t.glow != Color32::TRANSPARENT {
         p.circle_filled(dot, 6.0, alpha(t.accent, 0.12));
     }
     p.circle_filled(dot, 3.0, sc);
@@ -395,7 +457,7 @@ fn identity_bar(ui: &mut egui::Ui, t: &Theme, me: &Avatar, my_name: &str, peer: 
 
 /// The frame around the streamed phone, in the device's colour.
 #[allow(clippy::too_many_arguments)]
-fn stage_frame_paint(ui: &egui::Ui, t: &Theme, s: &Slot, video: Rect, corner: f32, peer: &str, me_name: &str, me_color: u8, _reduce: bool) {
+fn stage_frame_paint(ui: &egui::Ui, t: &Theme, s: &Slot, video: Rect, corner: f32, peer: &str, me_name: &str, me_color: u8, verb: &str) {
     let p = ui.painter();
     let cr = |extra: f32| CornerRadius::same((corner + extra).round() as u8);
     match t.stage_frame {
@@ -431,7 +493,7 @@ fn stage_frame_paint(ui: &egui::Ui, t: &Theme, s: &Slot, video: Rect, corner: f3
             let me_s = t.slot(me_color);
             let face = t.ty.ui.sized(13.0).weight(600);
             let g1 = face.galley(ui.ctx(), me_name, t.stage_ink, None);
-            let g2 = face.galley(ui.ctx(), "is controlling", mix(t.stage_ink, t.stage, 0.35), None);
+            let g2 = face.galley(ui.ctx(), verb, mix(t.stage_ink, t.stage, 0.35), None);
             let g3 = face.galley(ui.ctx(), peer, t.stage_ink, None);
             let w = 12.0 + 10.0 + g1.size().x + 10.0 + 54.0 + 10.0 + g2.size().x + 10.0 + 12.0 + 10.0 + g3.size().x + 28.0;
             let pill = Rect::from_center_size(pos2(stage.center().x, stage.bottom() - 38.0), vec2(w, 36.0));
@@ -600,6 +662,97 @@ fn files_panel(
     p.galley(inner.min + vec2(32.0, 0.0), g, t.ink);
     let g = t.ty.small.galley(ui.ctx(), "Grab a file on one screen, open your hand at the other to drop it.", t.ink2, Some(inner.width() - 32.0));
     p.galley(inner.min + vec2(32.0, h + 2.0), g, t.ink2);
+    action
+}
+
+/// A files-only session (the phone isn't sharing its screen): no video area,
+/// but a calm, centred files view: this PC linked to the phone, a drop zone
+/// (it lights up while files hover over the window) and this session's
+/// transfers. Returns a Pause / Resume / Cancel click on a transfer.
+#[allow(clippy::too_many_arguments)]
+fn files_stage(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    peer: &str,
+    peer_av: Avatar,
+    me: Avatar,
+    rtt_ms: Option<f32>,
+    transfers: &[Transfer],
+    settings: &Settings,
+    reduce: bool,
+) -> Option<(XferId, FileAction)> {
+    let mut action = None;
+    let ctx = ui.ctx().clone();
+    let full = ui.max_rect();
+    let w = full.width().min(640.0);
+    let col = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.top()), vec2(w, full.height()));
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(col).layout(Layout::top_down(Align::Center)));
+    ui.spacing_mut().item_spacing.y = 6.0;
+    ui.add_space(28.0);
+
+    // [this PC] ── live link ── [phone]
+    let av = 56.0;
+    let (row, _) = ui.allocate_exact_size(vec2(w, av), Sense::hover());
+    let a = Rect::from_center_size(pos2(row.center().x - 120.0, row.center().y), Vec2::splat(av));
+    let b = Rect::from_center_size(pos2(row.center().x + 120.0, row.center().y), Vec2::splat(av));
+    let p = ui.painter();
+    sig::avatar(p, a, t, &me);
+    sig::avatar(p, b, t, &peer_av);
+    let lr = Rect::from_x_y_ranges((a.right() + 10.0)..=(b.left() - 10.0), (row.center().y - 6.0)..=(row.center().y + 6.0));
+    sig::link(p, lr, t, &Link::new(LinkState::Live { rtt_ms, fps: 0.0 }, Some(me.color), Some(peer_av.color), t.bg).reduce_motion(reduce));
+    ui.add_space(14.0);
+    ui.label(t.ty.heading.rich(&format!("Files with {peer}"), t.ink));
+    ui.add(egui::Label::new(t.ty.caption.rich(&format!("{peer} isn't sharing its screen. Files still go both ways."), t.ink2)).wrap());
+    ui.add_space(18.0);
+
+    // Drop zone. Files dropped anywhere in the window are sent (handle_drops).
+    let mut hovered = ui.input(|i| i.raw.hovered_files.len());
+    if hovered == 0 && preview_drop() {
+        hovered = 2;
+    }
+    let k = ctx.animate_bool_with_time(ui.scope_id().with("files-drop"), hovered > 0, 0.12);
+    let (zone, _) = ui.allocate_exact_size(vec2(w, 148.0), Sense::hover());
+    let p = ui.painter();
+    let r = t.shape.row_r as f32;
+    p.rect_filled(zone, CornerRadius::same(t.shape.row_r), mix(t.sunk, t.accent_tint, k));
+    widgets::dashed_rounded_rect(p, zone.shrink(1.0), r, Stroke::new(if k > 0.0 { 2.0 } else { 1.5 }, mix(t.rule_strong, t.drop_outline, k)), 8.0, 5.0);
+    let tile = Rect::from_center_size(pos2(zone.center().x, zone.top() + 44.0), Vec2::splat(44.0));
+    p.rect_filled(tile, CornerRadius::same(12), if k > 0.0 { t.surface } else { t.accent_tint });
+    icons::paint(p, Icon::Download, tile.shrink(11.0), t.accent);
+    let title = if hovered > 0 { format!("Drop to send to {peer}") } else { format!("Drop files here to send them to {peer}") };
+    // Centred galleys are laid out around x = 0: paint them at the centre line.
+    let g = t.ty.row.sized(15.0).galley_centered(&ctx, &title, t.ink, w - 40.0);
+    let gy = tile.bottom() + 12.0;
+    let gh = g.size().y;
+    p.galley(pos2(zone.center().x, gy), g, t.ink);
+    let dl = settings.effective_download_dir();
+    let sub = format!("Files from {peer} are saved to {}.", short_dir(&dl));
+    let g2 = t.ty.small.galley_centered(&ctx, &sub, t.ink2, w - 40.0);
+    p.galley(pos2(zone.center().x, gy + gh + 4.0), g2, t.ink2);
+    ui.add_space(22.0);
+
+    // This session's transfers, newest first.
+    let mut list = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(pos2(col.left(), ui.cursor().top()), col.max)).layout(Layout::top_down(Align::Min)));
+    list.label(t.ty.label.rich("Transfers", t.ink3));
+    list.add_space(6.0);
+    let footer = 40.0;
+    egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((list.available_height() - footer).max(80.0)).show(&mut list, |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        if transfers.is_empty() {
+            ui.label(t.ty.caption.rich("Nothing yet.", t.ink2));
+        }
+        for tr in transfers.iter().rev() {
+            action = transfer_row(ui, t, tr, peer, peer_av, me, reduce).or(action);
+        }
+    });
+    if transfers.iter().any(Transfer::running) {
+        // Speed, time left and the stall timer move without new events.
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+    // Only the phone can share its screen again (it needs its own consent).
+    let hint = format!("To see {peer}'s screen again, tap Share screen in MyDesk on {peer}.");
+    let g = t.ty.small.galley_centered(&ctx, &hint, t.ink3, w);
+    ui.painter().galley(pos2(col.center().x, col.bottom() - g.size().y - 4.0), g, t.ink3);
     action
 }
 

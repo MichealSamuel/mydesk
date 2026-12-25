@@ -27,6 +27,10 @@
 //!   `transport::{Cancelled, cancelled, is_cancelled}`. The old calls keep
 //!   working; their `progress(0)` now marks the start of the data (after the
 //!   accept and the file's turn), not the accept itself.
+//! - Share modes (`docs/SESSION_MODES.md`, PROTO_VERSION 4): `Role::FilesOnly`
+//!   (appended), `Role::shares_screen` / `allows_input`,
+//!   `Session::peer_knows_share_modes`. A host re-sends `SessionDecision`
+//!   mid-session when it stops control or stops / restarts its screen.
 //!
 //! Behaviour notes for app authors: see `core/README.md` (receiving `Bye`
 //! closes the session; dropping the last `Session` clone closes the

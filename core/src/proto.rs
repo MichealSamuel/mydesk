@@ -6,7 +6,10 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// 3: `Control::FileControl` (pause, resume, cancel a file transfer). Older
 /// peers can't decode it, so it is only sent to peers announcing 3 or more.
-pub const PROTO_VERSION: u32 = 3;
+/// 4: `Role::FilesOnly` (a session without the screen) and `SessionDecision`
+/// re-sent mid-session whenever the host changes what it shares. Only sent
+/// to peers announcing 4 or more (`Session::peer_knows_share_modes`).
+pub const PROTO_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Platform {
@@ -28,6 +31,21 @@ pub enum Codec {
 pub enum Role {
     ViewOnly,
     Control,
+    /// Files only: no screen video and no input (protocol 4). Appended last
+    /// so the indexes above stay the same on the wire.
+    FilesOnly,
+}
+
+impl Role {
+    /// The host streams its screen in this role.
+    pub fn shares_screen(self) -> bool {
+        !matches!(self, Role::FilesOnly)
+    }
+
+    /// The controller may send input in this role.
+    pub fn allows_input(self) -> bool {
+        matches!(self, Role::Control)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +85,10 @@ pub enum Control {
     PairResult { accepted: bool, reason: String },
     /// Controller (viewer) -> host (device being viewed).
     SessionRequest { role: Role },
-    /// Host -> controller after the on-device Accept prompt.
+    /// Host -> controller after the on-device Accept prompt. Sent again
+    /// during the session whenever the host changes what it shares (stops
+    /// control, stops or restarts its screen): `granted` is then the role
+    /// from now on. Screen video restarts with a new `StreamConfig`.
     SessionDecision { accepted: bool, granted: Option<Role>, reason: String },
     /// Host -> controller before the first frame and on any change.
     StreamConfig { codec: Codec, width: u32, height: u32, fps: u32, bitrate_kbps: u32, rotation: u32 },
@@ -224,5 +245,18 @@ mod tests {
         // Appended after Bye: older variants keep their wire index.
         assert_eq!(encode(&Control::Bye { reason: ByeReason::UserStop }).unwrap()[0], 13);
         assert_eq!(encode(&m).unwrap()[0], 14);
+    }
+
+    #[test]
+    fn files_only_role_is_appended() {
+        // ViewOnly and Control keep their wire indexes.
+        assert_eq!(encode(&Role::ViewOnly).unwrap(), [0]);
+        assert_eq!(encode(&Role::Control).unwrap(), [1]);
+        assert_eq!(encode(&Role::FilesOnly).unwrap(), [2]);
+        let m = Control::SessionDecision { accepted: true, granted: Some(Role::FilesOnly), reason: String::new() };
+        assert_eq!(decode::<Control>(&encode(&m).unwrap()).unwrap(), m);
+        assert!(!Role::FilesOnly.shares_screen() && !Role::FilesOnly.allows_input());
+        assert!(Role::ViewOnly.shares_screen() && !Role::ViewOnly.allows_input());
+        assert!(Role::Control.shares_screen() && Role::Control.allows_input());
     }
 }

@@ -16,6 +16,9 @@ sealed interface CoreEvent {
 
     data class SessionRequest(val role: String) : CoreEvent {
         val wantsControl: Boolean get() = role == "Control"
+
+        /** False when the PC asks for files only (no screen). */
+        val wantsScreen: Boolean get() = role != "FilesOnly"
     }
 
     data class Input(val input: RemoteInput) : CoreEvent

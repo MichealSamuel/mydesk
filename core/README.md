@@ -147,6 +147,16 @@ handshake.
   waiting for the turn (queued) and paused files have no time limit while
   the session lives; closing the session ends them at once. A dead peer is
   caught sooner by the idle timeout.
+- **Share modes** (`docs/SESSION_MODES.md`, protocol 4): the host's
+  `SessionDecision.granted` is `Control`, `ViewOnly` or `FilesOnly`
+  (appended to `Role`: no video, no input; files work as always). The host
+  sends `SessionDecision` again whenever it changes what it shares (stops
+  control, stops or restarts its screen); a restarted screen then sends a new
+  `StreamConfig` and starts with a keyframe, its frame sequence numbers
+  continuing, so the receiver delivers it at once (the core keeps no mode
+  state; a long pause between frames is fine). `FilesOnly` is only sent to
+  peers announcing protocol 4 (`Session::peer_knows_share_modes`); an older
+  controller gets `ViewOnly` and simply no video.
 - **Bye:** `close()` sends `Bye`, waits up to 0.5 s for the peer to close,
   then closes. When the peer receives `Bye`, `recv_control` returns it and the
   connection closes. Dropping the last `Session` clone also closes the

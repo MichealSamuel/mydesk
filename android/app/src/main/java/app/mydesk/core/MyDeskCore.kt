@@ -31,14 +31,26 @@ sealed interface Connection {
     data class Connecting(val label: String) : Connection
     data class Connected(val peer: Peer) : Connection
     /**
-     * Screen is being shared. [control]: the peer may send input; [files]:
-     * file offers are allowed. [sinceMs] is `SystemClock.elapsedRealtime()`.
+     * A session is running (docs/SESSION_MODES.md). [screen]: the screen is
+     * shared (false = files only: no video, no input); [control]: the peer
+     * may send input (only with [screen]); [files]: file offers are
+     * allowed. [sinceMs] is `SystemClock.elapsedRealtime()` at the Accept;
+     * it stays the same when the screen stops or starts again.
      */
-    data class Sharing(val peer: Peer, val control: Boolean, val files: Boolean, val sinceMs: Long) : Connection
+    data class Sharing(
+        val peer: Peer,
+        val control: Boolean,
+        val files: Boolean,
+        val sinceMs: Long,
+        val screen: Boolean = true,
+    ) : Connection
 }
 
-/** [pairedUnix]: when the requesting PC was paired (for "Paired today"). */
-data class PendingRequest(val peer: Peer, val wantsControl: Boolean, val pairedUnix: Long?)
+/**
+ * [pairedUnix]: when the requesting PC was paired (for "Paired today").
+ * [wantsScreen] is false when the PC asks for files only.
+ */
+data class PendingRequest(val peer: Peer, val wantsControl: Boolean, val pairedUnix: Long?, val wantsScreen: Boolean = true)
 
 /** One line of the "This session" list. */
 data class SessionItem(val name: String, val outgoing: Boolean, val size: Long)
@@ -256,6 +268,12 @@ object MyDeskCore {
     /** The session ([Connection.Sharing.sinceMs]) already told that control isn't running. */
     private var controlWarnedFor: Long? = null
 
+    /**
+     * Control was allowed at the Accept and not switched off since: a screen
+     * shared again after "Stop screen sharing" gets control back.
+     */
+    private var controlAllowed = false
+
     /** True while MainActivity is resumed (decides dialog vs notification). */
     @Volatile
     var uiVisible = false
@@ -390,7 +408,7 @@ object MyDeskCore {
 
     private fun showRequest(peer: Peer, e: CoreEvent.SessionRequest) {
         val paired = _trusted.value.firstOrNull { it.id == peer.id }?.addedUnix
-        _request.value = PendingRequest(peer, e.wantsControl, paired)
+        _request.value = PendingRequest(peer, e.wantsControl, paired, e.wantsScreen)
         if (!uiVisible) Notifications.showSessionRequest(app, peer.name, e.wantsControl)
     }
 
@@ -399,6 +417,7 @@ object MyDeskCore {
         val wasWaiting = _connection.value is Connection.Connected && _request.value == null
         _request.value = null
         earlyRequest = null
+        controlAllowed = false
         _fileOffers.value.forEach { Notifications.cancelFileOffer(app, it.id) }
         _fileOffers.value = emptyList()
         incomingMeter.reset()
@@ -761,29 +780,96 @@ object MyDeskCore {
     }
 
     /**
-     * Capture consent granted: tell the PC yes (with the permissions ticked on
-     * the Accept screen); the capture service then sends the stream.
+     * Allow on the Accept screen: tell the PC yes, with what was ticked.
+     * With [screen] this comes after Android's capture consent and the
+     * capture service then sends the stream; without it (files only) there
+     * is no consent and no capture at all. Control needs the screen.
      */
-    fun onCaptureGranted(allowControl: Boolean, allowFiles: Boolean): Connection.Sharing? {
+    fun acceptRequest(screen: Boolean, allowControl: Boolean, allowFiles: Boolean): Connection.Sharing? {
         val req = _request.value ?: return null
         _request.value = null
         Notifications.cancelSessionRequest(app)
-        val control = req.wantsControl && allowControl
-        if (handle != 0L) NativeBridge.sendDecision(handle, true, control)
-        val sharing = Connection.Sharing(req.peer, control, allowFiles, SystemClock.elapsedRealtime())
+        val control = screen && req.wantsControl && allowControl
+        controlAllowed = control
+        if (handle != 0L) NativeBridge.sendGrant(handle, screen, control)
+        val sharing = Connection.Sharing(req.peer, control, allowFiles, SystemClock.elapsedRealtime(), screen)
         _connection.value = sharing
         _sessionLog.value = emptyList()
         if (control) ControlService.instance?.setControlled(req.peer)
         return sharing
     }
 
+    /** Capture consent granted on the Accept path: [acceptRequest] with the screen. */
+    fun onCaptureGranted(allowControl: Boolean, allowFiles: Boolean): Connection.Sharing? =
+        acceptRequest(screen = true, allowControl = allowControl, allowFiles = allowFiles)
+
+    /**
+     * "Stop screen sharing": the screen and control stop, the session stays
+     * for files (files only) and the PC is told. Without files allowed
+     * nothing would be left, so the whole session ends instead.
+     */
+    fun stopScreenShare() {
+        val c = _connection.value as? Connection.Sharing ?: return
+        if (!c.screen) return
+        if (!c.files) return stopSession()
+        toFilesOnly(c)
+        ScreenCaptureService.instance?.stopScreenOnly()
+        say("Stopped sharing your screen. Files still work with ${c.peer.name}.")
+    }
+
+    /**
+     * "Share screen" in a files-only session, after Android's capture
+     * consent (only the app UI can ask for it): the screen comes back, with
+     * control if it was allowed at the Accept and not switched off since.
+     * Returns the session for the capture service, or null if there is no
+     * files-only session (any more).
+     */
+    fun resumeScreenShare(): Connection.Sharing? {
+        val c = _connection.value as? Connection.Sharing ?: return null
+        if (c.screen) return null
+        val control = controlAllowed
+        if (handle != 0L) NativeBridge.sendGrant(handle, true, control)
+        val next = c.copy(screen = true, control = control)
+        _connection.value = next
+        if (control) ControlService.instance?.setControlled(c.peer)
+        return next
+    }
+
+    /**
+     * Called by the capture service when the capture ended by itself (the
+     * status bar chip, the screen locking on Android 15+, another app's
+     * projection, an encoder failure). With files allowed the session goes
+     * on as files only (the PC is told); otherwise it ends with [reason].
+     */
+    fun onScreenCaptureLost(reason: Int) {
+        val c = _connection.value as? Connection.Sharing ?: return
+        if (!c.screen) return
+        if (!c.files) return stopSession(reason)
+        toFilesOnly(c)
+        say(
+            if (reason == StopReason.SCREEN_LOCKED) {
+                "Screen sharing stopped when the screen locked. Files still work with ${c.peer.name}."
+            } else {
+                "Screen sharing stopped. Files still work with ${c.peer.name}."
+            },
+        )
+    }
+
+    /** Files only from here on: no input, and the PC stops showing the screen. */
+    private fun toFilesOnly(c: Connection.Sharing) {
+        _connection.value = c.copy(screen = false, control = false)
+        ControlService.instance?.setControlled(null)
+        if (handle != 0L) NativeBridge.sendGrant(handle, false, false)
+    }
+
     /** "Switch to view only": stop injecting input and tell the PC. */
     fun switchToViewOnly() {
         val c = _connection.value as? Connection.Sharing ?: return
         if (!c.control) return
+        controlAllowed = false
         _connection.value = c.copy(control = false)
         ControlService.instance?.setControlled(null)
-        if (handle != 0L) NativeBridge.sendDecision(handle, true, false)
+        if (handle != 0L) NativeBridge.sendGrant(handle, true, false)
         ScreenCaptureService.instance?.updateNotification(c.peer.name, false)
         say("${c.peer.name} can now only view")
     }
@@ -810,18 +896,15 @@ object MyDeskCore {
         if (handle != 0L) NativeBridge.setDeviceName(handle, effective)
     }
 
-    /** Called by the capture service when capture ends for any reason. */
-    fun onCaptureStopped() {
-        val c = _connection.value
-        if (c is Connection.Sharing) _connection.value = Connection.Connected(c.peer)
-        ControlService.instance?.setControlled(null)
-    }
-
     /** "Stop" in the UI or notification: ends the whole session. */
     fun stopSession(reason: Int = StopReason.USER_STOP) {
         reconnect = null
         main.removeCallbacks(retryDial)
         ScreenCaptureService.instance?.stopFromCore()
+        // Nothing is shared from here on, even before Disconnected arrives.
+        val c = _connection.value
+        if (c is Connection.Sharing) _connection.value = Connection.Connected(c.peer)
+        ControlService.instance?.setControlled(null)
         if (handle != 0L) NativeBridge.stop(handle, reason)
     }
 

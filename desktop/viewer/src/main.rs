@@ -51,6 +51,10 @@ struct Cli {
     /// Headless: number of incoming files to wait for.
     #[arg(long, default_value_t = 0)]
     expect_files: usize,
+    /// Headless: also wait until the phone has changed what it shares
+    /// (screen stopped / restarted, control ended) this many times.
+    #[arg(long, default_value_t = 0)]
+    expect_mode_changes: usize,
     /// Headless: give up after this many seconds.
     #[arg(long, default_value_t = 60)]
     timeout: u64,
@@ -83,6 +87,7 @@ fn main() {
             send_files: cli.send_file,
             download_dir: cli.download_dir,
             expect_files: cli.expect_files,
+            expect_mode_changes: cli.expect_mode_changes,
             timeout: Duration::from_secs(cli.timeout),
             probe_input_ms: cli.probe_input_ms,
         }));

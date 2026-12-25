@@ -67,6 +67,11 @@ private data class LinkSample(val rttMs: Int?, val fps: Int?, val stalled: Boole
  * control" bar itself is the accessibility overlay; it is drawn here only
  * when the overlay can't be (the service is off). Home leaves the session
  * running, with [SessionBanner] on top of the Home screen.
+ *
+ * Share modes (docs/SESSION_MODES.md): while the screen is shared, "Stop
+ * screen sharing" keeps the session for files ([onStopScreen]); in a
+ * files-only session, "Share screen" ([onShareScreen]) asks Android for
+ * capture again.
  */
 @Composable
 fun SessionScreen(
@@ -80,6 +85,8 @@ fun SessionScreen(
     log: List<SessionItem>,
     onViewOnly: () -> Unit,
     onEnableControl: () -> Unit,
+    onStopScreen: () -> Unit,
+    onShareScreen: () -> Unit,
     onAcceptFile: (CoreEvent.FileOffer) -> Unit,
     onRejectFile: (CoreEvent.FileOffer) -> Unit,
     onFileControl: (Long, Int) -> Unit,
@@ -95,6 +102,12 @@ fun SessionScreen(
 
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var sample by remember { mutableStateOf(LinkSample(null, null, false)) }
+    // When the screen was last (re)started: no stall shown before its first frames.
+    var screenSince by remember(sharing.sinceMs) { mutableLongStateOf(sharing.sinceMs) }
+    LaunchedEffect(sharing.screen) {
+        if (sharing.screen) screenSince = SystemClock.elapsedRealtime()
+    }
+    val stalled = sharing.screen && sample.stalled && now - screenSince > 3000
     LaunchedEffect(sharing.sinceMs) {
         var lastFrames = MyDeskCore.framesSent()
         var quietSeconds = 0
@@ -132,17 +145,18 @@ fun SessionScreen(
 
             // Session card
             MdCard(Modifier.padding(top = 6.dp), spacing = 16.dp) {
-                val link = if (sample.stalled) {
-                    LinkState.Stall
-                } else {
-                    LinkState.Live(sample.rttMs, sample.fps, LinkEnd.Start, controlling = sharing.control)
+                val link = when {
+                    stalled -> LinkState.Stall
+                    // Files only: the link is up, but no frames to count.
+                    !sharing.screen -> LinkState.Live(sample.rttMs, null, LinkEnd.Start, controlling = false)
+                    else -> LinkState.Live(sample.rttMs, sample.fps, LinkEnd.Start, controlling = sharing.control)
                 }
                 LinkRenderer(link, start = myself, end = pc)
                 Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f)) {
                         SectionLabel("Connected")
                         Text(
-                            "Sharing with ${peer.name}",
+                            if (sharing.screen) "Sharing with ${peer.name}" else "Files with ${peer.name}",
                             style = t.type.bodyStrong,
                             color = t.ink,
                             maxLines = 2,
@@ -153,9 +167,9 @@ fun SessionScreen(
                     Text(formatDuration(now - sharing.sinceMs), style = t.type.timer, color = t.ink)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Chip("See screen")
+                    if (sharing.screen) Chip("See screen") else Chip("Files only")
                     if (sharing.control) Chip("Control")
-                    if (sharing.files) Chip("Files")
+                    if (sharing.files && sharing.screen) Chip("Files")
                 }
                 if (sharing.control && !controlServiceOn) {
                     CautionNote("Control is allowed, but \"MyDesk control\" isn't running in Accessibility settings, so taps from ${peer.name} won't work yet.")
@@ -163,6 +177,18 @@ fun SessionScreen(
                 }
                 if (sharing.control) {
                     MdButton("Switch to view only", onViewOnly, kind = ButtonKind.Secondary, height = 48.dp, icon = MdIcons.Eye, iconSize = 18.dp)
+                }
+                if (sharing.screen && sharing.files) {
+                    // Keeps the session for files (without files allowed, Stop sharing ends it).
+                    MdButton("Stop screen sharing", onStopScreen, kind = ButtonKind.Secondary, height = 48.dp, icon = MdIcons.Monitor, iconSize = 18.dp)
+                }
+                if (!sharing.screen) {
+                    Text(
+                        "Your screen isn't shared. ${peer.name} can only send and receive files.",
+                        style = t.type.small,
+                        color = t.ink2,
+                    )
+                    MdButton("Share screen", onShareScreen, kind = ButtonKind.Tonal, height = 48.dp, icon = MdIcons.Monitor, iconSize = 18.dp)
                 }
             }
 
@@ -200,7 +226,7 @@ fun SessionScreen(
 
             Spacer(Modifier.weight(1f).defaultMinSize(minHeight = 8.dp))
             MdButton(
-                "Stop sharing",
+                if (sharing.screen) "Stop sharing" else "End session",
                 onStop,
                 kind = ButtonKind.Stop,
                 leading = { Box(Modifier.size(12.dp).clip(RoundedCornerShape(3.dp)).background(t.onStop)) },
@@ -537,7 +563,11 @@ fun SessionBanner(
 ) {
     val t = MyDeskTheme.tokens
     val shape = RoundedCornerShape(t.shapes.row)
-    val what = if (sharing.control) "in control" else "viewing"
+    val what = when {
+        !sharing.screen -> "files only"
+        sharing.control -> "in control"
+        else -> "viewing"
+    }
     val lead = incoming.prominent()
     val detail = when {
         lead == null -> ""

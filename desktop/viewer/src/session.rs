@@ -1,6 +1,9 @@
 //! Controller-side session driver, shared by the GUI and `--headless`.
 //!
 //! [`request_control`] performs the SessionRequest / SessionDecision exchange.
+//! The granted [`Role`] can change during the session (the phone stops
+//! control, or stops or restarts its screen: `docs/SESSION_MODES.md`); it
+//! is reported as [`SessionEvent::Mode`].
 //! [`ActiveSession::start`] then runs the session's background tasks: frame
 //! receive into the decoder, control messages, ~200 ms receiver reports (and a
 //! once-a-second video stats line in the log), keyframe requests, input
@@ -9,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,6 +66,10 @@ impl FileFailure {
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     StreamConfig { width: u32, height: u32, fps: u32 },
+    /// The phone changed what it shares: `FilesOnly` (screen stopped, no
+    /// input), `ViewOnly` or `Control`. A restarted screen sends a new
+    /// `StreamConfig` and a keyframe after this.
+    Mode(Role),
     Rtt(Duration),
     FileOffer { id: u64, name: String, size: u64 },
     /// A transfer was registered. Outgoing ones then wait for the peer to
@@ -93,18 +100,19 @@ pub fn describe_bye(reason: &ByeReason) -> String {
 }
 
 /// Ask the host for control and wait for its on-device decision.
-/// Returns control messages that arrived early (e.g. `StreamConfig`) so the
-/// session loop can replay them. `Err` carries a user-facing reason.
-pub async fn request_control(session: &Session) -> anyhow::Result<Vec<Control>> {
+/// Returns the granted role and control messages that arrived early (e.g.
+/// `StreamConfig`) so the session loop can replay them. `Err` carries a
+/// user-facing reason.
+pub async fn request_control(session: &Session) -> anyhow::Result<(Role, Vec<Control>)> {
     session.send_control(&Control::SessionRequest { role: Role::Control }).await?;
     let mut early = Vec::new();
     loop {
         match session.recv_control().await? {
             Control::SessionDecision { accepted: true, granted, .. } => {
-                if granted == Some(Role::ViewOnly) {
-                    tracing::info!("host granted view-only");
-                }
-                return Ok(early);
+                // Phones before protocol 4 always granted a role; none means control.
+                let role = granted.unwrap_or(Role::Control);
+                tracing::info!("host granted {role:?}");
+                return Ok((role, early));
             }
             Control::SessionDecision { accepted: false, reason, .. } => {
                 anyhow::bail!(if reason.is_empty() { "The request was declined".to_string() } else { reason })
@@ -127,10 +135,29 @@ pub struct ActiveSession {
     pub inputs_sent: Arc<AtomicU64>,
 }
 
+/// [`Role`] in an atomic, shared by the control and input tasks: input goes
+/// out only while the granted role allows it.
+fn role_code(r: Role) -> u8 {
+    match r {
+        Role::ViewOnly => 0,
+        Role::Control => 1,
+        Role::FilesOnly => 2,
+    }
+}
+
+fn role_of(code: u8) -> Role {
+    match code {
+        1 => Role::Control,
+        2 => Role::FilesOnly,
+        _ => Role::ViewOnly,
+    }
+}
+
 impl ActiveSession {
     /// Must be called inside a tokio runtime.
     pub fn start(
         session: Session,
+        role: Role,
         early: Vec<Control>,
         make_images: bool,
         on_frame: Box<dyn Fn() + Send + Sync>,
@@ -146,6 +173,7 @@ impl ActiveSession {
             })
         };
 
+        let role = Arc::new(AtomicU8::new(role_code(role)));
         let (kf_tx, mut kf_rx) = mpsc::unbounded_channel::<()>();
         let video = VideoDecoder::spawn(
             make_images,
@@ -178,13 +206,20 @@ impl ActiveSession {
         // Control messages.
         let offers: Arc<Mutex<HashMap<u64, IncomingFile>>> = Arc::default();
         {
-            let (s, sink, end, offers) = (session.clone(), sink.clone(), end.clone(), offers.clone());
+            let (s, sink, end, offers, role) = (session.clone(), sink.clone(), end.clone(), offers.clone(), role.clone());
             tasks.push(
                 tokio::spawn(async move {
                     let handle = |msg: Control| -> bool {
                         match msg {
                             Control::StreamConfig { width, height, fps, .. } => {
                                 sink(SessionEvent::StreamConfig { width, height, fps });
+                            }
+                            // The phone changed what it shares (mid-session decision).
+                            Control::SessionDecision { accepted: true, granted: Some(r), .. } => {
+                                if role.swap(role_code(r), Ordering::SeqCst) != role_code(r) {
+                                    tracing::info!("host now grants {r:?}");
+                                    sink(SessionEvent::Mode(r));
+                                }
                             }
                             // Transfers report their own pauses and cancels;
                             // an offer still waiting for an answer has no task.
@@ -226,14 +261,19 @@ impl ActiveSession {
         }
 
         // Receiver reports + RTT, every ~200 ms; a stats log line every second.
+        // Files only has no video to report on, only the RTT.
         {
-            let (s, sink, stats) = (session.clone(), sink.clone(), video.stats.clone());
+            let (s, sink, stats, role) = (session.clone(), sink.clone(), video.stats.clone(), role.clone());
             tasks.push(
                 tokio::spawn(async move {
                     let mut tick = tokio::time::interval(REPORT_INTERVAL);
                     let mut log = StatsLog::default();
                     loop {
                         tick.tick().await;
+                        if !role_of(role.load(Ordering::SeqCst)).shares_screen() {
+                            sink(SessionEvent::Rtt(s.rtt()));
+                            continue;
+                        }
                         log.tick(&s, &stats);
                         let report = Control::ReceiverReport {
                             last_seq: stats.last_seq.load(Ordering::Relaxed),
@@ -270,15 +310,18 @@ impl ActiveSession {
             );
         }
 
-        // Input.
+        // Input, only while the phone grants control (it ignores it otherwise).
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Input>();
         let inputs_sent = Arc::new(AtomicU64::new(0));
         {
-            let (s, n) = (session.clone(), inputs_sent.clone());
+            let (s, n, role) = (session.clone(), inputs_sent.clone(), role.clone());
             tasks.push(
                 tokio::spawn(async move {
                     let mut warned = false;
                     while let Some(ev) = input_rx.recv().await {
+                        if !role_of(role.load(Ordering::SeqCst)).allows_input() {
+                            continue;
+                        }
                         match s.send_input(&ev) {
                             Ok(()) => {
                                 n.fetch_add(1, Ordering::Relaxed);
@@ -472,6 +515,18 @@ fn status_reporter(xfer: XferId, total: u64, sink: Sink) -> impl Fn(FileUpdate) 
         if u.bytes >= total || due {
             last.1 = now;
             sink(SessionEvent::FileProgress { xfer, done: u.bytes, total });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_codes_round_trip() {
+        for r in [Role::ViewOnly, Role::Control, Role::FilesOnly] {
+            assert_eq!(role_of(role_code(r)), r);
         }
     }
 }

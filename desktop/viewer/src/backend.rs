@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use eframe::egui;
 use mydesk_core::pairing::{self, PairingOffer};
-use mydesk_core::proto::{ByeReason, Control, FileAction, Hello, Input, Platform, COLOR_SLOTS};
+use mydesk_core::proto::{ByeReason, Control, FileAction, Hello, Input, Platform, Role, COLOR_SLOTS};
 use mydesk_core::{dial, DeviceId, Dial, Identity, Listener, ListenerConfig, Session, SharedTrust, TrustStore, DEFAULT_PORT};
 use tokio::sync::mpsc;
 
@@ -141,7 +141,9 @@ pub enum UiEvent {
     Connecting { peer: PeerInfo },
     /// A device connected and authenticated; waiting for its SessionDecision.
     WaitingAccept { peer: PeerInfo },
-    SessionStarted { peer: PeerInfo, video: VideoDecoder },
+    /// `role`: what the phone shares (files only, view only, control); it
+    /// can change later (`SessionEvent::Mode`).
+    SessionStarted { peer: PeerInfo, video: VideoDecoder, role: Role },
     SessionDenied { peer: String, reason: String },
     /// Connecting / waiting was cancelled or failed before a session started.
     BackHome,
@@ -229,7 +231,7 @@ impl Backend {
 enum Internal {
     Incoming(Session),
     DialFailed { peer: String, error: String },
-    Decision { gen: u64, session: Session, result: Result<Vec<Control>, String> },
+    Decision { gen: u64, session: Session, result: Result<(Role, Vec<Control>), String> },
     /// An event from the active session started under generation `gen`.
     Session { gen: u64, ev: SessionEvent },
 }
@@ -542,12 +544,13 @@ impl Manager {
                 self.pending = None;
                 let peer = PeerInfo::from_session(&session);
                 match result {
-                    Ok(early) => {
+                    Ok((role, early)) => {
                         let ctx = self.tx.ctx.clone();
                         let itx = self.itx.clone();
                         self.active_gen = gen;
                         let active = ActiveSession::start(
                             session,
+                            role,
                             early,
                             true,
                             Box::new(move || ctx.request_repaint()),
@@ -555,7 +558,7 @@ impl Manager {
                                 let _ = itx.send(Internal::Session { gen, ev });
                             }),
                         );
-                        self.tx.send(UiEvent::SessionStarted { peer, video: active.video.clone() });
+                        self.tx.send(UiEvent::SessionStarted { peer, video: active.video.clone(), role });
                         self.active = Some(active);
                     }
                     Err(reason) => {

@@ -2,7 +2,11 @@
 //!
 //! Scans (reads) a pairing URI, dials like the phone does, accepts the
 //! controller's SessionRequest, streams a synthetic H.264 test pattern with a
-//! frame counter, logs every received Input, and exchanges files.
+//! frame counter, logs every received Input, and exchanges files. With
+//! `--files-only` it accepts without sharing the screen, and
+//! `--screen-on-after-ms` / `--screen-off-after-ms` start and stop the
+//! screen mid-session, like the phone's "Share screen" / "Stop screen
+//! sharing" (docs/SESSION_MODES.md).
 //!
 //! stdout lines (machine-readable): `INPUT <debug>`, `FILE_RECEIVED <path>
 //! <bytes> <sha256>`, `FILE_SENT <path> <bytes> <sha256>`, and a final JSON
@@ -10,14 +14,14 @@
 
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use clap::Parser;
 use mydesk_core::pairing::PairingOffer;
-use mydesk_core::proto::{frame_flags, ByeReason, Codec, Control, FrameHeader, Hello, Platform, PROTO_VERSION};
+use mydesk_core::proto::{frame_flags, ByeReason, Codec, Control, FrameHeader, Hello, Platform, Role, PROTO_VERSION};
 use mydesk_core::{dial, Dial, Identity, Session, TrustStore};
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode, UsageType};
 use openh264::formats::YUVBuffer;
@@ -49,6 +53,18 @@ struct Cli {
     /// Don't stream the screen (tests file transfers on their own).
     #[arg(long)]
     no_video: bool,
+    /// Accept as a files-only session: `Role::FilesOnly`, no StreamConfig,
+    /// no frames, no input.
+    #[arg(long)]
+    files_only: bool,
+    /// Start sharing the screen this long after the Accept (from files only),
+    /// with the role the controller asked for.
+    #[arg(long)]
+    screen_on_after_ms: Option<u64>,
+    /// Stop sharing the screen this long after the Accept (to files only);
+    /// the session goes on.
+    #[arg(long)]
+    screen_off_after_ms: Option<u64>,
     /// Where accepted files are written.
     #[arg(long, default_value_os_t = std::env::temp_dir().join("mydesk-fakehost-downloads"))]
     download_dir: PathBuf,
@@ -215,19 +231,27 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         });
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
     let want_keyframe = Arc::new(AtomicBool::new(false));
-    let mut streaming = false;
+    let mut screen = Screen { requested: Role::Control, stop: None, seq: Arc::default() };
+    let mut accepted = false;
+    // Scheduled screen switches (true = share the screen), from the Accept on.
+    let (switch_tx, mut switches) = tokio::sync::mpsc::unbounded_channel::<bool>();
     let deadline = Instant::now() + Duration::from_secs(cli.max_seconds);
     let end_reason: String = loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let msg = match tokio::time::timeout(left, session.recv_control()).await {
-            Err(_) => {
-                session.close(ByeReason::UserStop).await;
-                break "max time reached".into();
+        let msg = tokio::select! {
+            r = tokio::time::timeout(left, session.recv_control()) => match r {
+                Err(_) => {
+                    session.close(ByeReason::UserStop).await;
+                    break "max time reached".into();
+                }
+                Ok(Err(e)) => break format!("connection closed: {e}"),
+                Ok(Ok(m)) => m,
+            },
+            Some(on) = switches.recv() => {
+                screen.set(on, &cli, &session, &want_keyframe, &counters).await?;
+                continue;
             }
-            Ok(Err(e)) => break format!("connection closed: {e}"),
-            Ok(Ok(m)) => m,
         };
         match msg {
             Control::SessionRequest { role } => {
@@ -241,26 +265,28 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         .await?;
                     continue;
                 }
-                session
-                    .send_control(&Control::SessionDecision { accepted: true, granted: Some(role), reason: String::new() })
-                    .await?;
-                if streaming {
+                screen.requested = role;
+                if accepted {
+                    // Asked again: the same answer, and a fresh picture.
+                    let granted = if screen.on() { role } else { Role::FilesOnly };
+                    session.send_control(&Control::SessionDecision { accepted: true, granted: Some(granted), reason: String::new() }).await?;
                     want_keyframe.store(true, Ordering::Relaxed);
                     continue;
                 }
-                streaming = true;
-                session
-                    .send_control(&Control::StreamConfig {
-                        codec: Codec::H264,
-                        width: cli.width,
-                        height: cli.height,
-                        fps: cli.fps,
-                        bitrate_kbps: cli.bitrate_kbps,
-                        rotation: 0,
-                    })
-                    .await?;
-                if !cli.no_video {
-                    spawn_encoder(&cli, session.clone(), stop.clone(), want_keyframe.clone(), counters.clone());
+                accepted = true;
+                if cli.files_only {
+                    session.send_control(&Control::SessionDecision { accepted: true, granted: Some(Role::FilesOnly), reason: String::new() }).await?;
+                } else {
+                    screen.set(true, &cli, &session, &want_keyframe, &counters).await?;
+                }
+                for (after, on) in [(cli.screen_on_after_ms, true), (cli.screen_off_after_ms, false)] {
+                    if let Some(ms) = after {
+                        let tx = switch_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                            let _ = tx.send(on);
+                        });
+                    }
                 }
                 for (i, path) in cli.send_file.iter().cloned().enumerate() {
                     let (s, sent, kbps, delay) = (session.clone(), sent.clone(), cli.throttle_kbps, cli.send_file_delay_ms);
@@ -300,7 +326,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             other => eprintln!("control: {other:?}"),
         }
     };
-    stop.store(true, Ordering::Relaxed);
+    screen.stop_encoder();
     eprintln!("session over ({end_reason})");
     // Let in-flight file writes finish.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -350,8 +376,63 @@ fn read_uri_from_stdin() -> anyhow::Result<String> {
     anyhow::bail!("no `URI <uri>` line on stdin")
 }
 
-/// Encoder thread: paces frames at `fps`, sends each access unit.
-fn spawn_encoder(cli: &Cli, session: Session, stop: Arc<AtomicBool>, want_kf: Arc<AtomicBool>, c: Arc<Counters>) {
+/// The shared screen: on with an encoder running, or off (files only).
+struct Screen {
+    /// The role the controller asked for, granted while the screen is on.
+    requested: Role,
+    /// Stops the running encoder; `None` while the screen is off.
+    stop: Option<Arc<AtomicBool>>,
+    /// Frame sequence numbers continue across restarts, as the phone's do.
+    seq: Arc<AtomicU32>,
+}
+
+impl Screen {
+    fn on(&self) -> bool {
+        self.stop.is_some()
+    }
+
+    /// Share the screen (decision, StreamConfig, then frames) or stop it
+    /// (encoder stopped, then the `FilesOnly` decision).
+    async fn set(&mut self, on: bool, cli: &Cli, session: &Session, want_kf: &Arc<AtomicBool>, c: &Arc<Counters>) -> anyhow::Result<()> {
+        if on == self.on() {
+            return Ok(());
+        }
+        let granted = if on { self.requested } else { Role::FilesOnly };
+        eprintln!("screen {}: granting {granted:?}", if on { "on" } else { "off" });
+        if !on {
+            self.stop_encoder();
+        }
+        session.send_control(&Control::SessionDecision { accepted: true, granted: Some(granted), reason: String::new() }).await?;
+        if on {
+            session
+                .send_control(&Control::StreamConfig {
+                    codec: Codec::H264,
+                    width: cli.width,
+                    height: cli.height,
+                    fps: cli.fps,
+                    bitrate_kbps: cli.bitrate_kbps,
+                    rotation: 0,
+                })
+                .await?;
+            let stop = Arc::new(AtomicBool::new(false));
+            if !cli.no_video {
+                spawn_encoder(cli, session.clone(), stop.clone(), want_kf.clone(), c.clone(), self.seq.clone());
+            }
+            self.stop = Some(stop);
+        }
+        Ok(())
+    }
+
+    fn stop_encoder(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Encoder thread: paces frames at `fps`, sends each access unit. A fresh
+/// encoder starts with a keyframe; `seq_ctr` keeps numbering across restarts.
+fn spawn_encoder(cli: &Cli, session: Session, stop: Arc<AtomicBool>, want_kf: Arc<AtomicBool>, c: Arc<Counters>, seq_ctr: Arc<AtomicU32>) {
     let (w, h, fps, kbps) = (cli.width as usize, cli.height as usize, cli.fps.max(1), cli.bitrate_kbps);
     let mut loss = Loss::new(cli.loss_pct, cli.loss_seed);
     let rt = tokio::runtime::Handle::current();
@@ -374,11 +455,13 @@ fn spawn_encoder(cli: &Cli, session: Session, stop: Arc<AtomicBool>, want_kf: Ar
             let mut pattern = Pattern::new(w, h);
             let start = Instant::now();
             let interval = Duration::from_secs_f64(1.0 / fps as f64);
-            let mut seq: u32 = 0;
+            // Frames encoded by this encoder (paces it); `seq` is the wire number.
+            let mut n: u32 = 0;
             while !stop.load(Ordering::Relaxed) {
                 if want_kf.swap(false, Ordering::Relaxed) {
                     enc.force_intra_frame();
                 }
+                let seq = seq_ctr.load(Ordering::Relaxed);
                 let yuv = pattern.frame(seq);
                 let (data, ftype) = match enc.encode(&yuv) {
                     Ok(bs) => (bs.to_vec(), bs.frame_type()),
@@ -410,8 +493,9 @@ fn spawn_encoder(cli: &Cli, session: Session, stop: Arc<AtomicBool>, want_kf: Ar
                         }
                     }
                 }
-                seq = seq.wrapping_add(1);
-                let next = start + interval * seq;
+                seq_ctr.store(seq.wrapping_add(1), Ordering::Relaxed);
+                n = n.wrapping_add(1);
+                let next = start + interval * n;
                 if let Some(wait) = next.checked_duration_since(Instant::now()) {
                     std::thread::sleep(wait);
                 }

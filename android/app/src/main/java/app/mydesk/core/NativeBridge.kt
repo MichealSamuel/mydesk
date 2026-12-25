@@ -66,6 +66,16 @@ object NativeBridge {
      */
     @JvmStatic external fun sendDecision(handle: Long, accepted: Boolean, allowControl: Boolean)
 
+    /**
+     * Accepts the last SessionRequest, or changes what this phone shares
+     * during the session (docs/SESSION_MODES.md). [screen] false = files
+     * only: no video and no input ([control] is ignored). Otherwise view
+     * only, or control when [control] is set and the PC asked for it. Sent
+     * mid-session it tells the PC at once; the stream config a restarted
+     * screen sends after it reaches the PC after it, in order.
+     */
+    @JvmStatic external fun sendGrant(handle: Long, screen: Boolean, control: Boolean)
+
     @JvmStatic external fun sendStreamConfig(handle: Long, width: Int, height: Int, fps: Int, bitrateKbps: Int)
 
     /**

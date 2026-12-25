@@ -103,6 +103,10 @@ struct Active {
     generation: u64,
     session: Session,
     frames: mpsc::Sender<Frame>,
+    /// Session decisions and stream configs, sent in the order queued: a
+    /// restarted screen's `SessionDecision` must reach the PC before its
+    /// `StreamConfig` (separate tasks could swap them).
+    control_out: mpsc::UnboundedSender<Control>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -127,6 +131,12 @@ pub struct Bridge {
     closing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pending_files: Mutex<HashMap<u64, IncomingFile>>,
     last_role: Mutex<Role>,
+    /// What this phone currently grants (None until the Accept): input is
+    /// only passed on while it allows control.
+    granted: Mutex<Option<Role>>,
+    /// The screen is shared: frames are sent only while this is set, so
+    /// none leak out after "Stop screen sharing".
+    screen_on: AtomicBool,
     frame_seq: AtomicU32,
     /// Set when a frame was dropped locally; non-key frames are skipped until
     /// the encoder produces the requested keyframe.
@@ -160,6 +170,8 @@ impl Bridge {
             closing: Mutex::new(None),
             pending_files: Mutex::new(HashMap::new()),
             last_role: Mutex::new(Role::Control),
+            granted: Mutex::new(None),
+            screen_on: AtomicBool::new(false),
             frame_seq: AtomicU32::new(0),
             need_keyframe: AtomicBool::new(false),
             keyframe_asked: Mutex::new(None),
@@ -270,6 +282,7 @@ impl Bridge {
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = mpsc::channel::<Frame>(FRAME_QUEUE);
+        let (control_tx, control_rx) = mpsc::unbounded_channel::<Control>();
         let hello = session.peer_hello().clone();
         let newly = session.newly_paired();
 
@@ -294,14 +307,17 @@ impl Bridge {
         });
         self.frame_seq.store(0, Ordering::SeqCst);
         self.need_keyframe.store(false, Ordering::SeqCst);
+        *lock(&self.granted) = None;
+        self.screen_on.store(false, Ordering::SeqCst);
         lock(&self.pending_files).clear();
         let tasks = vec![
             self.spawn_loop(generation, "control", control_loop(Arc::clone(self), session.clone())),
+            self.spawn_loop(generation, "control out", control_writer(session.clone(), control_rx)),
             self.spawn_loop(generation, "input", input_loop(Arc::clone(self), session.clone())),
             self.spawn_loop(generation, "files", file_offer_loop(Arc::clone(self), session.clone())),
             self.spawn_loop(generation, "video", video_loop(session.clone(), rx)),
         ];
-        *active = Some(Active { generation, session, frames: tx, tasks });
+        *active = Some(Active { generation, session, frames: tx, control_out: control_tx, tasks });
     }
 
     /// Run a session loop; when it ends (error or Bye) and the session is still
@@ -409,25 +425,52 @@ impl Bridge {
 
     /// Answer the last SessionRequest. With `allow_control == false` a
     /// Control request is granted as ViewOnly. Sending it again during a
-    /// session (accepted, no control) downgrades to view only.
-    pub fn send_decision(self: &Arc<Self>, accepted: bool, allow_control: bool) -> anyhow::Result<()> {
-        let session = self.session()?;
-        let msg = Control::SessionDecision {
-            accepted,
-            granted: accepted.then(|| granted_role(*lock(&self.last_role), allow_control)),
-            reason: if accepted { String::new() } else { "Declined on the phone".into() },
-        };
-        spawn_session_reporting(self, "send decision", async move { session.send_control(&msg).await });
-        Ok(())
+    /// session (accepted, no control) downgrades to view only. Same as
+    /// [`Bridge::send_grant`] with the screen shared.
+    pub fn send_decision(&self, accepted: bool, allow_control: bool) -> anyhow::Result<()> {
+        if accepted {
+            return self.send_grant(true, allow_control);
+        }
+        *lock(&self.granted) = None;
+        self.screen_on.store(false, Ordering::SeqCst);
+        self.queue_control(Control::SessionDecision { accepted: false, granted: None, reason: "Declined on the phone".into() })
     }
 
-    pub fn send_stream_config(self: &Arc<Self>, w: u32, h: u32, fps: u32, kbps: u32) -> anyhow::Result<()> {
+    /// `NativeBridge.sendGrant`: accept the last SessionRequest, or change
+    /// what this phone shares during the session (docs/SESSION_MODES.md):
+    /// `screen` false = files only (no video, no input), else view only or,
+    /// with `control` and a PC that asked for it, control. Sent again
+    /// mid-session, it tells the PC at once; a restarted screen's
+    /// StreamConfig (sent after this) follows it in order.
+    pub fn send_grant(&self, screen: bool, control: bool) -> anyhow::Result<()> {
         let session = self.session()?;
+        let role = share_role(*lock(&self.last_role), screen, control, session.peer_knows_share_modes());
+        *lock(&self.granted) = Some(if screen { role } else { Role::FilesOnly });
+        self.screen_on.store(screen, Ordering::SeqCst);
+        if !screen {
+            // The next screen starts with a fresh encoder and a keyframe.
+            self.need_keyframe.store(false, Ordering::SeqCst);
+        }
+        self.queue_control(Control::SessionDecision { accepted: true, granted: Some(role), reason: String::new() })
+    }
+
+    /// What this phone grants right now (None before the Accept).
+    pub fn granted(&self) -> Option<Role> {
+        *lock(&self.granted)
+    }
+
+    pub fn send_stream_config(&self, w: u32, h: u32, fps: u32, kbps: u32) -> anyhow::Result<()> {
         let msg = Control::StreamConfig { codec: Codec::H264, width: w, height: h, fps, bitrate_kbps: kbps, rotation: 0 };
         // A new config always starts with a keyframe from a fresh encoder.
         self.need_keyframe.store(false, Ordering::SeqCst);
-        spawn_session_reporting(self, "send stream config", async move { session.send_control(&msg).await });
-        Ok(())
+        self.queue_control(msg)
+    }
+
+    /// Send on the session's ordered control queue.
+    fn queue_control(&self, msg: Control) -> anyhow::Result<()> {
+        let a = lock(&self.active);
+        let a = a.as_ref().ok_or_else(|| anyhow!("not connected"))?;
+        a.control_out.send(msg).map_err(|_| anyhow!("not connected"))
     }
 
     /// Queue one encoded access unit. Never blocks the encoder thread: when the
@@ -440,6 +483,10 @@ impl Bridge {
             Some(a) => a.frames.clone(),
             None => return Ok(()), // session gone; the encoder will be stopped by the UI
         };
+        if !self.screen_on.load(Ordering::SeqCst) {
+            // Files only (or not accepted yet): an encoder still winding down sends nothing.
+            return Ok(());
+        }
         if self.need_keyframe.load(Ordering::SeqCst) {
             if is_key {
                 self.need_keyframe.store(false, Ordering::SeqCst);
@@ -760,6 +807,17 @@ pub fn granted_role(requested: Role, allow_control: bool) -> Role {
     }
 }
 
+/// The role sent for a share mode. Files only is `FilesOnly`, except to a PC
+/// older than protocol 4, which can't decode it and would drop the
+/// connection: it gets `ViewOnly` (and simply no video, files still work).
+pub fn share_role(requested: Role, screen: bool, control: bool, peer_knows_share_modes: bool) -> Role {
+    match (screen, peer_knows_share_modes) {
+        (true, _) => granted_role(requested, control),
+        (false, true) => Role::FilesOnly,
+        (false, false) => Role::ViewOnly,
+    }
+}
+
 fn capitalise(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -823,8 +881,19 @@ async fn control_loop(bridge: Arc<Bridge>, session: Session) -> anyhow::Result<S
 async fn input_loop(bridge: Arc<Bridge>, session: Session) -> anyhow::Result<String> {
     loop {
         let input = session.recv_input().await?;
-        bridge.emit(Event::Input { input: InputJson::from(&input) });
+        // Only while control is granted: never in view only or files only,
+        // whatever the PC sends (the app checks again).
+        if bridge.granted().is_some_and(Role::allows_input) {
+            bridge.emit(Event::Input { input: InputJson::from(&input) });
+        }
     }
+}
+
+async fn control_writer(session: Session, mut rx: mpsc::UnboundedReceiver<Control>) -> anyhow::Result<String> {
+    while let Some(msg) = rx.recv().await {
+        session.send_control(&msg).await?;
+    }
+    Ok("Session ended".into())
 }
 
 async fn file_offer_loop(bridge: Arc<Bridge>, session: Session) -> anyhow::Result<String> {
@@ -901,6 +970,17 @@ mod tests {
         assert_eq!(granted_role(Role::Control, true), Role::Control);
         assert_eq!(granted_role(Role::Control, false), Role::ViewOnly);
         assert_eq!(granted_role(Role::ViewOnly, true), Role::ViewOnly);
+    }
+
+    #[test]
+    fn share_roles() {
+        assert_eq!(share_role(Role::Control, true, true, true), Role::Control);
+        assert_eq!(share_role(Role::Control, true, false, true), Role::ViewOnly);
+        assert_eq!(share_role(Role::ViewOnly, true, true, true), Role::ViewOnly);
+        // Files only never carries control, whatever was asked.
+        assert_eq!(share_role(Role::Control, false, true, true), Role::FilesOnly);
+        // A PC older than protocol 4 can't decode FilesOnly.
+        assert_eq!(share_role(Role::Control, false, true, false), Role::ViewOnly);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, TextureHandle};
+use mydesk_core::proto::Role;
 use mydesk_core::{DeviceId, FileStatus, SharedTrust};
 
 use crate::backend::{Backend, BackendConfig, Cmd, NoticeKind, PeerInfo, Quality, UiEvent};
@@ -62,6 +63,9 @@ struct PairingView {
 
 struct SessionView {
     peer: PeerInfo,
+    /// What the phone shares: files only (no video area at all), view only
+    /// (no input) or control. Changes live (`SessionEvent::Mode`).
+    role: Role,
     video: VideoDecoder,
     texture: Option<TextureHandle>,
     stream: Option<(u32, u32, u32)>,
@@ -80,7 +84,41 @@ struct SessionView {
 
 impl SessionView {
     fn stalled(&self) -> bool {
-        self.last_frame.1.is_some_and(|t| t.elapsed() >= STALL_AFTER)
+        self.role.shares_screen() && self.last_frame.1.is_some_and(|t| t.elapsed() >= STALL_AFTER)
+    }
+
+    /// The phone changed what it shares. Leaving the screen drops the last
+    /// picture (no frozen frame) and the stall clock; a restarted screen
+    /// shows "Waiting for video" until its first frame. No input is held
+    /// down across a change.
+    fn set_role(&mut self, role: Role) {
+        let decoded = self.video.stats.decoded.load(Ordering::Relaxed);
+        if role.shares_screen() != self.role.shares_screen() {
+            self.texture = None;
+            self.last_frame = (decoded, None);
+            self.fps_sample = (Instant::now(), decoded);
+            self.fps = 0.0;
+            if !role.shares_screen() {
+                self.stream = None;
+            }
+        }
+        if !role.allows_input() {
+            self.buttons = 0;
+            self.dragging = false;
+            self.keyboard_capture = false;
+        }
+        self.role = role;
+    }
+}
+
+/// The toast for a share mode change: (title, body).
+fn mode_change_text(peer: &str, from: Role, to: Role) -> (String, String) {
+    match (from, to) {
+        (_, Role::FilesOnly) => (format!("{peer} stopped sharing its screen"), "Files still work: drop them here to send.".into()),
+        (Role::FilesOnly, Role::Control) => (format!("{peer} is sharing its screen again"), "You can control it.".into()),
+        (Role::FilesOnly, _) => (format!("{peer} is sharing its screen again"), "View only.".into()),
+        (_, Role::ViewOnly) => (format!("{peer} switched to view only"), "You can watch, not control.".into()),
+        (_, _) => (format!("{peer} gave you control"), "You can tap, type and swipe.".into()),
     }
 }
 
@@ -412,7 +450,7 @@ impl MyDeskApp {
                     };
                     self.pairing = Some(PairingView { peer, phase: HeroPhase::Pending, since, allowed_at: None });
                 }
-                UiEvent::SessionStarted { peer, video } => {
+                UiEvent::SessionStarted { peer, video, role } => {
                     let decoded = video.stats.decoded.load(Ordering::Relaxed);
                     // The pairing screen plays its "Allowed" moment, then hands over.
                     match &mut self.pairing {
@@ -425,6 +463,7 @@ impl MyDeskApp {
                     }
                     self.session = Some(SessionView {
                         peer,
+                        role,
                         video,
                         texture: None,
                         stream: None,
@@ -491,6 +530,16 @@ impl MyDeskApp {
                     s.stream = Some((width, height, fps));
                 }
             }
+            SessionEvent::Mode(role) => {
+                if let Some(s) = &mut self.session {
+                    let from = s.role;
+                    s.set_role(role);
+                    if from != role {
+                        let (title, body) = mode_change_text(&peer, from, role);
+                        self.toast(NoticeKind::Info, title, body);
+                    }
+                }
+            }
             SessionEvent::Rtt(rtt) => {
                 if let Some(s) = &mut self.session {
                     s.rtt = Some(rtt);
@@ -513,7 +562,7 @@ impl MyDeskApp {
                 let body = tr.toast_status(&peer).unwrap_or_else(|| widgets::human_bytes(total));
                 self.transfers.push(tr);
                 // The Files panel shows progress; a toast only when it is closed.
-                if !self.files_open && self.toast_for(xfer).is_none() {
+                if !self.files_visible() && self.toast_for(xfer).is_none() {
                     let id = self.toast(NoticeKind::Info, "", "");
                     self.toasts.iter_mut().find(|t| t.id == id).unwrap().xfer = Some(xfer);
                 }
@@ -654,6 +703,16 @@ impl MyDeskApp {
     fn connected_id(&self) -> Option<DeviceId> {
         self.session.as_ref().map(|s| s.peer.id)
     }
+
+    /// A files-only session shows its transfers in the middle of the window.
+    fn files_only(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| !s.role.shares_screen())
+    }
+
+    /// The transfers list is on screen (the Files panel, or a files-only session).
+    fn files_visible(&self) -> bool {
+        self.files_open || self.files_only()
+    }
 }
 
 impl eframe::App for MyDeskApp {
@@ -715,5 +774,15 @@ mod tests {
         let mut inc = inc;
         inc.set_status(FileStatus::Active, 0, s(0.2));
         assert_eq!(inc.status("Redmi 14C", s(0.3)), "From Redmi 14C \u{b7} saving to Downloads");
+    }
+
+    #[test]
+    fn share_mode_toasts() {
+        let t = |from, to| mode_change_text("Redmi 14C", from, to).0;
+        assert_eq!(t(Role::Control, Role::FilesOnly), "Redmi 14C stopped sharing its screen");
+        assert_eq!(t(Role::FilesOnly, Role::ViewOnly), "Redmi 14C is sharing its screen again");
+        assert_eq!(mode_change_text("P", Role::FilesOnly, Role::Control).1, "You can control it.");
+        assert_eq!(t(Role::Control, Role::ViewOnly), "Redmi 14C switched to view only");
+        assert_eq!(t(Role::ViewOnly, Role::Control), "Redmi 14C gave you control");
     }
 }

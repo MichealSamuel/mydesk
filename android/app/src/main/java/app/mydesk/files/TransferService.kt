@@ -13,9 +13,13 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import android.app.Notification
 import app.mydesk.Notifications
+import app.mydesk.core.Connection
 import app.mydesk.core.MyDeskCore
 import app.mydesk.core.TransferSummary
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
 
 /**
  * Keeps file transfers alive: a foreground service (type dataSync) with a
@@ -50,12 +54,11 @@ class TransferService : Service() {
         fallbackHandler.removeCallbacks(fallbackTask)
         // startForegroundService() obliges us to call startForeground(), even if
         // the transfer has already ended.
-        val summary = MyDeskCore.transferSummary()
         try {
             ServiceCompat.startForeground(
                 this,
                 Notifications.ID_TRANSFER,
-                Notifications.transfer(this, summary),
+                currentNotification(this),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
             )
             foreground = true
@@ -69,13 +72,17 @@ class TransferService : Service() {
         }
         instance = this
         acquireLocks()
-        if (!MyDeskCore.hasActiveTransfers()) stopNow()
+        if (!keepAlive()) stopNow()
         return START_NOT_STICKY
     }
 
     /** Android 15+: the daily dataSync budget (6 h) ran out. Stop as required. */
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "dataSync time limit reached")
+        // Another foreground start would now throw inside onStartCommand and
+        // crash the app ("did not then call startForeground"): use the plain
+        // notification until the budget can have refilled.
+        timedOutAt = SystemClock.elapsedRealtime()
         stopNow()
     }
 
@@ -129,22 +136,23 @@ class TransferService : Service() {
     /** At most one notification update per second (Android rate-limits them anyway). */
     private fun postProgress(force: Boolean) {
         if (!foreground) return
-        val summary = MyDeskCore.transferSummary() ?: return
+        // A transfer's progress, else the files-only session it keeps alive.
+        val shown: Any = MyDeskCore.transferSummary() ?: filesOnlyPeer() ?: return
         val now = SystemClock.elapsedRealtime()
         if (!force && now - lastPostAt < UPDATE_MS) {
             main.removeCallbacks(update)
             main.postDelayed(update, UPDATE_MS - (now - lastPostAt))
             return
         }
-        if (summary == lastShown) return
-        lastShown = summary
+        if (shown == lastShown) return
+        lastShown = shown
         lastPostAt = now
         // Re-posting through startForeground needs no POST_NOTIFICATIONS grant.
         try {
             ServiceCompat.startForeground(
                 this,
                 Notifications.ID_TRANSFER,
-                Notifications.transfer(this, summary),
+                currentNotification(this),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
             )
         } catch (e: RuntimeException) {
@@ -159,6 +167,10 @@ class TransferService : Service() {
         private const val MAX_LOCK_MS = 6 * 60 * 60 * 1000L
 
         private var instance: TransferService? = null
+
+        /** When Android 15+'s daily dataSync budget ran out (onTimeout); null if it hasn't. */
+        private var timedOutAt: Long? = null
+        private const val BUDGET_REFILL_MS = 24 * 60 * 60 * 1000L
         private var starting = false
         private var startingAt = 0L
 
@@ -170,10 +182,43 @@ class TransferService : Service() {
         private val fallbackHandler = Handler(Looper.getMainLooper())
         private val fallbackTask = Runnable { postFallback(force = true) }
 
+        /**
+         * A files-only session has no screen-capture service holding the app
+         * in the foreground, so Android would freeze it in the background and
+         * the connection would drop. This service keeps it alive (with Stop in
+         * its notification) for as long as such a session lasts.
+         */
+        fun install(ctx: Context) {
+            val app = ctx.applicationContext
+            MainScope().launch {
+                MyDeskCore.connection.collect {
+                    if (filesOnlyPeer() != null) start(app) else refresh()
+                }
+            }
+        }
+
+        /** Transfers running, or a files-only session to keep alive. */
+        private fun keepAlive(): Boolean = MyDeskCore.hasActiveTransfers() || filesOnlyPeer() != null
+
+        /** The PC's name while a files-only session (no screen shared) is live. */
+        private fun filesOnlyPeer(): String? =
+            (MyDeskCore.connection.value as? Connection.Sharing)?.takeIf { !it.screen }?.peer?.name
+
+        private fun currentNotification(ctx: Context): Notification {
+            val summary = MyDeskCore.transferSummary()
+            val peer = filesOnlyPeer()
+            return if (summary == null && peer != null) Notifications.filesSession(ctx, peer) else Notifications.transfer(ctx, summary)
+        }
+
         /** A transfer started: make sure the service runs (or the fallback notification shows). */
         fun start(ctx: Context) {
             if (instance != null) {
                 refresh()
+                return
+            }
+            val t = timedOutAt
+            if (t != null && SystemClock.elapsedRealtime() - t < BUDGET_REFILL_MS) {
+                if (!fallback) useFallback(ctx) else refresh()
                 return
             }
             // A start in flight (onStartCommand pending); retry if it never came.
@@ -193,7 +238,7 @@ class TransferService : Service() {
         fun refresh() {
             val s = instance
             if (s != null) {
-                if (!MyDeskCore.hasActiveTransfers()) s.stopNow() else s.postProgress(force = false)
+                if (!keepAlive()) s.stopNow() else s.postProgress(force = false)
             } else if (fallback) {
                 postFallback(force = false)
             }

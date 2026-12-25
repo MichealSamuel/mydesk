@@ -859,3 +859,127 @@ async fn session_close_ends_waiting_and_queued_transfers() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// Share modes (docs/SESSION_MODES.md): files only, and the screen stopping
+// and starting again during a session.
+
+/// The phone answers the PC's request and the PC reads the decision.
+async fn decide(pc_s: &Session, phone_s: &Session, granted: Role) {
+    let decision = Control::SessionDecision { accepted: true, granted: Some(granted), reason: String::new() };
+    phone_s.send_control(&decision).await.unwrap();
+    assert_eq!(pc_s.recv_control().await.unwrap(), decision);
+}
+
+/// One file from `from` to `to`, checked byte for byte.
+async fn file_across(from: &Session, to: &Session, name: &str, content: &[u8], dir: &Path) {
+    let (sent, saved) = tokio::join!(from.send_file_from(temp_file_with(content), name, content.len() as u64, &|_| {}), async {
+        let offer = to.recv_file_offer().await.unwrap();
+        assert_eq!(offer.name, name);
+        to.accept_file(&offer, dir, &|_| {}).await.unwrap()
+    });
+    sent.unwrap();
+    assert_eq!(std::fs::read(&saved).unwrap(), content, "{name}");
+}
+
+/// Frames `seqs` (a keyframe first) from the phone, all delivered in order.
+async fn video_burst(pc_s: &Session, phone_s: &Session, seqs: std::ops::Range<u32>) {
+    let (first, end) = (seqs.start, seqs.end);
+    let sender = phone_s.clone();
+    let send = tokio::spawn(async move {
+        for seq in seqs {
+            let flags = if seq == first { frame_flags::KEYFRAME } else { 0 };
+            let h = FrameHeader { seq, pts_us: u64::from(seq) * 33_333, flags, width: 720, height: 1280, len: 0 };
+            sender.send_frame(&h, &vec![seq as u8; if seq == first { 40_000 } else { 3_000 }]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let (h, _) = pc_s.recv_frame().await.unwrap();
+    assert_eq!((h.seq, h.is_keyframe()), (first, true), "the restart's keyframe comes first");
+    let mut last = h.seq;
+    while let Ok(Ok((h, data))) = tokio::time::timeout(Duration::from_millis(500), pc_s.recv_frame()).await {
+        assert_eq!(h.seq, last + 1, "frames in order, none missing");
+        assert!(data.iter().all(|b| *b == h.seq as u8));
+        last = h.seq;
+    }
+    assert_eq!(last, end - 1, "every frame of the burst arrived");
+    send.await.unwrap();
+}
+
+/// Files only: the phone grants `FilesOnly`, sends no StreamConfig and no
+/// frame, and files still go both ways (nothing waits for video).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_only_session_moves_files_both_ways_without_video() {
+    with_timeout(async {
+        let (_pc, pc_s, phone_s) = paired().await;
+        assert!(pc_s.peer_knows_share_modes() && phone_s.peer_knows_share_modes());
+        pc_s.send_control(&Control::SessionRequest { role: Role::Control }).await.unwrap();
+        assert_eq!(phone_s.recv_control().await.unwrap(), Control::SessionRequest { role: Role::Control });
+        decide(&pc_s, &phone_s, Role::FilesOnly).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        file_across(&phone_s, &pc_s, "photo.jpg", &pattern(1_200_000, 3), dir.path()).await;
+        file_across(&pc_s, &phone_s, "notes.pdf", &pattern(800_000, 4), dir.path()).await;
+        // The PC asked for nothing it didn't get: no frame, no lost frame,
+        // no keyframe request sent on its own.
+        assert!(tokio::time::timeout(Duration::from_millis(300), pc_s.recv_frame()).await.is_err(), "no video in files only");
+        let stats = pc_s.frame_stats();
+        assert_eq!((stats.delivered, stats.lost, stats.keyframes_requested), (0, 0, 0));
+        // The session is still up for more.
+        file_across(&phone_s, &pc_s, "second.txt", b"still here", dir.path()).await;
+    })
+    .await;
+}
+
+/// Screen and control, then the phone stops its screen (files only, a file
+/// moves meanwhile), then starts it again: the new decision and StreamConfig
+/// arrive in order, and the restarted video (sequence numbers continue,
+/// keyframe first) is delivered at once after the pause, nothing counted lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screen_stops_and_restarts_mid_session() {
+    with_timeout(async {
+        let (_pc, pc_s, phone_s) = paired().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Control::StreamConfig { codec: Codec::H264, width: 720, height: 1280, fps: 30, bitrate_kbps: 4000, rotation: 0 };
+        pc_s.send_control(&Control::SessionRequest { role: Role::Control }).await.unwrap();
+        phone_s.recv_control().await.unwrap();
+        decide(&pc_s, &phone_s, Role::Control).await;
+        phone_s.send_control(&config).await.unwrap();
+        assert_eq!(pc_s.recv_control().await.unwrap(), config);
+        video_burst(&pc_s, &phone_s, 0..30).await;
+
+        // Stop screen sharing: files only from here on.
+        decide(&pc_s, &phone_s, Role::FilesOnly).await;
+        file_across(&phone_s, &pc_s, "while-off.bin", &pattern(600_000, 5), dir.path()).await;
+        // Longer than the receiver's "fell behind" (200 ms) and reorder waits.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // Share the screen again (view only this time).
+        decide(&pc_s, &phone_s, Role::ViewOnly).await;
+        phone_s.send_control(&config).await.unwrap();
+        assert_eq!(pc_s.recv_control().await.unwrap(), config);
+        video_burst(&pc_s, &phone_s, 30..60).await;
+        assert_eq!(pc_s.frame_stats().lost, 0);
+
+        // And off again; files keep working in both directions.
+        decide(&pc_s, &phone_s, Role::FilesOnly).await;
+        file_across(&pc_s, &phone_s, "after.bin", &pattern(300_000, 6), dir.path()).await;
+    })
+    .await;
+}
+
+/// A controller older than protocol 4 can't decode `FilesOnly`: hosts can tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn share_modes_need_protocol_4() {
+    with_timeout(async {
+        let (pc, offer) = pc(None, true).await;
+        let phone = Identity::generate();
+        let phone_trust = TrustStore::in_memory().shared();
+        let old = Hello { proto_version: 3, ..hello("Old phone", Platform::Android) };
+        let (accepted, dialed) = tokio::join!(pc.listener.accept(), dial(&phone, Dial::Pair(offer.unwrap()), phone_trust, old));
+        let (pc_s, phone_s) = (accepted.unwrap(), dialed.unwrap());
+        assert!(!pc_s.peer_knows_share_modes(), "the PC sees an old phone");
+        assert!(phone_s.peer_knows_share_modes(), "the phone sees a current PC");
+    })
+    .await;
+}
