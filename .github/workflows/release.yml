@@ -1,0 +1,236 @@
+name: Release
+
+# Builds the phone app and the PC app on every push to main and publishes
+# them as the GitHub Release "MyDesk build N" (tag build-N), which both apps
+# check for updates (docs/UPDATES.md). Replaces android.yml, windows.yml and
+# desktop.yml.
+#
+# Build number: N = 1000 + run number, computed the same way in every job.
+# 1000+ keeps the Android versionCode above all builds of the old android.yml.
+#
+# Action versions verified Nov 2026: actions/checkout v7, actions/setup-java v6,
+# android-actions/setup-android v4, gradle/actions/setup-gradle v6,
+# actions/upload-artifact v7, actions/download-artifact v8.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One release at a time, in push order (a newer push waits, it does not
+# cancel a release that is half uploaded).
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # AGP 9.5 default NDK (r28c); keep in sync with android/app/build.gradle.kts.
+  NDK_VERSION: "28.2.13676358"
+  # compileSdk of android/app/build.gradle.kts.
+  COMPILE_SDK: "37"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build number
+        # Gradle reads MYDESK_BUILD (versionCode) and GITHUB_REPOSITORY.
+        run: |
+          echo "MYDESK_BUILD=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          echo "Build $((1000 + GITHUB_RUN_NUMBER)) of $GITHUB_REPOSITORY"
+
+      - name: JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK + NDK
+        uses: android-actions/setup-android@v4
+        with:
+          # Licences are accepted by this action.
+          packages: "platform-tools ndk;${{ env.NDK_VERSION }}"
+
+      - name: Pre-install the compileSdk platform
+        # AGP downloads a missing platform and build-tools by itself; this only
+        # makes that step visible and early. If the package name is wrong it
+        # lists what exists and the build carries on.
+        continue-on-error: true
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-${{ env.COMPILE_SDK }}" \
+            || sdkmanager --list | grep -E "platforms;android-3[6-9]|build-tools;3[6-9]" | head -30
+
+      - name: Rust Android targets
+        run: |
+          rustup update stable --no-self-update
+          rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Test JNI crate on the host
+        run: cargo test -p mydesk-android
+
+      - name: Build libmydesk_android.so into jniLibs
+        env:
+          # minSdk of the app.
+          CARGO_NDK_PLATFORM: "26"
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build -p mydesk-android --release
+          ls -R android/app/src/main/jniLibs
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Assemble debug APK
+        working-directory: android
+        # chmod: files uploaded through the GitHub website lose the executable bit.
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Name the APK MyDesk.apk
+        run: |
+          apk="$(ls android/app/build/outputs/apk/debug/*.apk | head -n 1)"
+          test -n "$apk"
+          mkdir -p dist
+          cp "$apk" dist/MyDesk.apk
+          ls -l dist
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: MyDesk-apk
+          path: dist/MyDesk.apk
+          if-no-files-found: error
+
+      - name: Lint (advisory; does not block the APK)
+        if: always()
+        continue-on-error: true
+        working-directory: android
+        run: ./gradlew --no-daemon lint
+
+      - name: Upload lint report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-lint-report
+          path: android/app/build/reports/lint-results-*.html
+          if-no-files-found: ignore
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build number
+        # The PC app reads MYDESK_BUILD and GITHUB_REPOSITORY at compile time.
+        shell: bash
+        run: echo "MYDESK_BUILD=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release
+
+      - name: Build MyDesk for Windows
+        run: cargo build --release --locked -p mydesk-desktop -p mydesk-fakehost
+
+      - name: Tests (workspace, minus the Android JNI crate)
+        # Advisory: these never ran on a Windows runner before, and a flaky
+        # network test must not hold back a release. Failures show as a warning.
+        continue-on-error: true
+        run: cargo test --release --locked --workspace --exclude mydesk-android
+
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            $iscc = (Get-Command ISCC.exe -ErrorAction Stop).Source
+          }
+          & $iscc "/DMyAppBuild=$env:MYDESK_BUILD" "/DSourceDir=$env:GITHUB_WORKSPACE\target\release" installer\mydesk.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path pkg, dist | Out-Null
+          Copy-Item -Path target\release\mydesk.exe, target\release\mydesk-fakehost.exe -Destination pkg
+          Copy-Item -Path "installer\Try with a test phone.bat", "installer\READ ME FIRST.txt" -Destination pkg
+          Compress-Archive -Path pkg\* -DestinationPath dist\MyDesk-Windows.zip -Force
+          Copy-Item -Path installer\Output\MyDesk-Setup.exe -Destination dist
+          Get-ChildItem pkg, dist
+
+      - name: Upload MyDesk-Windows (portable files)
+        uses: actions/upload-artifact@v7
+        with:
+          name: MyDesk-Windows
+          path: pkg/
+          if-no-files-found: error
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-release
+          path: |
+            dist/MyDesk-Setup.exe
+            dist/MyDesk-Windows.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build number
+        run: echo "MYDESK_BUILD=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: MyDesk-apk
+          path: dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-release
+          path: dist
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          files="dist/MyDesk.apk dist/MyDesk-Setup.exe dist/MyDesk-Windows.zip"
+          for f in $files; do test -s "$f"; done
+          tag="build-$MYDESK_BUILD"
+          # Release notes: the head commit message.
+          git log -1 --format=%B > notes.md
+          if gh release view "$tag" > /dev/null 2>&1; then
+            # A re-run of the same workflow run: refresh the files.
+            gh release upload "$tag" $files --clobber
+            gh release edit "$tag" --title "MyDesk build $MYDESK_BUILD" --notes-file notes.md
+          else
+            gh release create "$tag" $files --title "MyDesk build $MYDESK_BUILD" --notes-file notes.md --target "$GITHUB_SHA"
+          fi
+          echo "Published $tag"
