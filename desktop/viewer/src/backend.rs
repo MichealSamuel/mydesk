@@ -10,9 +10,10 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use eframe::egui;
+use mydesk_core::discovery::Responder;
 use mydesk_core::pairing::{self, PairingOffer};
 use mydesk_core::proto::{ByeReason, Control, FileAction, Hello, Input, Platform, Role, COLOR_SLOTS};
-use mydesk_core::{dial, DeviceId, Dial, Identity, Listener, ListenerConfig, Session, SharedTrust, TrustStore, DEFAULT_PORT};
+use mydesk_core::{dial, DeviceId, Dial, Identity, Listener, ListenerConfig, Session, SharedTrust, TrustStore, DEFAULT_PORT, DISCOVERY_PORT};
 use tokio::sync::mpsc;
 
 use crate::config::{self, Paths};
@@ -38,6 +39,32 @@ pub async fn bind_listener(
     };
     let local = listener.local_addr()?;
     Ok((listener, local))
+}
+
+/// Answer discovery probes from paired phones on `bind` (default
+/// 0.0.0.0:47101), so a phone finds this PC after its IP changed without a
+/// new QR. Returns the bound address. Not fatal: if the port can't be bound,
+/// phones fall back to the address they stored.
+pub fn start_responder(
+    bind: Option<SocketAddr>,
+    me: DeviceId,
+    trust: SharedTrust,
+    quic_port: u16,
+    on_probe: impl Fn(DeviceId, SocketAddr) + Send + 'static,
+) -> Option<SocketAddr> {
+    let addr = bind.unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DISCOVERY_PORT));
+    match Responder::bind(addr) {
+        Ok(r) => {
+            let local = r.local_addr();
+            tracing::info!("answering discovery probes on {local}");
+            tokio::spawn(r.run(me, trust, quic_port, on_probe));
+            Some(local)
+        }
+        Err(e) => {
+            tracing::warn!("discovery is off: {e:#}");
+            None
+        }
+    }
 }
 
 /// Addresses to put in the QR: the bound address if it is specific, else
@@ -149,6 +176,8 @@ pub enum UiEvent {
     BackHome,
     Session(SessionEvent),
     PeerSeen { id: DeviceId, addr: SocketAddr },
+    /// A paired phone looked for this PC (discovery probe): it is on this network.
+    PeerNearby { id: DeviceId },
     Notice { kind: NoticeKind, text: String },
 }
 
@@ -182,6 +211,8 @@ pub struct BackendConfig {
     pub auto_accept: bool,
     pub known_addrs: BTreeMap<String, Vec<SocketAddr>>,
     pub bind: Option<SocketAddr>,
+    /// Discovery responder address (`--discovery-bind`), default 0.0.0.0:47101.
+    pub discovery_bind: Option<SocketAddr>,
 }
 
 impl Backend {
@@ -265,6 +296,12 @@ async fn run(cfg: BackendConfig, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>, tx: E
     let (listener, local) = bind_listener(&identity, cfg.bind, trust.clone(), hello.clone()).await.context("binding")?;
     let addrs = offer_addrs(local);
     tracing::info!("listening on {local}, offering {addrs:?}");
+    {
+        let tx = tx.clone();
+        start_responder(cfg.discovery_bind, identity.device_id(), trust.clone(), local.port(), move |id, _| {
+            tx.send(UiEvent::PeerNearby { id });
+        });
+    }
     tx.send(UiEvent::Ready {
         trust: trust.clone(),
         fingerprint: identity.device_id().fingerprint(),

@@ -56,7 +56,11 @@ object NativeBridge {
     /** Pair with the PC from a scanned `mydesk://` URI. Result: Connected or Error. */
     @JvmStatic external fun dialUri(handle: Long, uri: String)
 
-    /** Reconnect to a trusted device (no QR). Result: Connected or Error. */
+    /**
+     * Reconnect to a trusted device (no QR): at the address discovery finds
+     * it at (a fresh [discover] answer, else a quick probe), then its stored
+     * addresses. Result: Connected or Error.
+     */
     @JvmStatic external fun dialKnown(handle: Long, idBase32: String)
 
     /**
@@ -126,7 +130,19 @@ object NativeBridge {
      */
     @JvmStatic external fun fileControl(handle: Long, id: Long, action: Int): String?
 
-    /** JSON array of `{id, name, fingerprint, addedUnix, lastSeenUnix, hasAddress, color}`. */
+    /**
+     * Looks for paired PCs on the local network (UDP broadcast probe, core
+     * `discovery`), blocking for up to [timeoutMs]: call it off the main
+     * thread. JSON array of `{id, name, addrs: ["ip:port", ...]}` for the
+     * PCs that answered; `[]` when none did. [dialKnown] dials the address
+     * found here first.
+     */
+    @JvmStatic external fun discover(handle: Long, timeoutMs: Int): String?
+
+    /**
+     * JSON array of `{id, name, fingerprint, addedUnix, lastSeenUnix,
+     * hasAddress, nearby, color}`; `nearby`: answered discovery in the last 10 s.
+     */
     @JvmStatic external fun trustedDevicesJson(handle: Long): String?
 
     @JvmStatic external fun forget(handle: Long, idBase32: String)

@@ -46,7 +46,9 @@ Who dials and who hosts are independent. Session messages decide the host role.
 
 **Input units:** `Input::Wheel` is in whole notches. `dy = +1` is one notch scrolling up (content moves down); `dx = +1` moves content right (egui's convention). The phone also accepts multiples of 120 (Windows `WHEEL_DELTA`).
 
-Reconnects use `Dial::Known` with pinned keys and need no QR.
+Reconnects use `Dial::Known` with pinned keys and need no QR. The phone finds
+a paired PC's current address by LAN discovery (UDP 47101, `core/README.md`
+"Discovery"); the stored addresses are the fallback.
 
 ## Product rules every app follows
 

@@ -15,13 +15,15 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-use crate::backend::{bind_listener, offer_addrs};
+use crate::backend::{bind_listener, offer_addrs, start_responder};
 use crate::config::{self, Paths, Settings};
 use crate::session::{request_control, ActiveSession, SessionEvent, XferId};
 
 pub struct HeadlessArgs {
     pub paths: Paths,
     pub bind: Option<std::net::SocketAddr>,
+    /// Discovery responder address; printed as `DISCOVERY <addr>` before the URI.
+    pub discovery_bind: Option<std::net::SocketAddr>,
     pub name: Option<String>,
     pub frames: u64,
     pub send_files: Vec<PathBuf>,
@@ -168,6 +170,11 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
     let identity = Identity::load_or_create(&args.paths.identity()).context("identity")?;
     let trust = TrustStore::load(&args.paths.trust()).context("trust store")?.shared();
     let (listener, local) = bind_listener(&identity, args.bind, trust.clone(), config::hello(&name, settings.color.unwrap_or(0))).await?;
+    if let Some(at) = start_responder(args.discovery_bind, identity.device_id(), trust.clone(), local.port(), |id, src| {
+        eprintln!("discovery probe from {id} at {src}");
+    }) {
+        println!("DISCOVERY {at}");
+    }
     let offer = PairingOffer::new(identity.device_id(), offer_addrs(local), name);
     listener.set_pairing(Some(offer.clone()));
     println!("URI {}", offer.to_uri());

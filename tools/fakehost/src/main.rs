@@ -8,6 +8,10 @@
 //! screen mid-session, like the phone's "Share screen" / "Stop screen
 //! sharing" (docs/SESSION_MODES.md).
 //!
+//! With `--discover <addr|broadcast>` instead of `--uri` it finds an
+//! already paired PC like the phone's Home does (core `discovery`) and
+//! reconnects to the address that answered.
+//!
 //! stdout lines (machine-readable): `INPUT <debug>`, `FILE_RECEIVED <path>
 //! <bytes> <sha256>`, `FILE_SENT <path> <bytes> <sha256>`, and a final JSON
 //! summary line.
@@ -37,6 +41,11 @@ struct Cli {
     /// Reconnect as an already-trusted device (Dial::Known) instead of pairing.
     #[arg(long)]
     reconnect: bool,
+    /// Find a paired PC by discovery instead of a URI and reconnect to it:
+    /// `broadcast` probes every interface's broadcast address on port 47101,
+    /// an `ip:port` probes only there (tests). Prints `DISCOVERED <id> <addr>`.
+    #[arg(long, conflicts_with = "uri")]
+    discover: Option<String>,
     /// Identity and trust store directory.
     #[arg(long, default_value_os_t = std::env::temp_dir().join("mydesk-fakehost"))]
     config_dir: PathBuf,
@@ -160,12 +169,36 @@ async fn main() {
     std::process::exit(code);
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
-    let uri = match &cli.uri {
-        Some(u) => u.clone(),
-        None => read_uri_from_stdin()?,
+/// Find a trusted PC as the phone does and return how to dial it.
+async fn discover_target(identity: &Identity, trust: &mydesk_core::SharedTrust, how: &str) -> anyhow::Result<(Dial, String)> {
+    use mydesk_core::discovery::{self, Search};
+    let candidates: Vec<_> = trust.lock().unwrap().list().iter().map(|d| d.id).collect();
+    anyhow::ensure!(!candidates.is_empty(), "--discover needs an already paired PC (pair once with --uri)");
+    let (targets, sweep) = if how == "broadcast" {
+        (discovery::broadcast_targets(mydesk_core::DISCOVERY_PORT), discovery::sweep_targets(mydesk_core::DISCOVERY_PORT, 510))
+    } else {
+        (vec![how.parse().with_context(|| format!("--discover {how:?}: expected broadcast or ip:port"))?], vec![])
     };
-    let offer = PairingOffer::from_uri(uri.trim()).context("parsing pairing URI")?;
+    eprintln!("fakehost discovering {} paired device(s) via {targets:?}", candidates.len());
+    let found = discovery::discover(Search {
+        me: identity.device_id(),
+        candidates,
+        targets,
+        sweep,
+        timeout: Duration::from_millis(1500),
+        until: None,
+    })
+    .await?;
+    let first = found.first().context("no paired PC answered the discovery probe")?;
+    for f in &found {
+        out(format!("DISCOVERED {} {}", f.id.to_base32(), f.addr));
+    }
+    let name = trust.lock().unwrap().get(&first.id).map(|d| d.name.clone()).unwrap_or_default();
+    let addrs: Vec<_> = found.iter().filter(|f| f.id == first.id).map(|f| f.addr).collect();
+    Ok((Dial::Known { id: first.id, addrs }, name))
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     std::fs::create_dir_all(&cli.config_dir)?;
     let identity = Identity::load_or_create(&cli.config_dir.join("identity.der"))?;
     let trust = TrustStore::load(&cli.config_dir.join("trusted-devices.json"))?.shared();
@@ -179,12 +212,26 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         encoders: vec![Codec::H264],
         color: cli.color % mydesk_core::proto::COLOR_SLOTS,
     };
-    let target = if cli.reconnect {
-        Dial::Known { id: offer.listener, addrs: offer.addrs.clone() }
+    let (target, peer_name) = if let Some(how) = &cli.discover {
+        discover_target(&identity, &trust, how).await?
     } else {
-        Dial::Pair(offer.clone())
+        let uri = match &cli.uri {
+            Some(u) => u.clone(),
+            None => read_uri_from_stdin()?,
+        };
+        let offer = PairingOffer::from_uri(uri.trim()).context("parsing pairing URI")?;
+        let name = offer.name.clone();
+        if cli.reconnect {
+            (Dial::Known { id: offer.listener, addrs: offer.addrs.clone() }, name)
+        } else {
+            (Dial::Pair(offer), name)
+        }
     };
-    eprintln!("fakehost {} dialing {} at {:?}", identity.device_id(), offer.name, offer.addrs);
+    let addrs = match &target {
+        Dial::Known { addrs, .. } => addrs.clone(),
+        Dial::Pair(o) => o.addrs.clone(),
+    };
+    eprintln!("fakehost {} dialing {peer_name} at {addrs:?}", identity.device_id());
     let session = tokio::time::timeout(Duration::from_secs(15), dial(&identity, target, trust.clone(), hello))
         .await
         .context("dial timed out")??;

@@ -86,6 +86,10 @@ fun HomeScreen(
     onSettings: () -> Unit,
     update: UpdateState,
     onUpdateAction: (UpdateAction) -> Unit,
+    /** Ids of paired PCs that answered discovery just now. */
+    nearby: Set<String> = emptySet(),
+    /** A discovery round finished since Home appeared, so "not found" means something. */
+    searched: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val t = MyDeskTheme.tokens
@@ -190,6 +194,8 @@ fun HomeScreen(
                     DeviceRow(
                         d,
                         connected = d.id == connectedId,
+                        nearby = d.id in nearby,
+                        searched = searched,
                         busy = connection !is Connection.Idle,
                         onConnect = { onConnect(d) },
                         onForget = { onForget(d) },
@@ -241,7 +247,15 @@ private fun ConnectionCard(connection: Connection, myself: DeviceIdentity, onDis
 }
 
 @Composable
-private fun DeviceRow(d: TrustedDevice, connected: Boolean, busy: Boolean, onConnect: () -> Unit, onForget: () -> Unit) {
+private fun DeviceRow(
+    d: TrustedDevice,
+    connected: Boolean,
+    nearby: Boolean,
+    searched: Boolean,
+    busy: Boolean,
+    onConnect: () -> Unit,
+    onForget: () -> Unit,
+) {
     val t = MyDeskTheme.tokens
     var menu by remember { mutableStateOf(false) }
     Row(
@@ -255,14 +269,20 @@ private fun DeviceRow(d: TrustedDevice, connected: Boolean, busy: Boolean, onCon
         DeviceAvatar(d.identity(online = connected), 44.dp)
         Column(Modifier.weight(1f)) {
             Text(d.name, style = t.type.itemTitle, color = t.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            // Discovery answers decide "Nearby"; before the first round has
+            // finished, the last-seen line stands in.
             val status = when {
                 connected -> "Connected"
+                nearby -> "Nearby"
+                searched -> "Not found on this network"
                 d.lastSeenUnix != null -> "Last seen ${relativeDay(d.lastSeenUnix)}"
                 else -> "Paired ${relativeDay(d.addedUnix)}"
             }
-            StatusLine(status, online = connected, modifier = Modifier.padding(top = 2.dp))
+            StatusLine(status, online = connected || nearby, modifier = Modifier.padding(top = 2.dp))
         }
-        if (!connected && d.hasAddress) {
+        // Found on the network: Connect works even with no stored address.
+        val canConnect = !connected && (d.hasAddress || nearby)
+        if (canConnect) {
             MdButton("Connect", onConnect, kind = ButtonKind.Tonal, height = 40.dp, fill = false, enabled = !busy, fontSize = 14)
         }
         Box {
@@ -277,7 +297,7 @@ private fun DeviceRow(d: TrustedDevice, connected: Boolean, busy: Boolean, onCon
                 Icon(MdIcons.More, contentDescription = null, tint = t.ink2, modifier = Modifier.size(18.dp))
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                if (!connected && d.hasAddress) {
+                if (canConnect) {
                     DropdownMenuItem(
                         text = { Text("Connect", style = t.type.body, color = t.ink) },
                         onClick = {

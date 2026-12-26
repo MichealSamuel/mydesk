@@ -10,7 +10,12 @@
 #   4. Screen switch: the phone stops its screen mid-session (files only),
 #      then shares it again; video resumes, files still go both ways.
 #
-#   5. Lossy: tools/lossy.sh with 8% of frames dropped (LOSSY=0 skips it).
+#   5. Discovery: the fakehost is given no address at all; it finds the PC
+#      (random QUIC port) with a discovery probe, then reconnects.
+#      DISCOVER_BROADCAST=1 adds a phase that probes the broadcast addresses
+#      on port 47101 like the phone (needs a network that loops broadcasts back).
+#
+#   6. Lossy: tools/lossy.sh with 8% of frames dropped (LOSSY=0 skips it).
 #
 # Asserts: >= FRAMES frames decoded, input logged by the host, both files
 # arrive with matching SHA-256, and no freeze over 1 s under loss.
@@ -52,13 +57,14 @@ head -c 700000 /dev/urandom > phone-to-pc.bin
 
 # run_phase <name> <frames> [fakehost args...]
 # EXPECT=screen (default) | files-only | switch picks the assertions;
-# PC_EXTRA holds extra `mydesk --headless` arguments.
+# PC_EXTRA holds extra `mydesk --headless` arguments; DISCOVER=direct |
+# broadcast makes the fakehost find the PC by discovery instead of the URI.
 run_phase() {
   local name="$1" frames="$2"; shift 2
   local expect="${EXPECT:-screen}"
   local pc_out="$name-pc.out" fh_out="$name-phone.out"
   rm -rf "pc-dl-$name" "phone-dl-$name"
-  "$MYDESK" --headless --bind 127.0.0.1:0 --config-dir pc-config --name "E2E PC" \
+  "$MYDESK" --headless ${PC_BIND:---bind 127.0.0.1:0} --config-dir pc-config --name "E2E PC" \
     --frames "$frames" --send-file pc-to-phone.bin --download-dir "pc-dl-$name" \
     --expect-files 1 --timeout 90 ${PC_EXTRA:-} >"$pc_out" 2>"$name-pc.log" &
   PC_PID=$!
@@ -71,8 +77,17 @@ run_phase() {
   done
   [[ -n "$uri" ]] || fail "$name: no URI from mydesk"
   echo "[$name] pairing URI: $uri"
+  local dial=(--uri "$uri")
+  case "${DISCOVER:-}" in
+    direct)
+      local disc; disc="$(grep -m1 '^DISCOVERY ' "$pc_out" | cut -c11- || true)"
+      [[ -n "$disc" ]] || fail "$name: mydesk printed no DISCOVERY address"
+      echo "[$name] discovery responder: $disc (the fakehost gets no PC address)"
+      dial=(--discover "$disc") ;;
+    broadcast) dial=(--discover broadcast) ;;
+  esac
 
-  "$FAKEHOST" --uri "$uri" --config-dir phone-config --download-dir "phone-dl-$name" \
+  "$FAKEHOST" "${dial[@]}" --config-dir phone-config --download-dir "phone-dl-$name" \
     --send-file phone-to-pc.bin --max-seconds 100 "$@" >"$fh_out" 2>"$name-phone.log" \
     || fail "$name: fakehost exited with $?"
   local rc=0
@@ -143,6 +158,16 @@ EXPECT=files-only run_phase files-only 0 --reconnect --files-only
 # Screen off after 1 s (files only), on again after 2 s; 90 frames in all
 # means at least 30 after the restart.
 EXPECT=switch PC_EXTRA="--expect-mode-changes 2" run_phase switch 90 --reconnect --screen-off-after-ms 1000 --screen-on-after-ms 2000
+
+# Discovery (roadmap step 2): no URI, no address; the reply carries the
+# PC's random QUIC port.
+DISCOVER=direct PC_EXTRA="--discovery-bind 127.0.0.1:0" run_phase discover 30
+grep -q '^DISCOVERED ' discover-phone.out || fail "discover: the fakehost did not find the PC by discovery"
+grep -q '"newly_paired":false' discover-pc.out || fail "discover: session was not a known-device reconnect"
+if [[ "${DISCOVER_BROADCAST:-0}" == 1 ]]; then
+  DISCOVER=broadcast PC_BIND="--bind 0.0.0.0:0" PC_EXTRA="--discovery-bind 0.0.0.0:47101" run_phase discover-broadcast 30
+  grep -q '^DISCOVERED ' discover-broadcast-phone.out || fail "discover-broadcast: not found by broadcast"
+fi
 
 # Lossy network: 8% of frames dropped by the phone, the view must not freeze.
 if [[ "${LOSSY:-1}" == 1 ]]; then

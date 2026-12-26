@@ -8,6 +8,10 @@ use eframe::egui::{
 use mydesk_core::TrustedDevice;
 
 use super::{MyDeskApp, OFFER_TTL};
+
+/// A phone counts as nearby this long after its last discovery probe (its
+/// Home screen probes every 5 s while it is open).
+const NEARBY_FOR: std::time::Duration = std::time::Duration::from_secs(15);
 use crate::backend::{Cmd, NoticeKind};
 use crate::config::{self, RecentTransfer};
 use crate::icons::{self, Icon};
@@ -480,6 +484,11 @@ impl MyDeskApp {
     fn device_card(&mut self, ui: &mut egui::Ui, t: &'static Theme, d: &TrustedDevice, online: bool, first: bool, now: u64, busy: bool, w: f32) {
         let s = *t.slot(d.color);
         let block = t.device_blocks;
+        let nearby = !online && self.nearby.get(&d.id).is_some_and(|at| at.elapsed() < NEARBY_FOR);
+        if nearby {
+            // Repaint once it expires, so the chip goes back to Away by itself.
+            ui.ctx().request_repaint_after(NEARBY_FOR);
+        }
         let (fill, border, lip, ink, sub_ink) = if block && online {
             (s.hue, Color32::TRANSPARENT, s.lip, Color32::WHITE, s.tint)
         } else if block {
@@ -521,6 +530,10 @@ impl MyDeskApp {
                             } else {
                                 widgets::chip(ui, t, "Online", ChipStyle::Online);
                             }
+                        } else if nearby && block {
+                            widgets::chip_colored(ui, t, "Nearby", t.surface, s.ink, Color32::TRANSPARENT, Some(t.online_dot));
+                        } else if nearby {
+                            widgets::chip_colored(ui, t, "Nearby", Color32::TRANSPARENT, t.ink2, t.rule, Some(t.online_dot));
                         } else if block {
                             widgets::chip_colored(ui, t, "Away", t.surface, s.ink, Color32::TRANSPARENT, None);
                         } else {
@@ -536,6 +549,8 @@ impl MyDeskApp {
                     let is_phone = matches!(d.platform, Some(mydesk_core::proto::Platform::Android | mydesk_core::proto::Platform::Ios));
                     let sub = if online {
                         "In a session now · full control".to_string()
+                    } else if is_phone && nearby {
+                        "On this network \u{b7} tap Connect on the phone".to_string()
                     } else if is_phone {
                         "Open MyDesk on the phone and tap Connect".to_string()
                     } else {

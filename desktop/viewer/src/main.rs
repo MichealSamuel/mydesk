@@ -39,6 +39,10 @@ struct Cli {
     /// Address to listen on (default 0.0.0.0:47100, random port if busy).
     #[arg(long)]
     bind: Option<SocketAddr>,
+    /// UDP address answering discovery probes from paired phones
+    /// (default 0.0.0.0:47101; tests use 127.0.0.1:0).
+    #[arg(long)]
+    discovery_bind: Option<SocketAddr>,
     /// Device name override.
     #[arg(long)]
     name: Option<String>,
@@ -90,6 +94,7 @@ fn main() {
         let code = rt.block_on(headless::run(headless::HeadlessArgs {
             paths,
             bind: cli.bind,
+            discovery_bind: cli.discovery_bind,
             name: cli.name,
             frames: cli.frames,
             send_files: cli.send_file,
@@ -122,7 +127,7 @@ fn main() {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    let opts = app::Options { paths, bind: cli.bind, print_uri: cli.print_uri, minimized: cli.minimized };
+    let opts = app::Options { paths, bind: cli.bind, discovery_bind: cli.discovery_bind, print_uri: cli.print_uri, minimized: cli.minimized };
     if let Err(e) = eframe::run_native("MyDesk", options, Box::new(|cc| Ok(Box::new(app::MyDeskApp::new(cc, opts))))) {
         tracing::error!("mydesk: {e}");
         std::process::exit(1);

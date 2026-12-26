@@ -50,6 +50,55 @@ accepts a connection only if the client key is in its trust store, or if the
 client sends a valid `PairProof` for the current offer **within 10 s** of the
 handshake.
 
+## Discovery (finding a paired PC whose IP changed)
+
+`core/src/discovery.rs`, UDP port **47101** (`DISCOVERY_PORT`), next to QUIC
+on 47100. A phone hotspot hands out a new subnet every day, so the address a
+phone stored yesterday is often wrong; discovery finds the PC again with no QR.
+
+```
+probe (38 B): "MDdy" | ver 1 | kind 1 | nonce[16] | HMAC-SHA256(phone_id, "mydesk-discovery-v1 probe" || nonce)[..16]
+reply (40 B): "MDdy" | ver 1 | kind 2 | nonce[16] | quic_port u16 BE |
+              HMAC-SHA256(pc_id, "mydesk-discovery-v1 reply" || nonce || phone_id || quic_port)[..16]
+```
+
+- The phone (`discover`) sends the probe to the directed broadcast address of
+  every IPv4 interface (address | !netmask; on the phone's own hotspot this is
+  what reaches the PC, the hotspot is not the default route) and to
+  255.255.255.255, at 0, 0.4 and 0.9 s, and listens for unicast replies
+  (default 1.5 s). Mobile-data interfaces (`rmnet*`, `ccmni*`, `v4-*`) are
+  skipped. Before a Connect, the Android bridge also sends one unicast probe
+  to every host of small Wi-Fi/Ethernet subnets (up to /23) in round two if
+  the PC has not answered yet, in case a network drops broadcasts.
+- The PC (`Responder`, bound to `0.0.0.0:47101` with SO_REUSEADDR so a test
+  PC and the real one can share the port) answers only probes whose tag
+  matches a device in its trust store, by unicast to the probe's source, with
+  its QUIC port (also a random fallback port). The phone dials the reply's
+  source IP on that port with `Dial::Known`.
+- **Privacy:** no name, id or fingerprint is on the wire; nonces are fresh
+  per search, so packets are unlinkable to anyone who doesn't know the ids. A
+  stranger's probe gets no reply. Only a device knowing both ids can check a
+  reply, and a reply is bound to the nonce (an old reply replayed never
+  matches). The ids are not secret keys: the PC's id is in the certificate
+  it shows anyone opening a TLS handshake, and the phone's goes to PCs that
+  pass pinning; someone who knows a paired phone's id can make its PC answer.
+  That is fine for an address hint: **the pinned QUIC handshake remains the
+  only authentication**, and a forged reply can only make the phone try a
+  wrong address.
+- **Limits:** per source address 4 replies/s (burst 8); copies of one probe
+  within 300 ms (the same round via several broadcast addresses) get one
+  reply; 100 probes/s checked overall; at most 256 sources remembered.
+- **Android:** sending broadcast needs only SO_BROADCAST (`set_broadcast`),
+  no permission beyond INTERNET; receiving the unicast reply needs no
+  `WifiManager.MulticastLock` (that lock is only for receiving broadcast or
+  multicast frames as a Wi-Fi client). On Android 17 with targetSdk 37+ it
+  needs ACCESS_LOCAL_NETWORK like the rest of MyDesk. Not yet measured on a
+  real hotspot (`ap0` / `swlan0`), hence the unicast sweep at Connect.
+- **Tests:** `mydesk --headless --discovery-bind 127.0.0.1:0` prints
+  `DISCOVERY <addr>`; `mydesk-fakehost --discover <addr|broadcast>` finds a
+  paired PC without a URI (`tools/e2e.sh` phase `discover`;
+  `DISCOVER_BROADCAST=1` adds a real broadcast phase).
+
 ## Transport
 
 - QUIC (quinn) with rustls on the ring provider. **TLS 1.3 only**, ALPN
@@ -191,7 +240,7 @@ handshake.
   the prototype until they have been audited.
 - Trust-store removal does not drop live sessions. The trust file is plain
   JSON, without integrity protection against local tampering.
-- No rate limiting of connection attempts. Wi-Fi credentials in the offer
+- No rate limiting of connection attempts (discovery replies are limited). Wi-Fi credentials in the offer
   are parsed but not used yet (Phase 2). No 0-RTT, no connection migration
   tuning, no bitrate feedback in the core (`ReceiverReport` is for the apps;
   the Android encoder adapts its bitrate to keyframe requests and its own

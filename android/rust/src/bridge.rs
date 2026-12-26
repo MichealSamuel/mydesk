@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context};
 use mydesk_core::proto::{self, ByeReason, Codec, Control, FileAction, FrameHeader, Hello, Platform, Role};
 use mydesk_core::transport::{self, IncomingFile};
-use mydesk_core::{dial, Dial, DeviceId, FileStatus, FileUpdate, Identity, PairingOffer, Session, SharedTrust, TrustStore};
+use mydesk_core::discovery::{self, Found, Search};
+use mydesk_core::{dial, Dial, DeviceId, FileStatus, FileUpdate, Identity, PairingOffer, Session, SharedTrust, TrustStore, DISCOVERY_PORT};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -41,6 +42,15 @@ const BYE_GRACE: Duration = Duration::from_millis(300);
 /// finish its `Bye` (`Session::close` takes up to 0.5 s), so the PC sees the
 /// old session end before the new one arrives.
 const CLOSE_WAIT: Duration = Duration::from_millis(1500);
+/// A PC found by discovery this recently is dialled at that address without
+/// probing again (Home probes every 5 s while it is visible).
+const DISCOVERED_FRESH: Duration = Duration::from_secs(10);
+/// How long Connect probes for the PC when nothing fresh is known. It stops
+/// as soon as the PC answers (normally within a few ms on a hotspot).
+const DIAL_DISCOVERY: Duration = Duration::from_millis(1200);
+/// Largest subnet swept host by host when broadcasts get no answer (a phone
+/// hotspot is a /24).
+const SWEEP_MAX_HOSTS: u32 = 510;
 
 /// The single tokio runtime shared by every handle.
 pub fn runtime() -> &'static Runtime {
@@ -94,6 +104,13 @@ impl EventQueue {
     }
 }
 
+/// What a dial connects to: a scanned offer, or a trusted device whose
+/// address is looked up (discovery, then the stored addresses) in the task.
+enum DialPlan {
+    Pair(PairingOffer),
+    Known { id: DeviceId, stored: Vec<SocketAddr> },
+}
+
 struct Frame {
     header: FrameHeader,
     data: Vec<u8>,
@@ -143,6 +160,10 @@ pub struct Bridge {
     need_keyframe: AtomicBool,
     /// When `KeyframeRequested` was last emitted for a local drop.
     keyframe_asked: Mutex<Option<Instant>>,
+    /// Trusted PCs that answered a discovery probe: their addresses and when.
+    discovered: Mutex<HashMap<DeviceId, (Vec<SocketAddr>, Instant)>>,
+    /// Tests probe a local responder instead of the broadcast addresses.
+    discovery_targets: Mutex<Option<Vec<SocketAddr>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -175,6 +196,8 @@ impl Bridge {
             frame_seq: AtomicU32::new(0),
             need_keyframe: AtomicBool::new(false),
             keyframe_asked: Mutex::new(None),
+            discovered: Mutex::new(HashMap::new()),
+            discovery_targets: Mutex::new(None),
         }))
     }
 
@@ -222,21 +245,21 @@ impl Bridge {
 
     pub fn dial_uri(self: &Arc<Self>, uri: &str) -> anyhow::Result<()> {
         let offer = PairingOffer::from_uri(uri).context("this is not a MyDesk pairing code")?;
-        let addrs = offer.addrs.clone();
-        self.start_dial(Dial::Pair(offer), addrs);
+        self.start_dial(DialPlan::Pair(offer));
         Ok(())
     }
 
+    /// Reconnect to a trusted PC: at the address discovery finds it at (its
+    /// IP may have changed since the last session), then the stored ones.
     pub fn dial_known(self: &Arc<Self>, id_base32: &str) -> anyhow::Result<()> {
         let id = DeviceId::from_base32(id_base32).context("bad device id")?;
         anyhow::ensure!(lock(&self.trust).contains(&id), "this device is not paired any more");
-        let addrs = self.known_addrs(id_base32);
-        anyhow::ensure!(!addrs.is_empty(), "no known address for this device; scan its code again");
-        self.start_dial(Dial::Known { id, addrs: addrs.clone() }, addrs);
+        let stored = self.known_addrs(id_base32);
+        self.start_dial(DialPlan::Known { id, stored });
         Ok(())
     }
 
-    fn start_dial(self: &Arc<Self>, target: Dial, addrs: Vec<SocketAddr>) {
+    fn start_dial(self: &Arc<Self>, plan: DialPlan) {
         // Ends the current session (Bye) and cancels a dial still in flight.
         self.stop(ByeReason::UserStop, false);
         let seq = {
@@ -249,10 +272,34 @@ impl Bridge {
         let trust = Arc::clone(&self.trust);
         let hello = self.hello();
         let abort = spawn_reporting(self, "dial", async move {
-            if let Some(close) = previous_close {
-                let _ = tokio::time::timeout(CLOSE_WAIT, close).await;
-            }
-            let session = dial(&identity, target, trust, hello).await?;
+            let wait_close = async {
+                if let Some(close) = previous_close {
+                    let _ = tokio::time::timeout(CLOSE_WAIT, close).await;
+                }
+            };
+            let (target, addrs, known) = match plan {
+                DialPlan::Pair(offer) => {
+                    wait_close.await;
+                    let addrs = offer.addrs.clone();
+                    (Dial::Pair(offer), addrs, None)
+                }
+                DialPlan::Known { id, stored } => {
+                    // Look for the PC while the old session says Bye.
+                    let ((), addrs) = tokio::join!(wait_close, me.addrs_for(id, stored));
+                    anyhow::ensure!(!addrs.is_empty(), "not found on this network, and no address is known; scan its code again");
+                    (Dial::Known { id, addrs: addrs.clone() }, addrs, Some(id))
+                }
+            };
+            let session = match dial(&identity, target, trust, hello).await {
+                Ok(s) => s,
+                Err(e) => {
+                    // Probe again on the retry rather than trust a stale answer.
+                    if let Some(id) = known {
+                        lock(&me.discovered).remove(&id);
+                    }
+                    return Err(e);
+                }
+            };
             me.on_connected(seq, session, addrs);
             Ok(())
         });
@@ -625,12 +672,14 @@ impl Bridge {
 
     pub fn trusted_devices_json(&self) -> String {
         let known = self.load_known_addrs();
+        let found = lock(&self.discovered).clone();
         let list: Vec<serde_json::Value> = lock(&self.trust)
             .list()
             .iter()
             .map(|d| {
                 let b32 = d.id.to_base32();
-                let reachable = known.get(&b32).map(|a| !a.is_empty()).unwrap_or(false);
+                let nearby = found.get(&d.id).is_some_and(|(_, at)| at.elapsed() < DISCOVERED_FRESH);
+                let reachable = nearby || known.get(&b32).map(|a| !a.is_empty()).unwrap_or(false);
                 serde_json::json!({
                     "id": b32,
                     "name": d.name,
@@ -638,6 +687,7 @@ impl Bridge {
                     "addedUnix": d.added_unix,
                     "lastSeenUnix": d.last_seen_unix,
                     "hasAddress": reachable,
+                    "nearby": nearby,
                     "color": color_slot(d.color),
                     "platform": d.platform.map(|p| format!("{p:?}")),
                 })
@@ -653,6 +703,7 @@ impl Bridge {
             t.remove(&id);
             t.save().context("save trusted devices")?;
         }
+        lock(&self.discovered).remove(&id);
         let mut known = self.load_known_addrs();
         if known.remove(id_base32).is_some() {
             self.write_known_addrs(&known)?;
@@ -663,6 +714,90 @@ impl Bridge {
             self.stop(ByeReason::UserStop, true);
         }
         Ok(())
+    }
+
+    // ---- discovery -----------------------------------------------------------
+
+    /// `NativeBridge.discover`: probe the local network for trusted PCs for
+    /// up to `timeout_ms` (blocking; call it off the main thread). Returns a
+    /// JSON array of `{id, name, addrs: ["ip:port", ...]}` for the PCs that
+    /// answered, best address first. Never fails: no network gives `[]`.
+    pub fn discover(&self, timeout_ms: u32) -> String {
+        let found = runtime().block_on(self.run_discovery(Duration::from_millis(u64::from(timeout_ms)), None, false));
+        let trust = lock(&self.trust);
+        let mut list: Vec<serde_json::Value> = Vec::new();
+        let mut seen: Vec<DeviceId> = Vec::new();
+        for f in &found {
+            if seen.contains(&f.id) {
+                continue;
+            }
+            seen.push(f.id);
+            let addrs: Vec<String> = found.iter().filter(|g| g.id == f.id).map(|g| g.addr.to_string()).collect();
+            list.push(serde_json::json!({
+                "id": f.id.to_base32(),
+                "name": trust.get(&f.id).map(|d| d.name.clone()).unwrap_or_default(),
+                "addrs": addrs,
+            }));
+        }
+        serde_json::Value::Array(list).to_string()
+    }
+
+    /// Probe for the trusted devices and remember who answered. `until`:
+    /// stop as soon as that device answered; `sweep`: also probe each host
+    /// of small subnets once, in case broadcasts are dropped.
+    async fn run_discovery(&self, timeout: Duration, until: Option<DeviceId>, sweep: bool) -> Vec<Found> {
+        let candidates: Vec<DeviceId> = lock(&self.trust).list().iter().map(|d| d.id).collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let override_targets = lock(&self.discovery_targets).clone();
+        let (targets, sweep) = match override_targets {
+            Some(t) => (t, Vec::new()),
+            None => (
+                discovery::broadcast_targets(DISCOVERY_PORT),
+                if sweep { discovery::sweep_targets(DISCOVERY_PORT, SWEEP_MAX_HOSTS) } else { Vec::new() },
+            ),
+        };
+        let search = Search { me: self.identity.device_id(), candidates, targets, sweep, timeout, until };
+        let found = match discovery::discover(search).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("discovery failed: {e:#}");
+                return Vec::new();
+            }
+        };
+        let now = Instant::now();
+        let mut map = lock(&self.discovered);
+        map.retain(|_, (_, at)| at.elapsed() < DISCOVERED_FRESH * 6);
+        for f in &found {
+            let addrs: Vec<SocketAddr> = found.iter().filter(|g| g.id == f.id).map(|g| g.addr).collect();
+            map.insert(f.id, (addrs, now));
+        }
+        found
+    }
+
+    /// Where to dial trusted device `id`: addresses found by discovery (a
+    /// fresh earlier answer, else a quick probe now), then `stored` ones.
+    /// connect_any races them all; discovered ones go first so they also
+    /// head the list saved after the session starts.
+    async fn addrs_for(&self, id: DeviceId, stored: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let fresh = lock(&self.discovered).get(&id).filter(|(_, at)| at.elapsed() < DISCOVERED_FRESH).map(|(a, _)| a.clone());
+        let mut addrs = match fresh {
+            Some(a) => a,
+            None => {
+                let found = self.run_discovery(DIAL_DISCOVERY, Some(id), true).await;
+                found.into_iter().filter(|f| f.id == id).map(|f| f.addr).collect()
+            }
+        };
+        if addrs.is_empty() {
+            tracing::info!("{id} did not answer discovery; dialling its stored addresses");
+        }
+        for a in stored {
+            if !addrs.contains(&a) {
+                addrs.push(a);
+            }
+        }
+        addrs
     }
 
     // ---- last known addresses ----------------------------------------------
@@ -1003,6 +1138,74 @@ mod tests {
         assert_eq!(b.hello().device_name, "My phone");
         assert!(b.set_device_name("   ").is_err());
         assert_eq!(b.hello().device_name, "My phone");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The PC's IP changed since the last session: discovery finds it at the
+    /// new address, Connect dials that (no QR) and remembers it.
+    #[test]
+    fn discovery_finds_a_moved_pc_and_connect_follows_it() {
+        use mydesk_core::discovery::Responder;
+        use mydesk_core::{Listener, ListenerConfig, TrustedDevice};
+
+        let dir = std::env::temp_dir().join(format!("mydesk-android-discovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = Bridge::new(dir.to_str().unwrap(), "Pixel", 1).unwrap();
+        let pc = Identity::generate();
+        let pc_b32 = pc.device_id().to_base32();
+        // Paired earlier, both ways (as the QR would have done).
+        let paired = |id: DeviceId, name: &str| TrustedDevice { id, name: name.into(), added_unix: 1, last_seen_unix: None, color: 2, platform: None };
+        lock(&b.trust).add(paired(pc.device_id(), "Desk"));
+        let mut pc_trust = TrustStore::in_memory();
+        pc_trust.add(paired(b.identity.device_id(), "Pixel"));
+        let pc_trust = pc_trust.shared();
+        let pc_hello = Hello { platform: Platform::Windows, device_name: "Desk".into(), ..b.hello() };
+
+        let rt = runtime();
+        let listener = rt
+            .block_on(Listener::bind(&pc, ListenerConfig { bind: "127.0.0.1:0".parse().unwrap(), pairing: None, trust: pc_trust.clone(), hello: pc_hello }))
+            .unwrap();
+        let quic = listener.local_addr().unwrap();
+        let sessions = Arc::new(Mutex::new(Vec::new()));
+        let keep = Arc::clone(&sessions);
+        rt.spawn(async move {
+            while let Ok(s) = listener.accept().await {
+                lock(&keep).push(s);
+            }
+        });
+        let responder = {
+            let _g = rt.enter();
+            Responder::bind("127.0.0.1:0".parse().unwrap()).unwrap()
+        };
+        *lock(&b.discovery_targets) = Some(vec![responder.local_addr()]);
+        rt.spawn(responder.run(pc.device_id(), pc_trust, quic.port(), |_, _| {}));
+
+        // Home's probe: the PC and its current address.
+        let json: serde_json::Value = serde_json::from_str(&b.discover(1000)).unwrap();
+        assert_eq!(json, serde_json::json!([{ "id": pc_b32, "name": "Desk", "addrs": [quic.to_string()] }]));
+        let listed: serde_json::Value = serde_json::from_str(&b.trusted_devices_json()).unwrap();
+        assert_eq!((listed[0]["nearby"].as_bool(), listed[0]["hasAddress"].as_bool()), (Some(true), Some(true)));
+
+        // Yesterday's address is stale; nothing discovered is fresh: Connect probes itself.
+        b.save_known_addrs(&pc_b32, &["127.0.0.1:9".parse().unwrap()]).unwrap();
+        lock(&b.discovered).clear();
+        b.dial_known(&pc_b32).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let connected = loop {
+            match b.events.pop(Duration::from_millis(200)) {
+                Some(Event::Connected { peer_id, newly_paired, .. }) => break (peer_id, newly_paired),
+                Some(Event::Error { msg }) => panic!("dial failed: {msg}"),
+                _ => assert!(Instant::now() < deadline, "no Connected event"),
+            }
+        };
+        assert_eq!(connected, (pc_b32.clone(), false));
+        // The working address now comes first, the stale one after it.
+        assert_eq!(b.known_addrs(&pc_b32), vec![quic, "127.0.0.1:9".parse().unwrap()]);
+        b.stop(ByeReason::UserStop, false);
+
+        // A stranger PC (not trusted by the phone) is never reported.
+        lock(&b.trust).remove(&pc.device_id());
+        assert_eq!(b.discover(500), "[]");
         std::fs::remove_dir_all(&dir).ok();
     }
 

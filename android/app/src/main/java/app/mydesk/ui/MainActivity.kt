@@ -52,16 +52,25 @@ import app.mydesk.core.MyDeskCore
 import app.mydesk.files.FileSaver
 import app.mydesk.update.UpdateAction
 import app.mydesk.update.Updater
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 
 private enum class Screen { Home, Scanner, Settings }
 
 private enum class DialogKind { None, Accessibility, Battery, LocalNetwork, Notifications, TypeCode }
 
+/** Home looks for paired PCs on the network this often while it is on screen. */
+private const val DISCOVERY_EVERY_MS = 5_000L
+
 class MainActivity : ComponentActivity() {
     /** Bumped in onResume so setup state (accessibility, battery) is re-read. */
     var resumeTick by mutableIntStateOf(0)
+        private set
+
+    /** Between onResume and onPause: Home's discovery only runs while the app is on screen. */
+    var onScreen by mutableStateOf(false)
         private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -90,6 +99,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         MyDeskCore.uiVisible = true
+        onScreen = true
         resumeTick++
         // Back from "Install unknown apps" or Android's install screen; and the 12-hourly check.
         Updater.onResume(this)
@@ -98,6 +108,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         MyDeskCore.uiVisible = false
+        onScreen = false
         super.onPause()
     }
 }
@@ -130,6 +141,8 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     val connection by MyDeskCore.connection.collectAsState()
     val request by MyDeskCore.request.collectAsState()
     val trusted by MyDeskCore.trusted.collectAsState()
+    val nearby by MyDeskCore.nearby.collectAsState()
+    val searched by MyDeskCore.searched.collectAsState()
     val offers by MyDeskCore.fileOffers.collectAsState()
     val incoming by MyDeskCore.incoming.collectAsState()
     val incomingRate by MyDeskCore.incomingRate.collectAsState()
@@ -193,6 +206,20 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
         if (sharingSince != null && sharingSince != seenSession) {
             seenSession = sharingSince
             sessionHome = false
+        }
+    }
+
+    // Paired PCs on this network (their IP may have changed since the last
+    // session): probe every few seconds while Home is on screen and nothing
+    // is connecting or connected; Connect probes once more by itself.
+    val homeVisible = activity.onScreen && screen == Screen.Home && request == null &&
+        connection is Connection.Idle && trusted.isNotEmpty()
+    LaunchedEffect(homeVisible) {
+        if (!homeVisible || LocalNetwork.needsRequest(activity)) return@LaunchedEffect
+        MyDeskCore.startSearch()
+        while (true) {
+            withContext(Dispatchers.IO) { MyDeskCore.discoverNow() }
+            delay(DISCOVERY_EVERY_MS)
         }
     }
 
@@ -381,6 +408,8 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                             initError = initError,
                             connection = c,
                             trusted = trusted,
+                            nearby = nearby.keys,
+                            searched = searched,
                             outgoing = outgoing,
                             incoming = incoming,
                             incomingRate = incomingRate,

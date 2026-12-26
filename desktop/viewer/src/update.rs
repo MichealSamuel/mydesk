@@ -196,6 +196,22 @@ fn latest_url() -> Option<String> {
     repo().map(|r| format!("https://api.github.com/repos/{r}/releases/latest"))
 }
 
+/// [`fetch_latest`], retried twice on network errors with a fresh
+/// connection. Seen on a phone hotspot: the first DNS lookup fails ("No such
+/// host is known") or a reused connection was cut ("unexpected end of file"),
+/// while a retry seconds later works.
+pub fn fetch_latest_retrying(agent: &ureq::Agent) -> CheckOutcome {
+    let mut outcome = fetch_latest(agent);
+    for delay in [1, 3] {
+        if outcome != CheckOutcome::Offline {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(delay));
+        outcome = fetch_latest(&self::agent());
+    }
+    outcome
+}
+
 /// One check against GitHub (blocking).
 pub fn fetch_latest(agent: &ureq::Agent) -> CheckOutcome {
     let Some(url) = latest_url() else { return CheckOutcome::Failed("This build doesn't know its GitHub repo".into()) };
@@ -363,7 +379,7 @@ impl Updater {
                     };
                     match job {
                         Job::Check => {
-                            let outcome = fetch_latest(&agent);
+                            let outcome = fetch_latest_retrying(&agent);
                             let next = if outcome.reached() { CHECK_EVERY } else { RETRY_OFFLINE };
                             due = crate::config::now_unix() + next;
                             send(UpdateEvent::Checked { manual, outcome });

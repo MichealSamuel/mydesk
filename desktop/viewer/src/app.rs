@@ -43,6 +43,7 @@ const STALL_AFTER: Duration = Duration::from_secs(1);
 pub struct Options {
     pub paths: Paths,
     pub bind: Option<SocketAddr>,
+    pub discovery_bind: Option<SocketAddr>,
     /// Print `URI <uri>` to stdout whenever the offer changes (tests, screenshots).
     pub print_uri: bool,
     /// Minimize the window on the first frame (`--minimized`, Start with Windows).
@@ -292,6 +293,8 @@ pub struct MyDeskApp {
     /// "Start MyDesk when Windows starts" (read from the registry at launch).
     autostart: bool,
     start_minimized: bool,
+    /// Paired phones that sent a discovery probe, and when (Home shows them as nearby).
+    nearby: std::collections::HashMap<DeviceId, Instant>,
 }
 
 impl MyDeskApp {
@@ -321,6 +324,7 @@ impl MyDeskApp {
                 auto_accept: settings.auto_accept_files,
                 known_addrs: settings.known_addrs.clone(),
                 bind: opts.bind,
+                discovery_bind: opts.discovery_bind,
             },
         );
         Self {
@@ -350,6 +354,7 @@ impl MyDeskApp {
             update,
             autostart: cfg!(windows) && crate::system::autostart_enabled(),
             start_minimized: opts.minimized,
+            nearby: Default::default(),
         }
     }
 
@@ -500,6 +505,9 @@ impl MyDeskApp {
                     self.toast(NoticeKind::Error, format!("{peer} didn't start the session"), reason);
                 }
                 UiEvent::BackHome => self.pairing = None,
+                UiEvent::PeerNearby { id } => {
+                    self.nearby.insert(id, Instant::now());
+                }
                 UiEvent::PeerSeen { id, addr } => {
                     self.settings.known_addrs.insert(id.to_base32(), vec![addr]);
                     self.save_settings();

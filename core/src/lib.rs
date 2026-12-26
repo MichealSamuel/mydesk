@@ -31,11 +31,17 @@
 //!   (appended), `Role::shares_screen` / `allows_input`,
 //!   `Session::peer_knows_share_modes`. A host re-sends `SessionDecision`
 //!   mid-session when it stops control or stops / restarts its screen.
+//! - LAN discovery (`discovery`, roadmap step 2): `discovery::Responder`
+//!   (PC) answers probes from trusted devices on UDP `DISCOVERY_PORT`
+//!   (47101); `discovery::discover` (phone) finds trusted PCs and their
+//!   current QUIC address. An address hint only; the QUIC handshake still
+//!   pins keys.
 //!
 //! Behaviour notes for app authors: see `core/README.md` (receiving `Bye`
 //! closes the session; dropping the last `Session` clone closes the
 //! connection; pointer events with a button change go reliably).
 
+pub mod discovery;
 pub mod identity;
 pub mod pairing;
 pub mod proto;
@@ -55,3 +61,5 @@ pub const ALPN: &[u8] = b"mydesk/0";
 
 /// Default UDP port the listener (the device showing the QR) binds to.
 pub const DEFAULT_PORT: u16 = 47100;
+
+pub use discovery::DISCOVERY_PORT;

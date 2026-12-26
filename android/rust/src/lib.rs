@@ -230,6 +230,21 @@ pub extern "system" fn Java_app_mydesk_core_NativeBridge_dialKnown<'caller>(
     })
 }
 
+/// Probe the local network for trusted PCs (blocking, up to `timeoutMs`).
+/// JSON array of `{id, name, addrs}`; `[]` when none answered.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_mydesk_core_NativeBridge_discover<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    timeout_ms: jint,
+) -> jstring {
+    with_bridge!(env, handle, "discover", |e, b| {
+        let json = b.discover(timeout_ms.clamp(0, 10_000) as u32);
+        Ok(e.new_string(json)?.into_raw())
+    })
+}
+
 // ---- session -----------------------------------------------------------------
 
 #[unsafe(no_mangle)]

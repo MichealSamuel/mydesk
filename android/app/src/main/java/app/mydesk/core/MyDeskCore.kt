@@ -183,6 +183,10 @@ object MyDeskCore {
     private const val RECONNECT_WINDOW_MS = 10_000L
     private const val FAILURE_QUIET_MS = 3_000L
     private val RETRY_BACKOFF_MS = longArrayOf(300, 600, 1200, 2400, 4000)
+    /** One discovery round listens this long. */
+    private const val DISCOVERY_MS = 1_500
+    /** A PC stays "Nearby" this long after its last answer (one missed round is fine). */
+    private const val NEARBY_KEEP_MS = 12_000L
 
     @Volatile
     var handle: Long = 0L
@@ -228,6 +232,14 @@ object MyDeskCore {
 
     private val _trusted = MutableStateFlow<List<TrustedDevice>>(emptyList())
     val trusted: StateFlow<List<TrustedDevice>> = _trusted
+
+    /** Paired PCs that answered discovery: id -> `elapsedRealtime` of the last answer. */
+    private val _nearby = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val nearby: StateFlow<Map<String, Long>> = _nearby
+
+    /** A discovery round finished since Home appeared ([startSearch]). */
+    private val _searched = MutableStateFlow(false)
+    val searched: StateFlow<Boolean> = _searched
 
     private val _outgoing = MutableStateFlow<OutgoingBatch?>(null)
 
@@ -751,6 +763,42 @@ object MyDeskCore {
 
     fun say(msg: String) {
         _messages.tryEmit(msg)
+    }
+
+    // ---- discovery ---------------------------------------------------------
+
+    /** Home appeared: until a round finishes, rows show their last-seen line. */
+    fun startSearch() {
+        val now = SystemClock.elapsedRealtime()
+        _nearby.value = _nearby.value.filterValues { now - it < NEARBY_KEEP_MS }
+        _searched.value = false
+    }
+
+    /**
+     * One discovery round (about 1.5 s, blocking: call it off the main
+     * thread). Updates [nearby] and, when a PC with no stored address turned
+     * up, the trusted list (its Connect button).
+     */
+    fun discoverNow() {
+        val h = handle.takeIf { it != 0L } ?: return
+        if (_trusted.value.isEmpty()) return
+        val json = try {
+            NativeBridge.discover(h, DISCOVERY_MS)
+        } catch (t: Throwable) {
+            Log.w(TAG, "discover failed", t)
+            null
+        } ?: return
+        val found = try {
+            val arr = JSONArray(json)
+            (0 until arr.length()).map { arr.getJSONObject(it).getString("id") }
+        } catch (e: JSONException) {
+            Log.e(TAG, "bad discovery result", e)
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        _nearby.value = _nearby.value.filterValues { now - it < NEARBY_KEEP_MS } + found.associateWith { now }
+        _searched.value = true
+        if (found.any { id -> _trusted.value.any { it.id == id && !it.hasAddress } }) main.post { refreshTrusted() }
     }
 
     // ---- actions (main thread) ---------------------------------------------
