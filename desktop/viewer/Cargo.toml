@@ -24,3 +24,8 @@ qrcode = { version = "0.15", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
 sha2 = "0.10"
+# HTTPS for the update check only (rustls + ring like quinn, no OpenSSL: the
+# Windows build is also cross-compiled with mingw). ~3.3: later ureq needs
+# rustls 0.23.48+, which deprecates the ring provider that core uses.
+ureq = { version = "~3.3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

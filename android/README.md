@@ -65,8 +65,9 @@ covers:
 - a local stop with ScreenLocked;
 - forget.
 
-CI (`.github/workflows/android.yml`) runs these tests, builds the `.so` with
-cargo-ndk, then runs `./gradlew assembleDebug lint` and uploads the APK.
+CI (`.github/workflows/release.yml`, job `android`) runs these tests, builds
+the `.so` with cargo-ndk, then runs `./gradlew assembleDebug lint` and
+publishes the APK as `MyDesk.apk` in the GitHub Release "MyDesk build N".
 
 ## Design system (v2)
 

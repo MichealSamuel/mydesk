@@ -44,8 +44,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -53,6 +55,9 @@ import app.mydesk.AppSettings
 import app.mydesk.ThemeChoice
 import app.mydesk.ThemeId
 import app.mydesk.core.MyDeskCore
+import app.mydesk.update.UpdateAction
+import app.mydesk.update.UpdatePhase
+import app.mydesk.update.UpdateState
 import kotlinx.coroutines.delay
 
 data class SetupState(
@@ -70,7 +75,8 @@ private fun ThemeChoice.blurb(): String = when (this) {
 
 /**
  * Settings: Appearance (theme, switches live), this device's colour, its
- * name, and the setup checks (remote control, battery, notifications).
+ * name, the setup checks (remote control, battery, notifications) and
+ * updates (build number, Check for updates). [sessionLive]: Update waits.
  */
 @Composable
 fun SettingsScreen(
@@ -88,6 +94,9 @@ fun SettingsScreen(
     onControl: () -> Unit,
     onBattery: () -> Unit,
     onNotifications: () -> Unit,
+    update: UpdateState,
+    sessionLive: Boolean,
+    onUpdateAction: (UpdateAction) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -216,11 +225,17 @@ fun SettingsScreen(
             SetupRow("Notifications", if (setup.notificationsOk) "On" else "Off · you may miss requests", setup.notificationsOk, "Allow", onNotifications)
         }
 
+        // Updates
+        SectionLabel("Updates", Modifier.padding(top = 10.dp))
+        UpdatesCard(update, onUpdateAction)
+        if (update.available != null) UpdateCard(update, live = sessionLive, onAction = onUpdateAction, showLater = false)
+
         // About
         SectionLabel("This phone's fingerprint", Modifier.padding(top = 10.dp))
         Text(fingerprint.ifEmpty { "—" }, style = t.type.code, color = t.ink)
         Text(
-            "Your PC shows the same code when you pair. MyDesk has no account and sends no telemetry; everything stays on your local network.",
+            "Your PC shows the same code when you pair. MyDesk has no account and sends no telemetry; everything stays on " +
+                "your local network. The only internet request is the update check (and download) from GitHub.",
             style = t.type.caption,
             color = t.ink2,
         )
@@ -291,6 +306,63 @@ private fun openOverlaySettings(context: Context) {
         } catch (e2: ActivityNotFoundException) {
             MyDeskCore.say("Could not open Settings")
         }
+    }
+}
+
+/** Settings > Updates: this build, where the check stands, and "Check for updates". */
+@Composable
+private fun UpdatesCard(update: UpdateState, onAction: (UpdateAction) -> Unit) {
+    val t = MyDeskTheme.tokens
+    val available = update.available
+    val upToDate = update.canCheck && !update.checking && available == null && update.lastCheckedMs > 0
+    val status = when {
+        !update.canCheck -> "Built outside GitHub Releases, so it doesn't check for updates."
+        update.checking -> "Checking GitHub…"
+        available != null -> "Build ${available.build} is ready"
+        update.lastCheckedMs > 0 -> "Up to date · checked ${ago(update.lastCheckedMs)}"
+        else -> "Checks GitHub at most twice a day, only when this phone is online."
+    }
+    MdCard(spacing = 12.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (update.ownBuild > 0) "MyDesk build ${update.ownBuild}" else "MyDesk development build",
+                    style = t.type.bodyStrong,
+                    color = t.ink,
+                )
+                Text(
+                    status,
+                    style = t.type.caption,
+                    color = if (upToDate) t.onlineText else t.ink2,
+                    modifier = Modifier.padding(top = 2.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+            if (update.canCheck) {
+                MdButton(
+                    if (update.checking) "Checking…" else "Check for updates",
+                    { onAction(UpdateAction.Check) },
+                    kind = ButtonKind.Tonal,
+                    height = 40.dp,
+                    fill = false,
+                    enabled = !update.checking && update.phase == UpdatePhase.Idle,
+                    fontSize = 14,
+                )
+            }
+        }
+        // Problems from the manual check (no release, private repo, offline...). Success shows in the status line.
+        val note = update.note
+        if (note != null && note.problem) CautionNote(note.text)
+    }
+}
+
+/** "just now", "5 min ago", "3 h ago", then days. */
+private fun ago(wallMs: Long): String {
+    val d = (System.currentTimeMillis() - wallMs).coerceAtLeast(0L)
+    return when {
+        d < 60_000L -> "just now"
+        d < 3_600_000L -> "${d / 60_000L} min ago"
+        d < 86_400_000L -> "${d / 3_600_000L} h ago"
+        else -> relativeDay(wallMs / 1000L)
     }
 }
 

@@ -1,6 +1,10 @@
 //! MyDesk desktop app (Windows, macOS, Linux). Phase 0: the PC shows the
 //! pairing QR, listens, and views / controls the phone.
 
+// No console window next to the app on Windows; CLI runs attach to the
+// terminal they came from (`system::attach_parent_console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod backend;
 mod config;
@@ -10,7 +14,9 @@ mod input;
 mod qr;
 mod session;
 mod sig;
+mod system;
 mod theme;
+mod update;
 mod video;
 mod widgets;
 
@@ -64,18 +70,20 @@ struct Cli {
     /// GUI: initial window size, e.g. 1280x840.
     #[arg(long, default_value = "1280x840")]
     size: String,
+    /// GUI: start with the window minimized ("Start MyDesk when Windows starts").
+    #[arg(long)]
+    minimized: bool,
 }
 
 fn main() {
+    // Anything but a plain launch (or the autostart's --minimized) is a
+    // terminal run: print there. Before parsing, so --help shows too.
+    if std::env::args().skip(1).any(|a| a != "--minimized") {
+        system::attach_parent_console();
+    }
     let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu=warn,winit=warn".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
     let paths = config::Paths::resolve(cli.config_dir.as_deref());
+    system::init_logging(Some(&paths.logs()));
 
     if cli.headless {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
@@ -114,9 +122,9 @@ fn main() {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    let opts = app::Options { paths, bind: cli.bind, print_uri: cli.print_uri };
+    let opts = app::Options { paths, bind: cli.bind, print_uri: cli.print_uri, minimized: cli.minimized };
     if let Err(e) = eframe::run_native("MyDesk", options, Box::new(|cc| Ok(Box::new(app::MyDeskApp::new(cc, opts))))) {
-        eprintln!("mydesk: {e}");
+        tracing::error!("mydesk: {e}");
         std::process::exit(1);
     }
 }

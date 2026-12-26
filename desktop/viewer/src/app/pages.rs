@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, Sense, Stroke, StrokeKind, Vec2};
 
 use super::{MyDeskApp, Page};
-use crate::backend::Cmd;
+use crate::backend::{Cmd, NoticeKind};
 use crate::config::{self, ThemePref};
 use crate::icons::{self, Icon};
 use crate::sig::{self, Avatar, Kind, Link, LinkState, Presence};
 use crate::theme::{Theme, ThemeId, NIGHT_STUDIO, PRECISION_LIGHT};
+use crate::update::{self, Download};
 use crate::widgets::{self, Btn};
 
 impl MyDeskApp {
@@ -83,7 +84,7 @@ impl MyDeskApp {
         ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(w);
             ui.spacing_mut().item_spacing.y = 8.0;
-            Self::page_title(ui, t, "Settings", "This PC's name, colour and look. Stored on this PC only.");
+            Self::page_title(ui, t, "Settings", "This PC's name, colour, look and updates. Stored on this PC only.");
             t.card_frame().inner_margin(Margin::same(28)).show(ui, |ui| {
                 ui.set_width(w - 58.0);
                 let inner = ui.available_width();
@@ -171,11 +172,156 @@ impl MyDeskApp {
                 });
                 ui.add_space(18.0);
                 widgets::rule(ui, t);
+                ui.add_space(18.0);
+
+                widgets::section_label(ui, t, 5, "Updates");
+                self.updates_settings(ui, t, inner);
+                ui.add_space(18.0);
+                widgets::rule(ui, t);
+                ui.add_space(18.0);
+
+                widgets::section_label(ui, t, 6, "Logs");
+                self.logs_settings(ui, t);
+                ui.add_space(18.0);
+                widgets::rule(ui, t);
                 ui.add_space(12.0);
                 ui.label(t.ty.mono_small.rich(&format!("Fingerprint {}  ·  UDP port {}", self.fingerprint, self.port), t.ink3));
                 ui.label(t.ty.small.rich(&format!("Identity, paired devices and settings live in {}", self.paths.dir.display()), t.ink3));
             });
         });
+    }
+
+    /// Build number, Check for updates, the available build, Start with Windows.
+    fn updates_settings(&mut self, ui: &mut egui::Ui, t: &'static Theme, inner: f32) {
+        let enabled = update::enabled();
+        let available = self.update_available().cloned();
+        let now = config::now_unix();
+        let mut check = false;
+        let mut get = false;
+        ui.horizontal(|ui| {
+            let left = (inner - 200.0).max(200.0);
+            ui.allocate_ui_with_layout(vec2(left, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(left);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let title = if update::build() > 0 { format!("MyDesk build {}", update::build()) } else { "MyDesk development build".to_string() };
+                ui.label(t.ty.row.rich(&title, t.ink));
+                let status = if !enabled {
+                    "Built on this PC, not by GitHub: updates are off.".to_string()
+                } else if let Some(r) = &available {
+                    format!("Build {} is available", r.build)
+                } else if self.update.no_release {
+                    "No release found on GitHub".to_string()
+                } else if self.settings.update_checked_unix > 0 {
+                    format!("Up to date \u{b7} checked {}", widgets::ago(self.settings.update_checked_unix, now))
+                } else {
+                    "Not checked yet".to_string()
+                };
+                let col = if available.is_some() { t.online_text } else { t.ink2 };
+                ui.label(t.ty.caption.rich(&status, col));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if enabled {
+                    if self.update.checking {
+                        ui.label(t.ty.caption.rich("Checking\u{2026}", t.ink2));
+                        super::chrome::spinner(ui, t, 18.0, self.settings.reduce_motion);
+                    } else if Btn::new(widgets::Kind::Secondary, "Check for updates").icon(Icon::Refresh).show(ui, t).clicked() {
+                        check = true;
+                    }
+                }
+            });
+        });
+        // A manual check's problem (its good news is in the status line).
+        if let Some((true, note)) = &self.update.note {
+            ui.label(t.ty.caption.rich(note, t.caution_text));
+        }
+        if let Some(r) = &available {
+            let installed = self.update.installed && cfg!(windows) && r.setup.is_some();
+            ui.add_space(4.0);
+            let (lines, more) = update::whats_new(&r.notes, 6);
+            if !lines.is_empty() {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(t.ty.label.rich("What's new", t.ink3));
+                    ui.add_space(2.0);
+                    for l in &lines {
+                        ui.label(t.ty.small.rich(l, t.ink2));
+                    }
+                    if more {
+                        ui.label(t.ty.small.rich("\u{2026}", t.ink3));
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            match &self.update.download {
+                Download::Running { done, total } => {
+                    let f = if *total > 0 { (*done as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    super::home::progress_bar(ui, t, inner.min(420.0), f);
+                    ui.label(t.ty.caption.rich(&format!("Downloading {} of {}\u{2026}", widgets::human_bytes(*done), widgets::human_bytes(*total)), t.ink2));
+                }
+                Download::Ready(_) => {
+                    ui.label(t.ty.caption.rich("Starting the installer\u{2026}", t.ink2));
+                }
+                d => {
+                    if let Download::Failed(e) = d {
+                        ui.label(t.ty.caption.rich(e, t.caution_text));
+                    }
+                    let label = if installed { format!("Update to build {}", r.build) } else { format!("Download build {}", r.build) };
+                    if self.session.is_some() {
+                        ui.label(t.ty.caption.rich("Finish the session first.", t.ink2));
+                    } else if Btn::new(widgets::Kind::Primary, &label).icon(Icon::Download).show(ui, t).clicked() {
+                        get = true;
+                    }
+                    if !installed {
+                        widgets::secondary_caption(ui, t, "This copy isn't installed: the release page opens in your browser.");
+                    }
+                }
+            }
+        }
+        widgets::secondary_caption(
+            ui,
+            t,
+            "MyDesk asks GitHub for a new build at most twice a day, only when this PC is online. Nothing else goes online.",
+        );
+        if cfg!(windows) {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let mut on = self.autostart;
+                if widgets::switch(ui, t, &mut on).changed() {
+                    self.set_autostart(on);
+                }
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(t.ty.row.rich("Start MyDesk when Windows starts", t.ink));
+                    ui.label(t.ty.caption.rich("Opens minimized, ready for your phone to connect.", t.ink2));
+                });
+            });
+        }
+        if check {
+            self.update.check_now();
+        }
+        if get {
+            self.start_update();
+        }
+    }
+
+    /// Open logs folder / Copy log, for reporting problems.
+    fn logs_settings(&mut self, ui: &mut egui::Ui, t: &'static Theme) {
+        let dir = self.paths.logs();
+        ui.horizontal(|ui| {
+            if Btn::new(widgets::Kind::Secondary, "Open logs folder").icon(Icon::Folder).show(ui, t).clicked() {
+                let _ = std::fs::create_dir_all(&dir);
+                config::open_folder(&dir);
+            }
+            if Btn::new(widgets::Kind::Secondary, "Copy log").show(ui, t).clicked() {
+                let text = crate::system::log_tail(&dir, crate::system::COPY_LINES);
+                let n = text.lines().count();
+                ui.ctx().copy_text(text);
+                self.toast(NoticeKind::Success, "Log copied", format!("The last {n} lines are on the clipboard. Paste them to the developer."));
+            }
+        });
+        widgets::secondary_caption(ui, t, "If something goes wrong, Copy log and paste it to the developer. Logs stay on this PC.");
+        ui.label(t.ty.small.rich(&dir.display().to_string(), t.ink3));
     }
 
     fn colour_picker(&mut self, ui: &mut egui::Ui, t: &'static Theme) {

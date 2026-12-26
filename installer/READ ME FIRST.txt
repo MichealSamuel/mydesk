@@ -1,0 +1,31 @@
+MyDesk for Windows - portable copy
+==================================
+
+Easiest: install MyDesk with MyDesk-Setup.exe from the same GitHub release
+(no admin needed). An installed MyDesk updates itself from Settings or from
+the banner on its home screen. This portable copy can't replace itself: when
+a new build is out it opens the release page instead.
+
+Keep these files together in one folder.
+
+1) Start MyDesk
+   Double-click mydesk.exe.
+   - If Windows shows "Windows protected your PC", click "More info", then "Run anyway".
+     (This appears because the app isn't signed yet.)
+   - If Windows Firewall asks, tick "Private networks" and click Allow.
+
+2) Try it without a phone
+   Double-click "Try with a test phone.bat".
+   - MyDesk opens, a simulated phone connects by itself, and a moving test picture appears.
+   - Click and type on the picture, drag a file onto it, and press Stop when you're done.
+   - Files the test phone receives go to %TEMP%\mydesk-fakehost-downloads.
+
+3) Use it with your Android phone
+   Install MyDesk.apk from the same release on the phone, open it and scan the QR code
+   shown on your PC. Both devices must be on the same Wi-Fi (no internet needed).
+
+4) Something wrong?
+   Settings > Logs > Copy log, then paste it to the developer.
+   Logs are in %LOCALAPPDATA%\MyDesk\logs.
+
+Your PC's MyDesk settings and paired devices are kept in %APPDATA%\MyDesk.

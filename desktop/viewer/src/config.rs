@@ -14,17 +14,27 @@ pub const APP_DIR: &str = "MyDesk";
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub dir: PathBuf,
+    /// Set by `--config-dir` / `$MYDESK_CONFIG_DIR` (tests, the test-phone
+    /// .bat): logs then stay in that folder too.
+    pub custom: bool,
 }
 
 impl Paths {
     /// `override_dir`, else `$MYDESK_CONFIG_DIR`, else `<OS config dir>/MyDesk`.
     pub fn resolve(override_dir: Option<&Path>) -> Self {
-        let dir = override_dir
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("MYDESK_CONFIG_DIR").map(PathBuf::from))
-            .or_else(|| dirs::config_dir().map(|d| d.join(APP_DIR)))
-            .unwrap_or_else(|| PathBuf::from(".mydesk"));
-        Self { dir }
+        let custom = override_dir.map(Path::to_path_buf).or_else(|| std::env::var_os("MYDESK_CONFIG_DIR").map(PathBuf::from));
+        match custom {
+            Some(dir) => Self { dir, custom: true },
+            None => Self { dir: dirs::config_dir().map(|d| d.join(APP_DIR)).unwrap_or_else(|| PathBuf::from(".mydesk")), custom: false },
+        }
+    }
+
+    /// `%LOCALAPPDATA%\MyDesk\logs` (Linux: `~/.local/share/MyDesk/logs`).
+    pub fn logs(&self) -> PathBuf {
+        match dirs::data_local_dir() {
+            Some(d) if !self.custom => d.join(APP_DIR).join("logs"),
+            _ => self.dir.join("logs"),
+        }
     }
 
     pub fn ensure(&self) -> anyhow::Result<()> {
@@ -80,6 +90,10 @@ pub struct Settings {
     pub known_addrs: BTreeMap<String, Vec<SocketAddr>>,
     /// Newest first, capped at [`RECENT_MAX`].
     pub recent: Vec<RecentTransfer>,
+    /// When GitHub last answered an update check (unix seconds; 12 h throttle).
+    pub update_checked_unix: u64,
+    /// The newest release seen then, if it is newer than this build.
+    pub update_latest: Option<crate::update::Release>,
 }
 
 pub const RECENT_MAX: usize = 50;
@@ -114,6 +128,8 @@ impl Default for Settings {
             auto_accept_files: false,
             known_addrs: BTreeMap::new(),
             recent: Vec::new(),
+            update_checked_unix: 0,
+            update_latest: None,
         }
     }
 }

@@ -30,10 +30,20 @@ android {
         // runtime flow is already written (LocalNetwork.kt) and switches on
         // automatically when this becomes 37 (also uncomment the manifest entry).
         targetSdk = 36
-        // CI builds count up with the GitHub run number so each APK is a newer version.
-        val ciRun = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull()
-        versionCode = ciRun ?: 1
-        versionName = "0.1." + (ciRun ?: 0)
+        // release.yml exports MYDESK_BUILD (1000 + run number, above every old
+        // android.yml build) so each release installs over the last one. Older
+        // CI setups only have GITHUB_RUN_NUMBER; local builds are 1.
+        val mydeskBuild = providers.environmentVariable("MYDESK_BUILD").orNull?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+        val ciRun = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.trim()?.toIntOrNull()
+        versionCode = mydeskBuild ?: ciRun ?: 1
+        versionName = "1.0." + (mydeskBuild ?: ciRun ?: 0)
+        // The in-app updater (update/Updater.kt) compares release tags build-<N> with
+        // MYDESK_BUILD; 0 (any build without it) never checks for updates.
+        buildConfigField("int", "MYDESK_BUILD", (mydeskBuild ?: 0).toString())
+        // "owner/repo" from Actions; only those characters, so it is always a valid Java string.
+        val repo = providers.environmentVariable("GITHUB_REPOSITORY").orNull?.trim().orEmpty()
+            .filter { it.isLetterOrDigit() || it in "-_./" }
+        buildConfigField("String", "GITHUB_REPOSITORY", "\"$repo\"")
     }
 
     buildTypes {
@@ -50,6 +60,8 @@ android {
 
     buildFeatures {
         compose = true
+        // BuildConfig.MYDESK_BUILD / GITHUB_REPOSITORY for the updater.
+        buildConfig = true
     }
 
     packaging {

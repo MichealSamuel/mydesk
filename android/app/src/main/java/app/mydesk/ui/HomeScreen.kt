@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,9 +33,11 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,6 +48,9 @@ import app.mydesk.core.FileItem
 import app.mydesk.core.OutgoingBatch
 import app.mydesk.core.Rate
 import app.mydesk.core.TrustedDevice
+import app.mydesk.update.UpdateAction
+import app.mydesk.update.UpdatePhase
+import app.mydesk.update.UpdateState
 
 /** This phone, as the renderers draw it. */
 fun me(name: String, color: Int) = DeviceIdentity(name, color, DeviceKind.Phone)
@@ -78,6 +84,8 @@ fun HomeScreen(
     onCancelConnect: () -> Unit,
     onSendFiles: () -> Unit,
     onSettings: () -> Unit,
+    update: UpdateState,
+    onUpdateAction: (UpdateAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val t = MyDeskTheme.tokens
@@ -135,6 +143,11 @@ fun HomeScreen(
         }
 
         ConnectionCard(connection, myself, onDisconnect, onCancelConnect)
+
+        // A new build: calm, dismissable ("Later" hides it for a day; Settings still has it).
+        if (update.available != null && (update.phase != UpdatePhase.Idle || !update.snoozed)) {
+            UpdateCard(update, live = connection is Connection.Sharing, onAction = onUpdateAction)
+        }
 
         val from = when (connection) {
             is Connection.Connected -> connection.peer
@@ -334,5 +347,105 @@ private fun GestureRow() {
             )
         }
         SwitchMark(checked = false, enabled = false)
+    }
+}
+
+/**
+ * "MyDesk build N is ready" (Home and Settings): what's new, then Update /
+ * Later, the download, the one-time "Install unknown apps" step, and the
+ * hand-off to Android. [live]: a session is running, so Update waits.
+ */
+@Composable
+fun UpdateCard(update: UpdateState, live: Boolean, onAction: (UpdateAction) -> Unit, showLater: Boolean = true) {
+    val rel = update.available ?: return
+    val t = MyDeskTheme.tokens
+    val phase = update.phase
+    MdCard(spacing = 14.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconTile(MdIcons.ArrowDown)
+            Column(Modifier.padding(start = 12.dp).weight(1f)) {
+                Text("MyDesk build ${rel.build} is ready", style = t.type.itemTitle, color = t.ink)
+                val sub = when (phase) {
+                    is UpdatePhase.Downloading -> if (phase.total > 0) {
+                        "Downloading · ${formatSize(phase.done)} of ${formatSize(phase.total)}"
+                    } else {
+                        "Downloading · ${formatSize(phase.done)}"
+                    }
+                    UpdatePhase.NeedsPermission -> "One more step"
+                    UpdatePhase.Installing -> "Handing over to Android…"
+                    UpdatePhase.Idle -> when {
+                        live -> "Finish the session first: updating restarts MyDesk"
+                        update.ownBuild > 0 -> "You have build ${update.ownBuild}"
+                        else -> "A new build is out"
+                    }
+                }
+                Text(
+                    sub,
+                    style = t.type.caption,
+                    color = t.ink2,
+                    modifier = Modifier.padding(top = 2.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+        }
+
+        if (phase == UpdatePhase.NeedsPermission) {
+            Text(
+                "Android asks once before an app can install its own updates. On the next screen, switch on " +
+                    "\"Allow from this source\", then come back to MyDesk.",
+                style = t.type.caption,
+                color = t.ink2,
+            )
+        } else if (rel.notes.isNotBlank()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                SectionLabel("What's new")
+                Text(rel.notes, style = t.type.caption, color = t.ink2, maxLines = 8, overflow = TextOverflow.Ellipsis)
+            }
+        }
+
+        when (phase) {
+            is UpdatePhase.Downloading -> {
+                val fraction = if (phase.total > 0) (phase.done.toFloat() / phase.total).coerceIn(0f, 1f) else 0f
+                ProgressTrack(fraction)
+                MdButton("Cancel", { onAction(UpdateAction.Cancel) }, kind = ButtonKind.Secondary, height = 44.dp, icon = MdIcons.Close, iconSize = 16.dp)
+            }
+            UpdatePhase.NeedsPermission -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MdButton("Open settings", { onAction(UpdateAction.AllowInstalls) }, modifier = Modifier.weight(1f), height = 48.dp)
+                if (showLater) {
+                    MdButton("Later", { onAction(UpdateAction.Later) }, modifier = Modifier.weight(1f), kind = ButtonKind.Secondary, height = 48.dp)
+                }
+            }
+            // Only an escape hatch: normally Android's confirmation takes over from here.
+            UpdatePhase.Installing -> MdButton("Cancel", { onAction(UpdateAction.Cancel) }, kind = ButtonKind.Secondary, height = 44.dp)
+            UpdatePhase.Idle -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MdButton(
+                    "Update",
+                    { onAction(UpdateAction.Update) },
+                    modifier = Modifier.weight(1f),
+                    height = 48.dp,
+                    enabled = !live,
+                    icon = MdIcons.ArrowDown,
+                    iconSize = 18.dp,
+                )
+                if (showLater) {
+                    MdButton("Later", { onAction(UpdateAction.Later) }, modifier = Modifier.weight(1f), kind = ButtonKind.Secondary, height = 48.dp)
+                }
+            }
+        }
+    }
+}
+
+/** A thin determinate bar (the theme's accent on its sunk track). */
+@Composable
+private fun ProgressTrack(fraction: Float) {
+    val t = MyDeskTheme.tokens
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(6.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(t.sunk)
+            .semantics { progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f) },
+    ) {
+        Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(t.accent))
     }
 }

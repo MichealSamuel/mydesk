@@ -13,11 +13,16 @@ use crate::config::{self, RecentTransfer};
 use crate::icons::{self, Icon};
 use crate::sig::{self, Avatar, Kind, Link, LinkState, Presence};
 use crate::theme::{alpha, mix, QrFrame, Theme};
+use crate::update::{self, Download};
 use crate::widgets::{self, Btn, ChipStyle};
 
 impl MyDeskApp {
     pub(super) fn home(&mut self, ui: &mut egui::Ui, t: &'static Theme, content: f32) {
         let gap = t.home_gap;
+        if self.update_available().is_some() && !self.update.later && self.session.is_none() {
+            self.update_banner(ui, t, content);
+            ui.add_space(gap.min(24.0));
+        }
         let left_w = (content * 0.36).clamp(320.0, if t.section_cards { 400.0 } else { 392.0 });
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -43,6 +48,101 @@ impl MyDeskApp {
                 }, |ui| self.recent_transfers(ui, t, 5));
             });
         });
+    }
+
+    /// "MyDesk build N is ready": a calm card above Home, never during a session.
+    fn update_banner(&mut self, ui: &mut egui::Ui, t: &'static Theme, content: f32) {
+        let Some(r) = self.update_available().cloned() else { return };
+        let installed = self.update.installed && cfg!(windows) && r.setup.is_some();
+        let (lines, more) = update::whats_new(&r.notes, 6);
+        let mut act = None;
+        t.card_frame().inner_margin(Margin::symmetric(22, 18)).show(ui, |ui| {
+            ui.set_width(content - 46.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let (r_icon, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                let p = ui.painter();
+                p.circle_filled(r_icon.center(), 20.0, t.accent_tint);
+                icons::paint(p, Icon::Download, Rect::from_center_size(r_icon.center(), Vec2::splat(18.0)), t.accent_ink);
+                let buttons_w = 230.0;
+                let text_w = (ui.available_width() - buttons_w - 16.0).max(200.0);
+                ui.allocate_ui_with_layout(vec2(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(text_w);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.add_space(1.0);
+                    ui.label(t.ty.item.rich(&format!("MyDesk build {} is ready", r.build), t.ink));
+                    match &self.update.download {
+                        Download::Running { done, total } => {
+                            let f = if *total > 0 { (*done as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                            ui.add_space(4.0);
+                            progress_bar(ui, t, text_w.min(420.0), f);
+                            let of = if *total > 0 { format!(" of {}", widgets::human_bytes(*total)) } else { String::new() };
+                            ui.label(t.ty.caption.rich(&format!("Downloading {}{of}\u{2026}", widgets::human_bytes(*done)), t.ink2));
+                        }
+                        Download::Ready(_) => {
+                            ui.label(t.ty.caption.rich("Starting the installer. MyDesk closes and opens again by itself.", t.ink2));
+                        }
+                        Download::Failed(e) => {
+                            ui.label(t.ty.caption.rich(e, t.caution_text));
+                        }
+                        Download::Idle => {
+                            let how = if installed {
+                                "Update installs it in a few seconds and opens MyDesk again. Paired devices and settings stay."
+                            } else {
+                                "This copy isn't installed, so Download opens the release page. Get MyDesk-Setup.exe there to update by yourself next time."
+                            };
+                            ui.label(t.ty.caption.rich(how, t.ink2));
+                        }
+                    }
+                    if !lines.is_empty() {
+                        ui.add_space(2.0);
+                        let label = if self.update.expanded { "Hide what's new" } else { "What's new" };
+                        if widgets::link(ui, t, label).clicked() {
+                            self.update.expanded = !self.update.expanded;
+                        }
+                        if self.update.expanded {
+                            Frame::NONE.inner_margin(Margin { left: 2, right: 0, top: 2, bottom: 0 }).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                for l in &lines {
+                                    ui.label(t.ty.small.rich(l, t.ink2));
+                                }
+                                if more {
+                                    ui.label(t.ty.small.rich("\u{2026}", t.ink3));
+                                }
+                            });
+                        }
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    match &self.update.download {
+                        Download::Running { .. } | Download::Ready(_) => {}
+                        Download::Failed(_) => {
+                            if Btn::new(widgets::Kind::Ghost, "Later").show(ui, t).clicked() {
+                                act = Some(false);
+                            }
+                            if Btn::new(widgets::Kind::Primary, "Try again").icon(Icon::Refresh).show(ui, t).clicked() {
+                                act = Some(true);
+                            }
+                        }
+                        Download::Idle => {
+                            if Btn::new(widgets::Kind::Ghost, "Later").show(ui, t).clicked() {
+                                act = Some(false);
+                            }
+                            let label = if installed { "Update" } else { "Download" };
+                            if Btn::new(widgets::Kind::Primary, label).icon(Icon::Download).show(ui, t).clicked() {
+                                act = Some(true);
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        match act {
+            Some(true) => self.start_update(),
+            Some(false) => self.update.later = true,
+            None => {}
+        }
     }
 
     fn this_pc(&mut self, ui: &mut egui::Ui, t: &'static Theme, w: f32) {
@@ -607,4 +707,15 @@ fn add_tile(ui: &mut egui::Ui, t: &Theme, w: f32) -> egui::Response {
     p.galley(gr2.min, g, t.ink2);
     let _ = StrokeKind::Inside;
     resp
+}
+
+/// A thin determinate bar (update download).
+pub(super) fn progress_bar(ui: &mut egui::Ui, t: &Theme, w: f32, f: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(3), t.sunk);
+    if f > 0.0 {
+        let fill = Rect::from_min_size(rect.min, vec2((w * f).max(6.0), rect.height()));
+        p.rect_filled(fill, CornerRadius::same(3), t.accent);
+    }
 }

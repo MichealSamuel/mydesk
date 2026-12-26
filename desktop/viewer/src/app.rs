@@ -29,6 +29,7 @@ use crate::qr::QrModules;
 use crate::session::{FileFailure, SessionEvent, XferId};
 use crate::sig::{Avatar, HeroPhase, Kind, Presence};
 use crate::theme::{self, Theme, ThemeId};
+use crate::update::{self, CheckOutcome, Download, UpdateEvent, UpdateUi};
 use crate::video::VideoDecoder;
 use crate::widgets;
 
@@ -44,6 +45,8 @@ pub struct Options {
     pub bind: Option<SocketAddr>,
     /// Print `URI <uri>` to stdout whenever the offer changes (tests, screenshots).
     pub print_uri: bool,
+    /// Minimize the window on the first frame (`--minimized`, Start with Windows).
+    pub minimized: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +288,10 @@ pub struct MyDeskApp {
     name_edit: String,
     dl_edit: String,
     applied_theme: Option<ThemeId>,
+    update: UpdateUi,
+    /// "Start MyDesk when Windows starts" (read from the registry at launch).
+    autostart: bool,
+    start_minimized: bool,
 }
 
 impl MyDeskApp {
@@ -298,6 +305,12 @@ impl MyDeskApp {
             }
         }
         theme::install_fonts(&cc.egui_ctx);
+        let update = UpdateUi::new(&cc.egui_ctx, settings.update_checked_unix);
+        // A release seen before this build was installed is no longer news.
+        if settings.update_latest.as_ref().is_some_and(|r| r.build <= update::build()) {
+            settings.update_latest = None;
+            let _ = settings.save(&opts.paths.settings());
+        }
         let backend = Backend::start(
             cc.egui_ctx.clone(),
             BackendConfig {
@@ -334,6 +347,9 @@ impl MyDeskApp {
             files_open: true,
             renaming: false,
             applied_theme: None,
+            update,
+            autostart: cfg!(windows) && crate::system::autostart_enabled(),
+            start_minimized: opts.minimized,
         }
     }
 
@@ -499,6 +515,7 @@ impl MyDeskApp {
                 UiEvent::Session(ev) => self.session_event(ev),
             }
         }
+        self.poll_updates(ctx);
         let now = Instant::now();
         self.toasts.retain(|t| t.expires.is_none_or(|e| e > now));
         // Refresh an expired pairing code.
@@ -682,6 +699,112 @@ impl MyDeskApp {
         }
     }
 
+    // ================================================================ updates
+
+    /// A newer release than this build.
+    fn update_available(&self) -> Option<&update::Release> {
+        // Dev builds (0) never offer one, even from a release build's settings.
+        self.settings.update_latest.as_ref().filter(|r| update::enabled() && r.build > update::build())
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        let Some(u) = &self.update.updater else { return };
+        let events: Vec<UpdateEvent> = u.events.try_iter().collect();
+        for ev in events {
+            match ev {
+                UpdateEvent::Checked { manual, outcome } => {
+                    if manual {
+                        self.update.checking = false;
+                    }
+                    if outcome.reached() {
+                        self.settings.update_checked_unix = config::now_unix();
+                        self.update.no_release = outcome == CheckOutcome::NoRelease;
+                    }
+                    let note = match outcome {
+                        CheckOutcome::Latest(r) if r.build > update::build() => {
+                            let new = self.settings.update_latest.as_ref().is_none_or(|o| o.build != r.build);
+                            if new {
+                                // A newer build than the one put off: show the banner again.
+                                self.update.later = false;
+                                self.update.expanded = false;
+                                if !matches!(self.update.download, Download::Running { .. }) {
+                                    self.update.download = Download::Idle;
+                                }
+                            }
+                            let n = r.build;
+                            self.settings.update_latest = Some(r);
+                            (false, format!("Build {n} is available"))
+                        }
+                        CheckOutcome::Latest(_) => {
+                            self.settings.update_latest = None;
+                            (false, "MyDesk is up to date".to_string())
+                        }
+                        CheckOutcome::NoRelease => (true, update::NO_RELEASE_TEXT.to_string()),
+                        CheckOutcome::Offline => (true, update::OFFLINE_TEXT.to_string()),
+                        CheckOutcome::Failed(e) => (true, e),
+                    };
+                    if manual {
+                        self.update.note = Some(note);
+                    }
+                    self.save_settings();
+                }
+                UpdateEvent::Progress { done, total } => self.update.download = Download::Running { done, total },
+                UpdateEvent::Downloaded(path) => self.update.download = Download::Ready(path),
+                UpdateEvent::DownloadFailed(e) => self.update.download = Download::Failed(e),
+            }
+        }
+        // Install once no session is live (a phone may have connected
+        // while the download was running).
+        if let Download::Ready(path) = &self.update.download {
+            if self.session.is_none() && self.pairing.is_none() {
+                let path = path.clone();
+                self.install_update(ctx, &path);
+            }
+        }
+    }
+
+    /// Update / Download on the banner or in Settings.
+    fn start_update(&mut self) {
+        let Some(r) = self.update_available().cloned() else { return };
+        if self.session.is_some() {
+            return;
+        }
+        match (&self.update.updater, self.update.installed && cfg!(windows) && r.setup.is_some()) {
+            (Some(u), true) => {
+                self.update.download = Download::Running { done: 0, total: r.setup.as_ref().map_or(0, |a| a.size) };
+                u.download(r);
+            }
+            // Portable copy (or no installer in the release): the release page.
+            _ => crate::system::open_url(&r.html_url),
+        }
+    }
+
+    fn install_update(&mut self, ctx: &egui::Context, setup: &std::path::Path) {
+        let log = self.paths.logs().join("setup.log");
+        tracing::info!("running {} silently", setup.display());
+        match update::run_installer(setup, &log) {
+            Ok(()) => {
+                // The installer closes and restarts MyDesk; get out of its way.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                tracing::warn!("installer didn't start: {e}");
+                self.update.download = Download::Failed(format!("The installer didn't start ({e})"));
+            }
+        }
+    }
+
+    fn set_autostart(&mut self, on: bool) {
+        match crate::system::set_autostart(on) {
+            Ok(()) => self.autostart = on,
+            Err(e) => {
+                self.autostart = crate::system::autostart_enabled();
+                self.toast(NoticeKind::Error, "Couldn't change Start with Windows", e);
+            }
+        }
+    }
+
     fn handle_drops(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
@@ -718,6 +841,9 @@ impl MyDeskApp {
 impl eframe::App for MyDeskApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if std::mem::take(&mut self.start_minimized) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         self.poll_backend(&ctx);
         self.handle_drops(&ctx);
         let t = self.theme(&ctx);

@@ -48,6 +48,12 @@
         android:maxSdkVersion="28"
         tools:ignore="ScopedStorage" />
 
+    <!--
+        In-app updates: MyDesk installs its own new build from GitHub Releases
+        with the PackageInstaller session API (Android shows its confirmation).
+    -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <application
         android:name=".MyDeskApp"
         android:allowBackup="false"
@@ -115,6 +121,11 @@
         <!-- Pause / Resume / Cancel on the file transfer notification. -->
         <receiver
             android:name=".files.TransferControlReceiver"
+            android:exported="false" />
+
+        <!-- Status of an update install (PackageInstaller session); only MyDesk's own PendingIntent reaches it. -->
+        <receiver
+            android:name=".update.InstallResultReceiver"
             android:exported="false" />
 
         <service

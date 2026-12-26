@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -49,6 +50,10 @@ import app.mydesk.core.Connection
 import app.mydesk.core.CoreEvent
 import app.mydesk.core.MyDeskCore
 import app.mydesk.files.FileSaver
+import app.mydesk.update.UpdateAction
+import app.mydesk.update.Updater
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 
 private enum class Screen { Home, Scanner, Settings }
 
@@ -62,6 +67,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        Updater.init(this)
         setContent {
             val choice by AppSettings.theme.collectAsState()
             val systemDark = isSystemInDarkTheme()
@@ -85,6 +91,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         MyDeskCore.uiVisible = true
         resumeTick++
+        // Back from "Install unknown apps" or Android's install screen; and the 12-hourly check.
+        Updater.onResume(this)
+        Updater.maybeAutoCheck(this)
     }
 
     override fun onPause() {
@@ -126,6 +135,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     val incomingRate by MyDeskCore.incomingRate.collectAsState()
     val autoAccept by AppSettings.autoAcceptFiles.collectAsState()
     val sessionLog by MyDeskCore.sessionLog.collectAsState()
+    val update by Updater.state.collectAsState()
 
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
     var dialog by rememberSaveable { mutableStateOf(DialogKind.None) }
@@ -153,6 +163,29 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
 
     LaunchedEffect(Unit) {
         MyDeskCore.messages.collect { snackbar.showSnackbar(it) }
+    }
+
+    // First launch after an update: Android often stops "MyDesk control" then (seen on a
+    // Redmi), so offer "Turn remote control back on" at once instead of at the next session.
+    var afterUpdate by rememberSaveable { mutableStateOf(Updater.consumeJustUpdated()) }
+    LaunchedEffect(Unit) {
+        if (!afterUpdate) return@LaunchedEffect
+        // The service binds a moment after the process starts: don't take that for stuck.
+        delay(1_500)
+        if (Updater.ownBuild > 0) MyDeskCore.say("MyDesk was updated to build ${Updater.ownBuild}")
+        snapshotFlow { dialog }.first { it == DialogKind.None }
+        if (ControlService.isStuck(activity)) dialog = DialogKind.Accessibility
+        afterUpdate = false
+    }
+
+    fun onUpdateAction(a: UpdateAction) {
+        when (a) {
+            UpdateAction.Check -> Updater.checkNow(activity)
+            UpdateAction.Update -> Updater.startUpdate(activity)
+            UpdateAction.Later -> Updater.later()
+            UpdateAction.Cancel -> Updater.cancel()
+            UpdateAction.AllowInstalls -> Updater.openInstallSettings(activity)
+        }
     }
 
     // A new session opens on the session screen (not after a rotation).
@@ -304,6 +337,9 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                                 openSettings(activity, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", activity.packageName, null))
                             }
                         },
+                        update = update,
+                        sessionLive = c is Connection.Sharing,
+                        onUpdateAction = ::onUpdateAction,
                         onBack = { screen = Screen.Home },
                         modifier = content,
                     )
@@ -360,6 +396,8 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                             onCancelConnect = { MyDeskCore.cancelConnect() },
                             onSendFiles = { pickFiles.launch(arrayOf("*/*")) },
                             onSettings = { screen = Screen.Settings },
+                            update = update,
+                            onUpdateAction = ::onUpdateAction,
                             modifier = Modifier.weight(1f),
                         )
                     }
