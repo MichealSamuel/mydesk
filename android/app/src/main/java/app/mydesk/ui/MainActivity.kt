@@ -155,6 +155,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     val update by Updater.state.collectAsState()
     val browsePrompt by BrowseServer.prompt.collectAsState()
     val browseAskPermission by BrowseServer.askPermission.collectAsState()
+    val browseAskAllFiles by BrowseServer.askAllFiles.collectAsState()
     val browsing by BrowseServer.status.collectAsState()
 
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
@@ -255,6 +256,35 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
             mediaLauncher.launch(MediaLibrary.permissionsToRequest())
         } catch (e: ActivityNotFoundException) {
             BrowseServer.onPermissionResult()
+        }
+    }
+    // "Browse all files" for a PC whose Files tab found nothing: Android's All files
+    // access page (11+) or the storage permission (8-10). The waiting request goes on after.
+    val allFilesPageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        BrowseServer.onPermissionResult()
+    }
+    val allFilesLegacyLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        BrowseServer.onPermissionResult()
+    }
+    fun requestAllFiles() {
+        BrowseServer.allFilesAnswered(opening = true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            for (intent in allFilesAccessIntents(activity)) {
+                try {
+                    allFilesPageLauncher.launch(intent)
+                    return
+                } catch (e: ActivityNotFoundException) {
+                    // Some builds have only the list of apps: try that next.
+                }
+            }
+            MyDeskCore.say("Could not open Settings")
+            BrowseServer.onPermissionResult()
+        } else {
+            try {
+                allFilesLegacyLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+            } catch (e: ActivityNotFoundException) {
+                BrowseServer.onPermissionResult()
+            }
         }
     }
     // The files are opened and streamed as they are (no copy); the "Sending" card shows at once.
@@ -370,6 +400,7 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                         deviceColor = deviceColor,
                         fingerprint = fingerprint,
                         setup = setup,
+                        resumeTick = tick,
                         autoAcceptFiles = autoAccept,
                         onAutoAcceptFiles = { AppSettings.setAutoAcceptFiles(it) },
                         onTheme = { AppSettings.setTheme(it) },
@@ -483,6 +514,15 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
             peerName = bp.peerName,
             onAllow = { always -> BrowseServer.answer(allow = true, always = always, key = bp.sessionKey) },
             onDeny = { BrowseServer.answer(allow = false, always = false, key = bp.sessionKey) },
+        )
+    }
+
+    val askFiles = browseAskAllFiles
+    if (askFiles != null && bp == null && request == null && activity.onScreen) {
+        AllFilesDialog(
+            peerName = askFiles,
+            onAllow = ::requestAllFiles,
+            onDismiss = { BrowseServer.allFilesAnswered(opening = false) },
         )
     }
 

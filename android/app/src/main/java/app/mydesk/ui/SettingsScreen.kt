@@ -1,13 +1,16 @@
 package app.mydesk.ui
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -84,6 +87,7 @@ private fun ThemeChoice.blurb(): String = when (this) {
  * Settings: Appearance (theme, switches live), this device's colour, its
  * name, the setup checks (remote control, battery, notifications) and
  * updates (build number, Check for updates). [sessionLive]: Update waits.
+ * [resumeTick] changes when the app comes back to the front (grants are re-read).
  */
 @Composable
 fun SettingsScreen(
@@ -93,6 +97,7 @@ fun SettingsScreen(
     deviceColor: Int,
     fingerprint: String,
     setup: SetupState,
+    resumeTick: Int,
     autoAcceptFiles: Boolean,
     onAutoAcceptFiles: (Boolean) -> Unit,
     onTheme: (ThemeChoice) -> Unit,
@@ -220,7 +225,7 @@ fun SettingsScreen(
 
         // Browsing (docs/BROWSE.md)
         SectionLabel("Browsing", Modifier.padding(top = 10.dp))
-        BrowsingCards()
+        BrowsingCards(resumeTick)
 
         // Floating duck
         SectionLabel("Floating duck", Modifier.padding(top = 10.dp))
@@ -309,14 +314,24 @@ private fun FloatingDuckCard(controlOn: Boolean) {
 }
 
 /**
- * Settings > Browsing: the folders paired devices may browse in their Files
- * tab (added with the system folder picker, with a persisted read grant),
- * and the devices that may browse without asking ("Always allow").
+ * Settings > Browsing: "browse all files" (All files access, or the storage
+ * permission on Android 8-10), else the folders paired devices may browse in
+ * their Files tab (added with the system folder picker, with a persisted read
+ * grant), and the devices that may browse without asking ("Always allow").
+ * Either way a PC still needs the browse consent of the session.
  */
 @Composable
-private fun BrowsingCards() {
+private fun BrowsingCards(resumeTick: Int) {
     val t = MyDeskTheme.tokens
     val context = LocalContext.current
+    var allFiles by remember { mutableStateOf(MediaLibrary.allFilesAccess(context)) }
+    // Back from Android's page (or its permission dialog) resumes the activity.
+    LaunchedEffect(resumeTick) { allFiles = MediaLibrary.allFilesAccess(context) }
+    val legacyStorage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        allFiles = MediaLibrary.allFilesAccess(context)
+        // After "Don't ask again" Android answers no without a dialog.
+        if (!ok) MyDeskCore.say("Android didn't allow it. You can allow Files and media for MyDesk in App info.")
+    }
     val folders by AppSettings.sharedFolders.collectAsState()
     val always by AppSettings.browseAlways.collectAsState()
     val trusted by MyDeskCore.trusted.collectAsState()
@@ -329,10 +344,54 @@ private fun BrowsingCards() {
         if (uri != null) shareFolder(context, uri)
     }
     MdCard(radius = t.shapes.listCard, padding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), spacing = 0.dp) {
+        Row(
+            Modifier.fillMaxWidth().defaultMinSize(minHeight = 60.dp).padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Let other devices browse all files", style = t.type.bodyStrong, color = t.ink)
+                Text(
+                    if (allFiles) "Allowed" else "Not allowed",
+                    style = t.type.caption,
+                    color = if (allFiles) t.onlineText else t.ink2,
+                    modifier = Modifier.padding(top = 2.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                )
+                Text(
+                    "Your PC's Files tab shows internal storage and SD cards. A PC still needs your OK to browse, as before.",
+                    style = t.type.caption,
+                    color = t.ink2,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            MdButton(
+                if (allFiles) "Change" else "Allow",
+                {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        openAllFilesSettings(context)
+                    } else if (!allFiles) {
+                        legacyStorage.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    } else {
+                        // Android 8-10: a granted permission is taken back in App info.
+                        openAppDetails(context)
+                    }
+                },
+                kind = ButtonKind.Tonal,
+                height = 40.dp,
+                fill = false,
+                fontSize = 14,
+            )
+        }
+    }
+    MdCard(radius = t.shapes.listCard, padding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), spacing = 0.dp) {
         Column(Modifier.padding(vertical = 10.dp)) {
-            Text("Folders other devices can browse", style = t.type.bodyStrong, color = t.ink)
+            Text("Or share only some folders", style = t.type.bodyStrong, color = t.ink)
             Text(
-                "Your PC's Files tab shows only these folders. Photos, videos and music come from your gallery, once you allow it.",
+                if (allFiles) {
+                    "Not needed while all files are allowed. Photos, videos and music come from your gallery, once you allow it."
+                } else {
+                    "Your PC's Files tab shows only these folders. Photos, videos and music come from your gallery, once you allow it."
+                },
                 style = t.type.caption,
                 color = t.ink2,
                 modifier = Modifier.padding(top = 2.dp),
@@ -425,6 +484,34 @@ private fun unshareFolder(context: Context, tree: String) {
         context.contentResolver.releasePersistableUriPermission(Uri.parse(tree), Intent.FLAG_GRANT_READ_URI_PERMISSION)
     } catch (e: SecurityException) {
         // Already gone (the grant was revoked or the folder deleted).
+    }
+}
+
+/** Android's All files access page: this app's switch, else the list of apps. */
+@RequiresApi(Build.VERSION_CODES.R)
+internal fun allFilesAccessIntents(context: Context): List<Intent> = listOf(
+    Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.fromParts("package", context.packageName, null)),
+    Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+)
+
+@RequiresApi(Build.VERSION_CODES.R)
+private fun openAllFilesSettings(context: Context) {
+    for (intent in allFilesAccessIntents(context)) {
+        try {
+            context.startActivity(intent)
+            return
+        } catch (e: ActivityNotFoundException) {
+            // Try the next one.
+        }
+    }
+    MyDeskCore.say("Could not open Settings")
+}
+
+private fun openAppDetails(context: Context) {
+    try {
+        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
+    } catch (e: ActivityNotFoundException) {
+        MyDeskCore.say("Could not open Settings")
     }
 }
 

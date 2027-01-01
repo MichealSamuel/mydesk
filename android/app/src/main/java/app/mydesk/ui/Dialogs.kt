@@ -132,6 +132,22 @@ fun NotificationsDialog(onContinue: () -> Unit, onDismiss: () -> Unit) {
 }
 
 /**
+ * The PC opened its Files tab but there is nothing to show: no all-files
+ * access and no shared folder. Leads to Android's All files access page
+ * (the storage permission on Android 8-10); the browse consent still applies.
+ */
+@Composable
+fun AllFilesDialog(peerName: String, onAllow: () -> Unit, onDismiss: () -> Unit) {
+    MdDialog("Let $peerName browse your files?", "Continue", onAllow, "Not now", onDismiss) {
+        Body(
+            "$peerName opened its Files tab, but MyDesk may not see your files yet. Android will ask you to allow " +
+                "access to all files for MyDesk. It is used only while you allow browsing in a session. " +
+                "To share only some folders instead, use Settings > Browsing.",
+        )
+    }
+}
+
+/**
  * "Type a code instead". Short typed codes (PAKE) are coming soon (Phase 1);
  * until then this accepts the full pairing link that the PC can copy.
  */
@@ -181,8 +197,8 @@ fun BrowseConsentDialog(peerName: String, onAllow: (always: Boolean) -> Unit, on
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Body(
-                    "It can see them and copy the ones you pick on the PC. Files shows only the folders you " +
-                        "shared in Settings. Nothing is sent anywhere else.",
+                    "It can see them and copy the ones you pick on the PC. Files shows what you allowed in " +
+                        "Settings > Browsing. Nothing is sent anywhere else.",
                 )
                 Row(
                     Modifier

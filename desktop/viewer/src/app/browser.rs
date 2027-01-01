@@ -930,7 +930,7 @@ impl Browser {
             BrowseFailure::Refused { code: BrowseError::NoFolders, .. } => (
                 Icon::Folder,
                 format!("No folders shared on {peer}"),
-                format!("On {peer}: MyDesk \u{2192} Settings \u{2192} Folders other devices can browse. Downloads is a good start."),
+                format!("On {peer}: MyDesk \u{2192} Settings \u{2192} Browsing \u{2192} Let other devices browse all files, or share only some folders."),
                 Some("Check again"),
             ),
             BrowseFailure::Refused { code: BrowseError::NotFound, .. } if c == Category::Files => {

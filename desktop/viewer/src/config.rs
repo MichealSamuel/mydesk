@@ -78,7 +78,7 @@ pub struct Settings {
     pub color: Option<u8>,
     /// Replace pulses, packets and beads with static marks.
     pub reduce_motion: bool,
-    /// `None` = the OS Downloads folder.
+    /// `None` = MyDesk inside the OS Downloads folder.
     pub download_dir: Option<PathBuf>,
     /// Save files offered by paired devices without asking (default off:
     /// each file asks Save or Decline). Stored under a new key because
@@ -182,10 +182,13 @@ impl Settings {
     }
 }
 
+/// Downloads\MyDesk: files from the phone get their own folder, as the
+/// phone keeps PC files in Download/MyDesk. Created on first save.
 pub fn default_download_dir() -> PathBuf {
     dirs::download_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
         .unwrap_or_else(std::env::temp_dir)
+        .join("MyDesk")
 }
 
 pub fn default_device_name() -> String {
@@ -234,6 +237,8 @@ pub fn hello(name: &str, color: u8) -> Hello {
 
 /// Open a folder in the OS file manager.
 pub fn open_folder(path: &Path) {
+    // Downloads\MyDesk may not exist before the first file arrives.
+    let _ = std::fs::create_dir_all(path);
     let program = if cfg!(target_os = "windows") {
         "explorer"
     } else if cfg!(target_os = "macos") {

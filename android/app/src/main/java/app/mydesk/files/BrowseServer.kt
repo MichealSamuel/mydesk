@@ -37,7 +37,8 @@ data class BrowseStatus(val peerName: String, val what: String, val sending: Int
  * Serves the PC's browse requests (docs/BROWSE.md): consent once per session
  * (or "Always allow" per device), the media permissions, then MediaLibrary
  * on background threads. Nothing is served outside a session that allows
- * files. Fetched files go through the core's normal outgoing queue; their
+ * files, and only after consent: all-files access widens what Files shows,
+ * never who may ask. Fetched files go through the core's normal outgoing queue; their
  * events are claimed here so they don't land in a share-sheet batch.
  *
  * Main thread, except the executor tasks.
@@ -80,6 +81,13 @@ object BrowseServer {
     private var waitingPermission = false
     private var askedPermission = false
     private var toldPermission = false
+
+    /** Files with nothing to show: "browse all files" was offered (dialog) / mentioned this session. */
+    private var askedAllFiles = false
+    private var toldAllFiles = false
+
+    /** The permission notification up is about Files (not photos), so it clears when Files works. */
+    private var noticeForFiles = false
     private val timeout = Runnable { onTimeout() }
 
     /** Names of fetched files handed to the core but not announced yet, in order. */
@@ -99,6 +107,10 @@ object BrowseServer {
     /** MainActivity asks for the media permissions (when it is in front) while this is true. */
     private val _askPermission = MutableStateFlow(false)
     val askPermission: StateFlow<Boolean> = _askPermission
+
+    /** MainActivity shows "Let <PC> browse your files?" (this peer name) while set. */
+    private val _askAllFiles = MutableStateFlow<String?>(null)
+    val askAllFiles: StateFlow<String?> = _askAllFiles
 
     private val _status = MutableStateFlow<BrowseStatus?>(null)
     val status: StateFlow<BrowseStatus?> = _status
@@ -125,10 +137,14 @@ object BrowseServer {
         waitingPermission = false
         askedPermission = false
         toldPermission = false
+        askedAllFiles = false
+        toldAllFiles = false
+        noticeForFiles = false
         main.removeCallbacks(timeout)
         main.removeCallbacks(hideStatus)
         _prompt.value = null
         _askPermission.value = false
+        _askAllFiles.value = null
         _status.value = null
         retired += fetched.keys
         fetched.clear()
@@ -225,6 +241,7 @@ object BrowseServer {
             answer(allow = false, always = false, key = key)
         } else if (waitingPermission) {
             waitingPermission = false
+            _askAllFiles.value = null
             drain()
         }
     }
@@ -244,6 +261,7 @@ object BrowseServer {
         main.removeCallbacks(timeout)
         main.removeCallbacks(hideStatus)
         _prompt.value = null
+        _askAllFiles.value = null
         _status.value = null
     }
 
@@ -260,6 +278,23 @@ object BrowseServer {
 
     private fun afterConsent(ctx: Context, e: CoreEvent) {
         val cats = categories(e)
+        // Files with neither all-files access nor a shared folder. Only reached
+        // after consent, and the answer stays nofolders unless the user grants
+        // access meanwhile (the request waits for that, like the media dialog).
+        if (BrowseCategory.Files in cats && !MediaLibrary.hasFiles(ctx)) {
+            if (waitingPermission) return hold(e)
+            val peer = (MyDeskCore.connection.value as? Connection.Sharing)?.peer?.name ?: "Your PC"
+            if (MyDeskCore.uiVisible && !askedAllFiles) {
+                askedAllFiles = true
+                waitingPermission = true
+                hold(e)
+                _askAllFiles.value = peer
+                main.removeCallbacks(timeout)
+                main.postDelayed(timeout, ANSWER_TIMEOUT_MS)
+                return
+            }
+            tellAllFiles(ctx, peer)
+        }
         val access = cats.map { MediaLibrary.access(ctx, it) }
         if (MediaAccess.None !in access) return execute(ctx, e, limited = MediaAccess.Limited in access)
         if (waitingPermission) return hold(e)
@@ -278,6 +313,7 @@ object BrowseServer {
         refuse(e, MediaLibrary.ERR_PERMISSION, "MyDesk is not allowed to see $noun on this phone")
         if (toldPermission) return
         toldPermission = true
+        noticeForFiles = false
         // askedPermission: Android hands back the dialog's result while MainActivity
         // is still paused (uiVisible false), yet the user is looking at the app.
         if (MyDeskCore.uiVisible || askedPermission) {
@@ -290,6 +326,28 @@ object BrowseServer {
         }
     }
 
+    /** Once a session: where to allow all files, after the PC found nothing to browse. */
+    private fun tellAllFiles(ctx: Context, peer: String) {
+        if (toldAllFiles) return
+        toldAllFiles = true
+        if (MyDeskCore.uiVisible || askedAllFiles) {
+            MyDeskCore.say("To let $peer browse your files, allow all files in Settings > Browsing")
+        } else {
+            // Opening MyDesk (from the notification or not) offers it.
+            _askAllFiles.value = peer
+            noticeForFiles = true
+            Notifications.showBrowsePermission(ctx, peer, BrowseCategory.Files.noun)
+        }
+    }
+
+    /** "Let <PC> browse your files?": Continue (Android's page or dialog opens next) or Not now. */
+    fun allFilesAnswered(opening: Boolean) {
+        _askAllFiles.value = null
+        askedAllFiles = true
+        // Not now: the waiting requests get their nofolders now. Continue: when Android's screen closes.
+        if (!opening) onPermissionResult()
+    }
+
     /** MainActivity is showing Android's permission dialog. */
     fun permissionAskStarted() {
         _askPermission.value = false
@@ -300,7 +358,8 @@ object BrowseServer {
     /** Android's permission dialog closed (granted or not): the waiting requests go on. */
     fun onPermissionResult() {
         val ctx = app ?: return
-        if (MediaLibrary.access(ctx, BrowseCategory.Photos) != MediaAccess.None) Notifications.cancelBrowsePermission(ctx)
+        val granted = if (noticeForFiles) MediaLibrary.hasFiles(ctx) else MediaLibrary.access(ctx, BrowseCategory.Photos) != MediaAccess.None
+        if (granted) Notifications.cancelBrowsePermission(ctx)
         if (!waitingPermission) return
         waitingPermission = false
         if (consent != Consent.Asking) main.removeCallbacks(timeout)

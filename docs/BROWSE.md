@@ -111,3 +111,14 @@ tools/. The Kotlin agent owns android/app/**.
   doesn't know the Allow files switch). PROTO_VERSION is 5; older peers are
   never sent Browse messages.
 - Saved files go to the PC's configured download folder.
+
+## All files (Jan 2027)
+
+The user found adding folders one by one clumsy, and Android's picker refuses
+the Download and storage roots. With "Let other devices browse all files"
+(MANAGE_EXTERNAL_STORAGE on Android 11+, READ_EXTERNAL_STORAGE below) the
+Files roots are Internal storage plus SD/USB volumes, as `fs:<base64url(path)>`
+ids; every path is canonicalised and must stay under a root; dot-files and
+Android/data, Android/obb are hidden. Shared (SAF) folders still work for
+people who don't grant it. Consent and the session's files grant still gate
+everything. PC saves now default to Downloads\MyDesk.

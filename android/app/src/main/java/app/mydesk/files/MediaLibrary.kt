@@ -14,10 +14,14 @@ import android.graphics.Matrix
 import android.graphics.Point
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
@@ -28,13 +32,17 @@ import app.mydesk.AppSettings
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 
 /** The four tabs of the PC's browser (docs/BROWSE.md); [key] is the wire name. */
 enum class BrowseCategory(val key: String, val noun: String) {
     Photos("photos", "photos"),
     Videos("videos", "videos"),
     Music("music", "music"),
-    Files("files", "shared folders"),
+    Files("files", "files"),
     ;
 
     companion object {
@@ -53,10 +61,12 @@ class FetchedFile(val id: String, val fd: Int, val name: String, val size: Long,
 
 /**
  * What the PC may browse on this phone: MediaStore images, videos and music,
- * and the folders the user shared (SAF trees, Settings > Browsing). Item ids
- * are stable strings: "img:<id>", "vid:<id>", "aud:<id>" (MediaStore ids)
- * and "doc:<base64url(treeUri|documentId)>". Everything here blocks: call it
- * on a background thread.
+ * all of internal storage and SD cards once the user allowed "all files"
+ * (Settings > Browsing), and the folders the user shared (SAF trees). Item
+ * ids are stable strings: "img:<id>", "vid:<id>", "aud:<id>" (MediaStore
+ * ids), "fs:<base64url(absolute path)>" and
+ * "doc:<base64url(treeUri|documentId)>". Everything here blocks: call it on
+ * a background thread (except [allFilesAccess] and [hasFiles]).
  */
 object MediaLibrary {
     private const val TAG = "MediaLibrary"
@@ -79,6 +89,10 @@ object MediaLibrary {
     private const val P_VID = "vid:"
     private const val P_AUD = "aud:"
     private const val P_DOC = "doc:"
+    private const val P_FS = "fs:"
+
+    /** Storage volumes change rarely; a page of thumbnails resolves its ids against them many times. */
+    private const val ROOTS_CACHE_MS = 10_000L
 
     // MediaStore column names. They never changed, but several constants moved
     // between interfaces in Android 10, so the names are spelled out once here.
@@ -111,7 +125,11 @@ object MediaLibrary {
 
     // ---- permissions ---------------------------------------------------------
 
-    /** What [category] may read right now (Files needs no permission: the user picked those folders). */
+    /**
+     * What [category] may read right now. Files is always Full here: without
+     * all-files access it serves only the folders the user picked, and with
+     * neither it answers nofolders (BrowseServer points the user at Settings).
+     */
     fun access(ctx: Context, category: BrowseCategory): MediaAccess {
         fun granted(p: String) = ContextCompat.checkSelfPermission(ctx, p) == PackageManager.PERMISSION_GRANTED
         if (category == BrowseCategory.Files) return MediaAccess.Full
@@ -155,12 +173,28 @@ object MediaLibrary {
         else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
+    /**
+     * "Let other devices browse all files" (Settings > Browsing): All files
+     * access on Android 11+, the storage permission on 8-10 (10 with
+     * requestLegacyExternalStorage). Cheap: fine on the main thread.
+     */
+    fun allFilesAccess(ctx: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+
+    /** True when the Files tab has something to show: all files, or at least one shared folder. Main thread OK. */
+    fun hasFiles(ctx: Context): Boolean = AppSettings.sharedFolders.value.isNotEmpty() || allFilesAccess(ctx)
+
     /** The category an item id belongs to, or null for an id this phone never hands out. */
     fun categoryOf(id: String): BrowseCategory? = when {
         id.startsWith(P_IMG) -> BrowseCategory.Photos
         id.startsWith(P_VID) -> BrowseCategory.Videos
         id.startsWith(P_AUD) -> BrowseCategory.Music
         id.startsWith(P_DOC) -> BrowseCategory.Files
+        id.startsWith(P_FS) -> BrowseCategory.Files
         else -> null
     }
 
@@ -196,6 +230,98 @@ object MediaLibrary {
         }
         val n = id.substring(4).toLongOrNull() ?: return null
         return base to n
+    }
+
+    private fun fsItemId(path: String): String =
+        P_FS + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(path.toByteArray(Charsets.UTF_8))
+
+    /** A storage volume the PC may browse with all-files access; [dir] is canonical. */
+    private class FsRoot(val dir: File, val name: String)
+
+    @Volatile
+    private var rootsCache: Pair<Long, List<FsRoot>>? = null
+
+    /**
+     * Internal storage, then mounted removable volumes (SD card, USB), or
+     * nothing without all-files access. Checked on every call so a revoked
+     * grant ends browsing at once; only the volume list is cached.
+     */
+    @Suppress("DEPRECATION") // getExternalStorageDirectory: File access is the point of all-files access.
+    private fun fsRoots(ctx: Context): List<FsRoot> {
+        if (!allFilesAccess(ctx)) return emptyList()
+        val now = SystemClock.elapsedRealtime()
+        rootsCache?.let { (at, roots) -> if (now - at < ROOTS_CACHE_MS) return roots }
+        val found = LinkedHashMap<String, FsRoot>()
+        fun add(dir: File?, name: String) {
+            if (dir == null) return
+            val state = try {
+                Environment.getExternalStorageState(dir)
+            } catch (e: Exception) {
+                return
+            }
+            if (state != Environment.MEDIA_MOUNTED && state != Environment.MEDIA_MOUNTED_READ_ONLY) return
+            val canon = try {
+                dir.canonicalFile
+            } catch (e: IOException) {
+                return
+            }
+            if (canon.isDirectory && canon.path !in found) found[canon.path] = FsRoot(canon, name)
+        }
+        add(Environment.getExternalStorageDirectory(), "Internal storage")
+        val sm = ctx.getSystemService(StorageManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            sm?.storageVolumes?.forEach { v ->
+                if (!v.isPrimary) add(v.directory, v.getDescription(ctx) ?: "SD card")
+            }
+        } else {
+            // No StorageVolume.directory before Android 11: each volume's app folder
+            // is <volume>/Android/data/<package>/files, so the volume is above it.
+            ctx.getExternalFilesDirs(null).drop(1).forEach { appDir ->
+                if (appDir == null) return@forEach
+                val path = appDir.path
+                val cut = path.indexOf("/Android/data/")
+                if (cut <= 0) return@forEach
+                val vol = File(path.substring(0, cut))
+                add(vol, sm?.getStorageVolume(vol)?.getDescription(ctx) ?: "SD card")
+            }
+        }
+        val roots = found.values.toList()
+        rootsCache = now to roots
+        return roots
+    }
+
+    /** [f] (canonical) is [root] or inside it. */
+    private fun isUnder(f: File, root: File): Boolean = f.path == root.path || f.path.startsWith(root.path + "/")
+
+    /** Android/data and Android/obb: Android refuses them to every other app, so they'd only list empty. */
+    private fun isAppData(f: File, root: File): Boolean {
+        val rel = f.path.removePrefix(root.path).lowercase()
+        return rel == "/android/data" || rel.startsWith("/android/data/") || rel == "/android/obb" || rel.startsWith("/android/obb/")
+    }
+
+    /**
+     * An "fs:" id to its canonical file and root, or notfound: the path must
+     * resolve (symlinks followed) inside a current root, so a crafted id or
+     * a link pointing elsewhere reaches nothing.
+     */
+    private fun resolveFs(ctx: Context, id: String): Pair<File, FsRoot> {
+        val raw = try {
+            String(java.util.Base64.getUrlDecoder().decode(id.substring(P_FS.length)), Charsets.UTF_8)
+        } catch (e: IllegalArgumentException) {
+            throw BrowseException(ERR_NOT_FOUND, "No such file")
+        }
+        val f = File(raw)
+        if (!f.isAbsolute) throw BrowseException(ERR_NOT_FOUND, "No such file")
+        val canon = try {
+            f.canonicalFile
+        } catch (e: IOException) {
+            throw BrowseException(ERR_NOT_FOUND, "No such file")
+        }
+        val roots = fsRoots(ctx)
+        if (roots.isEmpty()) throw BrowseException(ERR_NOT_FOUND, "MyDesk may no longer browse all files: allow it again in Settings")
+        val root = roots.firstOrNull { isUnder(canon, it.dir) } ?: throw BrowseException(ERR_NOT_FOUND, "No such file")
+        if (isAppData(canon, root.dir) || !canon.exists()) throw BrowseException(ERR_NOT_FOUND, "No such file")
+        return canon to root
     }
 
     /**
@@ -237,10 +363,15 @@ object MediaLibrary {
             BrowseCategory.Videos -> groupFolders(ctx, videosUri, P_VID, C_BUCKET, C_BUCKET_NAME, null, VISUAL_SORT)
             BrowseCategory.Music -> groupFolders(ctx, audioUri, P_AUD, C_ALBUM_ID, C_ALBUM, MUSIC_ONLY, AUDIO_SORT)
             BrowseCategory.Files -> JSONArray().apply {
-                // The PC opens the Files tab with this call: say "nothing shared"
-                // so it can show how to share a folder, not an empty list.
+                // Storage volumes first (all-files access), then the folders shared
+                // one by one. The PC opens the Files tab with this call: say "nothing
+                // shared" so it can show how to share, not an empty list.
+                val volumes = fsRoots(ctx)
                 val roots = sharedRoots(ctx)
-                if (roots.isEmpty()) throw BrowseException(ERR_NO_FOLDERS, "No folders are shared on this phone")
+                if (volumes.isEmpty() && roots.isEmpty()) throw BrowseException(ERR_NO_FOLDERS, NO_FILES)
+                volumes.forEach { v ->
+                    put(folderJson(fsItemId(v.dir.path), v.name, visibleCount(v.dir), null))
+                }
                 roots.forEach { r ->
                     put(folderJson(docItemId(r.tree, r.docId), r.name, r.count, null))
                 }
@@ -248,6 +379,8 @@ object MediaLibrary {
         }
         return JSONObject().put("folders", arr)
     }
+
+    private const val NO_FILES = "Nothing to browse: allow all files or share a folder in MyDesk Settings > Browsing"
 
     private class Page(val cursor: Cursor, val skip: Int)
 
@@ -450,9 +583,19 @@ object MediaLibrary {
 
     private fun listFiles(ctx: Context, folder: String?, offset: Int, limit: Int): JSONObject {
         val all: List<JSONObject> = if (folder == null) {
+            val volumes = fsRoots(ctx)
             val roots = sharedRoots(ctx)
-            if (roots.isEmpty()) throw BrowseException(ERR_NO_FOLDERS, "No folders are shared on this phone")
-            roots.map { r ->
+            if (volumes.isEmpty() && roots.isEmpty()) throw BrowseException(ERR_NO_FOLDERS, NO_FILES)
+            volumes.map { v ->
+                itemJson(
+                    id = fsItemId(v.dir.path),
+                    name = v.name,
+                    size = 0L,
+                    mime = DocumentsContract.Document.MIME_TYPE_DIR,
+                    dateMs = 0L,
+                    isDir = true,
+                )
+            } + roots.map { r ->
                 itemJson(
                     id = docItemId(r.tree, r.docId),
                     name = r.name,
@@ -462,10 +605,21 @@ object MediaLibrary {
                     isDir = true,
                 )
             }
+        } else if (folder.startsWith(P_FS)) {
+            // Checked on every page (the grant may be gone), then served from the brief cache.
+            val (dir, root) = resolveFs(ctx, folder)
+            if (!dir.isDirectory) throw BrowseException(ERR_NOT_FOUND, "No such folder")
+            val now = SystemClock.elapsedRealtime()
+            val cached = childCache
+            if (offset > 0 && cached != null && cached.first == folder && now - cached.second < CHILDREN_CACHE_MS) {
+                cached.third
+            } else {
+                fsChildren(dir, root).also { childCache = Triple(folder, now, it) }
+            }
         } else {
             val ref = parseDoc(folder) ?: throw BrowseException(ERR_NOT_FOUND, "No such folder")
             checkShared(ctx, ref)
-            val now = android.os.SystemClock.elapsedRealtime()
+            val now = SystemClock.elapsedRealtime()
             val cached = childCache
             if (offset > 0 && cached != null && cached.first == folder && now - cached.second < CHILDREN_CACHE_MS) {
                 cached.third
@@ -525,6 +679,59 @@ object MediaLibrary {
         return rows.sortedWith(compareBy<Row>({ !it.dir }, { it.name.lowercase() })).map { it.json }
     }
 
+    /** Entries a folder shows (hidden ones left out), for the roots' counts. */
+    private fun visibleCount(dir: File): Int = dir.list()?.count { !it.startsWith(".") } ?: 0
+
+    /** A storage folder's children, like [children]: folders first, then by name. */
+    private fun fsChildren(dir: File, root: FsRoot): List<JSONObject> {
+        val entries = dir.listFiles() ?: throw BrowseException(ERR_NOT_FOUND, "MyDesk can't read that folder")
+        val folderName = if (dir.path == root.dir.path) root.name else dir.name
+        class Row(val dir: Boolean, val name: String, val json: JSONObject)
+        val rows = ArrayList<Row>(entries.size)
+        for (f in entries) {
+            val name = f.name
+            // Hidden files (".nomedia", ".thumbnails") are clutter on a PC grid.
+            if (name.startsWith(".")) continue
+            if (isAppData(f, root.dir)) continue
+            // One lstat per entry (isDirectory + length + lastModified would be three
+            // over FUSE): a camera folder of thousands of files still lists quickly.
+            val attrs = try {
+                java.nio.file.Files.readAttributes(f.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            } catch (e: Exception) {
+                continue
+            }
+            var isDir = attrs.isDirectory
+            var size = attrs.size()
+            var modified = attrs.lastModifiedTime().toMillis()
+            if (attrs.isSymbolicLink) {
+                // A link that leads out of the volume is not listed (resolveFs refuses it too).
+                val target = try {
+                    f.canonicalFile
+                } catch (e: IOException) {
+                    continue
+                }
+                if (!isUnder(target, root.dir) || isAppData(target, root.dir) || !target.exists()) continue
+                isDir = target.isDirectory
+                size = target.length()
+                modified = target.lastModified()
+            }
+            rows += Row(
+                isDir,
+                name,
+                itemJson(
+                    id = fsItemId(f.path),
+                    name = name,
+                    size = if (isDir) 0L else size,
+                    mime = if (isDir) DocumentsContract.Document.MIME_TYPE_DIR else FileSaver.mimeFor(name),
+                    dateMs = modified,
+                    folder = folderName,
+                    isDir = isDir,
+                ),
+            )
+        }
+        return rows.sortedWith(compareBy<Row>({ !it.dir }, { it.name.lowercase() })).map { it.json }
+    }
+
     /** A document's display name, or null. */
     private fun docName(ctx: Context, docUri: Uri): String? = try {
         ctx.contentResolver.query(docUri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
@@ -561,6 +768,7 @@ object MediaLibrary {
             when {
                 media != null -> mediaThumb(ctx, id, media.first, media.second, max)
                 doc != null -> docThumb(ctx, doc, max)
+                id.startsWith(P_FS) -> fsThumb(ctx, id, max)
                 else -> null
             }
         } catch (e: Exception) {
@@ -636,19 +844,63 @@ object MediaLibrary {
         if (provided != null) return provided
         val b = decodeSampled(max) { o -> cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } } ?: return null
         val degrees = try {
-            cr.openInputStream(uri)?.use { s ->
-                when (ExifInterface(s).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                    else -> 0
-                }
-            } ?: 0
+            cr.openInputStream(uri)?.use { s -> exifDegrees(ExifInterface(s)) } ?: 0
         } catch (e: Exception) {
             0
         }
         return rotate(b, degrees)
     }
+
+    private fun exifDegrees(exif: ExifInterface): Int =
+        when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270
+            else -> 0
+        }
+
+    /** Images (sampled decode, EXIF rotation, as for documents) and a frame of videos; null for the rest. */
+    private fun fsThumb(ctx: Context, id: String, max: Int): Bitmap? {
+        val (f, _) = resolveFs(ctx, id)
+        if (!f.isFile) return null
+        val mime = FileSaver.mimeFor(f.name)
+        return when {
+            mime.startsWith("image/") -> {
+                val b = decodeSampled(max) { o -> BitmapFactory.decodeFile(f.path, o) } ?: return null
+                val degrees = try {
+                    exifDegrees(ExifInterface(f.path))
+                } catch (e: Exception) {
+                    0
+                }
+                rotate(b, degrees)
+            }
+            mime.startsWith("video/") -> videoFrame(f, max)
+            else -> null
+        }
+    }
+
+    /** A video's representative frame, decoded near [max] where the platform can (encode scales the rest). */
+    private fun videoFrame(f: File, max: Int): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return videoThumbQ(f, max)
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(f.path)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                r.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, max, max)
+            } else {
+                r.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }
+        } finally {
+            try {
+                r.release()
+            } catch (e: Exception) {
+                // release() declares IOException from Android 10; nothing to do.
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun videoThumbQ(f: File, max: Int): Bitmap = ThumbnailUtils.createVideoThumbnail(f, Size(max, max), null)
 
     /** Decodes twice: bounds first, then at the largest power-of-two step still >= [max]. */
     private inline fun decodeSampled(max: Int, decode: (BitmapFactory.Options) -> Bitmap?): Bitmap? {
@@ -714,6 +966,7 @@ object MediaLibrary {
      * the item is gone, not shared, a folder or unreadable.
      */
     fun openForFetch(ctx: Context, id: String): FetchedFile? {
+        if (id.startsWith(P_FS)) return openFsForFetch(ctx, id)
         val cr = ctx.contentResolver
         val target: Pair<Uri, Meta> = try {
             val media = parseMedia(id)
@@ -753,6 +1006,27 @@ object MediaLibrary {
         } ?: return null
         val size = m.size.takeIf { it >= 0 } ?: pfd.statSize.takeIf { it >= 0 } ?: -1L
         return FetchedFile(id, pfd.detachFd(), safe, size, m.mime.ifBlank { FileSaver.mimeFor(safe) })
+    }
+
+    /** A storage file, opened read-only; folders and files outside the roots are null. */
+    private fun openFsForFetch(ctx: Context, id: String): FetchedFile? {
+        val f = try {
+            resolveFs(ctx, id).first
+        } catch (e: BrowseException) {
+            Log.w(TAG, "cannot fetch $id: ${e.message}")
+            return null
+        }
+        if (!f.isFile) return null
+        val pfd = try {
+            ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+        } catch (e: Exception) {
+            // FileNotFoundException (gone, or Android refused it), SecurityException.
+            Log.w(TAG, "cannot open $id", e)
+            return null
+        }
+        val safe = FileSaver.sanitize(f.name)
+        val size = pfd.statSize.takeIf { it >= 0 } ?: f.length()
+        return FetchedFile(id, pfd.detachFd(), safe, size, FileSaver.mimeFor(f.name))
     }
 
     private class Meta(val name: String, val size: Long, val mime: String)
