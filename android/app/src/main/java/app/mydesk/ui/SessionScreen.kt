@@ -55,6 +55,7 @@ import app.mydesk.core.Rate
 import app.mydesk.core.SessionItem
 import app.mydesk.core.TransferText
 import app.mydesk.core.prominent
+import app.mydesk.files.BrowseStatus
 import kotlinx.coroutines.delay
 
 /** Link quality sampled once a second while sharing. */
@@ -94,6 +95,8 @@ fun SessionScreen(
     onHome: () -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
+    browsing: BrowseStatus? = null,
+    onStopBrowsing: () -> Unit = {},
 ) {
     val t = MyDeskTheme.tokens
     val peer = sharing.peer
@@ -191,6 +194,9 @@ fun SessionScreen(
                     MdButton("Share screen", onShareScreen, kind = ButtonKind.Tonal, height = 48.dp, icon = MdIcons.Monitor, iconSize = 18.dp)
                 }
             }
+
+            // The PC is looking through this phone's photos or folders: always visible here.
+            if (browsing != null) BrowsingLine(browsing, onStopBrowsing)
 
             // Phone to PC, during the session.
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -483,6 +489,36 @@ private fun SessionRow(item: SessionItem, peerName: String) {
         Text(if (item.outgoing) "Sent" else "Saved", style = t.type.small.copy(fontWeight = t.type.itemTitle.fontWeight), color = t.onlineText)
     }
     Box(Modifier.fillMaxWidth().height(1.dp).background(t.rule))
+}
+
+/** "VIRUSIA is browsing your photos · sending 3", with Stop (ends browsing for this session). */
+@Composable
+private fun BrowsingLine(status: BrowseStatus, onStop: () -> Unit) {
+    val t = MyDeskTheme.tokens
+    val shape = RoundedCornerShape(t.shapes.row)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(shape)
+            .background(t.sunk)
+            .padding(start = 14.dp, end = 4.dp)
+            .semantics(mergeDescendants = false) { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        StatusDot(t.onlineDot)
+        val extra = if (status.sending > 0) " · sending ${status.sending}" else ""
+        Text(
+            "${status.peerName} is browsing your ${status.what}$extra",
+            style = t.type.small,
+            color = t.ink,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        MdButton("Stop", onStop, kind = ButtonKind.Quiet, height = 36.dp, fill = false, fontSize = 14)
+    }
 }
 
 /** In-app "<PC> is in control · Stop" bar (the overlay version is in ControlPill). */

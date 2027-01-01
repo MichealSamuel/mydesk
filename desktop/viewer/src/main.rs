@@ -71,6 +71,10 @@ struct Cli {
     /// Headless: send an input probe every N ms (0 = off), for latency tests.
     #[arg(long, default_value_t = 0)]
     probe_input_ms: u64,
+    /// Headless: browse the phone (docs/BROWSE.md): list each category, get
+    /// thumbnails, fetch 3 photos; report them in the summary's `browse`.
+    #[arg(long)]
+    browse_test: bool,
     /// GUI: initial window size, e.g. 1280x840.
     #[arg(long, default_value = "1280x840")]
     size: String,
@@ -103,6 +107,7 @@ fn main() {
             expect_mode_changes: cli.expect_mode_changes,
             timeout: Duration::from_secs(cli.timeout),
             probe_input_ms: cli.probe_input_ms,
+            browse_test: cli.browse_test,
         }));
         rt.shutdown_timeout(Duration::from_millis(200));
         std::process::exit(code);

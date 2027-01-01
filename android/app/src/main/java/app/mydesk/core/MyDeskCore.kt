@@ -12,6 +12,7 @@ import app.mydesk.AppSettings
 import app.mydesk.Notifications
 import app.mydesk.capture.ScreenCaptureService
 import app.mydesk.control.ControlService
+import app.mydesk.files.BrowseServer
 import app.mydesk.files.FileSaver
 import app.mydesk.files.OpenedFile
 import app.mydesk.files.TransferService
@@ -382,6 +383,8 @@ object MyDeskCore {
                 if (e.outgoing) onOutgoingFailed(e) else onIncomingFailed(e)
                 TransferService.refresh()
             }
+            // The PC browses this phone (docs/BROWSE.md): consent, permissions and answers live there.
+            is CoreEvent.BrowseList, is CoreEvent.BrowseFolders, is CoreEvent.BrowseThumb, is CoreEvent.BrowseFetch -> BrowseServer.onRequest(e)
             CoreEvent.KeyframeRequested -> ScreenCaptureService.instance?.requestKeyframe()
             is CoreEvent.Clipboard -> Unit // Phase 1
             is CoreEvent.Disconnected -> onDisconnected(e.reason)
@@ -555,6 +558,8 @@ object MyDeskCore {
     }
 
     private fun onOutgoingProgress(e: CoreEvent.FileProgress) {
+        // A file the PC fetched while browsing: not part of any batch sent from here.
+        if (BrowseServer.claim(e.id, e.name)) return BrowseServer.onFetchedProgress(e)
         val stage = stageOf(e.state)
         val tracked = updateOutgoing(e.id) { old ->
             when {
@@ -607,6 +612,12 @@ object MyDeskCore {
     }
 
     private fun onFileSent(e: CoreEvent.FileSent) {
+        if (BrowseServer.claim(e.id, e.name)) {
+            val size = BrowseServer.onFetchedEnded(e.id)
+            _sessionLog.value = _sessionLog.value + SessionItem(e.name, outgoing = true, size = size)
+            TransferService.refresh()
+            return
+        }
         val retired = retiredOutgoing.remove(e.id)
         val known = _outgoing.value?.files?.firstOrNull { it.id == e.id }
         _sessionLog.value = _sessionLog.value + SessionItem(e.name, outgoing = true, size = known?.total ?: 0L)
@@ -623,6 +634,12 @@ object MyDeskCore {
     }
 
     private fun onOutgoingFailed(e: CoreEvent.FileFailed) {
+        if (BrowseServer.claim(e.id, e.name)) {
+            // The PC asked for it and shows the failure; here it only leaves the list.
+            BrowseServer.onFetchedEnded(e.id)
+            if (!e.cancelled) Log.w(TAG, "fetched ${e.name} failed: ${e.msg}")
+            return
+        }
         val retired = retiredOutgoing.remove(e.id)
         val batchError = _outgoing.value?.error
         val tracked = !retired && updateOutgoing(e.id) { old ->
@@ -721,7 +738,7 @@ object MyDeskCore {
     /** True while a file is being received, saved or sent (keeps TransferService running). */
     fun hasActiveTransfers(): Boolean {
         val out = _outgoing.value
-        return incomingFiles.isNotEmpty() || (out != null && !out.finished && out.error == null)
+        return incomingFiles.isNotEmpty() || (out != null && !out.finished && out.error == null) || BrowseServer.hasActiveFetches()
     }
 
     /** For the transfer notification (main thread): the prominent file, with Pause/Resume and Cancel for it. */
@@ -737,7 +754,8 @@ object MyDeskCore {
             val title = if (inc.stage == FileStage.Paused) "Paused: ${inc.name}$more" else "Receiving ${inc.name}$more from $from"
             return TransferSummary(title, TransferText.status(inc, from, rate), pct, inc.id, inc.stage == FileStage.Paused)
         }
-        val out = _outgoing.value?.takeIf { !it.finished && it.error == null } ?: return null
+        val out = _outgoing.value?.takeIf { !it.finished && it.error == null }
+            ?: return BrowseServer.transferSummary(currentPeer()?.name ?: "your PC")
         val cur = out.files.prominent()
         val position = (out.ended + 1).coerceAtMost(out.total)
         val title = if (out.total > 1) "Sending $position of ${out.total} to ${out.targetName}" else "Sending to ${out.targetName}"
@@ -1119,6 +1137,8 @@ object MyDeskCore {
     fun forget(device: TrustedDevice) {
         if (handle == 0L) return
         NativeBridge.forget(handle, device.id)
+        // A forgotten device must ask again if it is ever paired again.
+        AppSettings.setBrowseAlways(device.id, false)
         refreshTrusted()
         say("Forgot ${device.name}")
     }

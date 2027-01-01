@@ -17,6 +17,7 @@ import app.mydesk.capture.ScreenCaptureService
 import app.mydesk.core.CoreEvent
 import app.mydesk.core.TransferSummary
 import app.mydesk.core.TransferText
+import app.mydesk.files.BrowseConsentReceiver
 import app.mydesk.files.FileOfferReceiver
 import app.mydesk.files.TransferControlReceiver
 import app.mydesk.ui.MainActivity
@@ -34,6 +35,8 @@ object Notifications {
     private const val ID_REQUEST = 2
     private const val ID_FILES = 3
     const val ID_TRANSFER = 4
+    private const val ID_BROWSE_CONSENT = 5
+    private const val ID_BROWSE_PERMISSION = 6
 
     /** Offer notifications are 1000 + (offer id mod 100000), one per offer. */
     private const val ID_OFFER_BASE = 1000
@@ -246,5 +249,61 @@ object Notifications {
             .setAutoCancel(true)
             .build()
         post(ctx, ID_FILES, n)
+    }
+
+    /**
+     * "<PC> wants to browse this phone" with Allow, Always allow and Don't
+     * allow (docs/BROWSE.md). [sessionKey] ties the answer to this session's
+     * prompt. Gone by itself after the minute the prompt waits.
+     */
+    fun showBrowseConsent(ctx: Context, peerName: String, sessionKey: Long) {
+        fun button(action: String, code: Int): PendingIntent = PendingIntent.getBroadcast(
+            ctx,
+            code,
+            Intent(ctx, BrowseConsentReceiver::class.java)
+                .setAction(action)
+                .putExtra(BrowseConsentReceiver.EXTRA_SESSION, sessionKey),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val n = NotificationCompat.Builder(ctx, CHANNEL_SESSION)
+            .setSmallIcon(R.drawable.ic_stat_mydesk)
+            .setContentTitle("$peerName wants to browse this phone")
+            .setContentText("Your photos, videos, music and shared folders")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setTimeoutAfter(60_000L)
+            .setContentIntent(openAppIntent(ctx))
+            .addAction(0, "Allow", button(BrowseConsentReceiver.ACTION_ALLOW, 30))
+            .addAction(0, "Always allow", button(BrowseConsentReceiver.ACTION_ALWAYS, 31))
+            .addAction(0, "Don't allow", button(BrowseConsentReceiver.ACTION_DENY, 32))
+            .build()
+        post(ctx, ID_BROWSE_CONSENT, n)
+    }
+
+    fun cancelBrowseConsent(ctx: Context) {
+        NotificationManagerCompat.from(ctx).cancel(ID_BROWSE_CONSENT)
+    }
+
+    /** Browsing was allowed but Android's media permission is missing: opening MyDesk asks for it. */
+    fun showBrowsePermission(ctx: Context, peerName: String, noun: String) {
+        val n = NotificationCompat.Builder(ctx, CHANNEL_SESSION)
+            .setSmallIcon(R.drawable.ic_stat_mydesk)
+            .setContentTitle("Allow MyDesk to see your $noun")
+            .setContentText("$peerName wants to browse them. Tap to allow.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent(ctx))
+            .build()
+        post(ctx, ID_BROWSE_PERMISSION, n)
+    }
+
+    fun cancelBrowsePermission(ctx: Context) {
+        NotificationManagerCompat.from(ctx).cancel(ID_BROWSE_PERMISSION)
+    }
+
+    /** The session ended: neither browse prompt applies any more. */
+    fun cancelBrowse(ctx: Context) {
+        cancelBrowseConsent(ctx)
+        cancelBrowsePermission(ctx)
     }
 }

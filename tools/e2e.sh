@@ -9,6 +9,10 @@
 #      no video, no input, files both ways.
 #   4. Screen switch: the phone stops its screen mid-session (files only),
 #      then shares it again; video resumes, files still go both ways.
+#   4b. Browse (docs/BROWSE.md): in a files-only session the headless PC
+#      lists the fake phone's photos, videos, music and shared folders, gets
+#      6 thumbnails (decoded JPEGs), fetches 3 photos (auto-accepted) and
+#      checks them byte for byte against what the phone sent.
 #
 #   5. Discovery: the fakehost is given no address at all; it finds the PC
 #      (random QUIC port) with a discovery probe, then reconnects.
@@ -109,7 +113,7 @@ if s.get("frames_decoded", 0) < need: errs.append(f"frames_decoded {s.get('frame
 if len(s.get("files_sent", [])) != 1: errs.append("files_sent != 1")
 if len(s.get("files_received", [])) != 1: errs.append("files_received != 1")
 modes = [m["role"] for m in s.get("mode_changes", [])]
-if expect == "files-only":
+if expect in ("files-only", "browse"):
     # No video area to fill: nothing decoded, no stream, no input sent.
     if s.get("role") != "FilesOnly": errs.append(f"role {s.get('role')} != FilesOnly")
     if s.get("frames_decoded") != 0 or s.get("stream") is not None: errs.append("video in a files-only session")
@@ -124,13 +128,23 @@ if expect == "switch":
     elif mc[0]["frames_decoded"] < 1: errs.append("no video before the screen stopped")
     elif s["frames_decoded"] - mc[1]["frames_decoded"] < 30:
         errs.append(f"only {s['frames_decoded'] - mc[1]['frames_decoded']} frames after the screen restarted")
+if expect == "browse":
+    b = s.get("browse") or {}
+    if b.get("errors"): errs.append(f"browse errors {b['errors']}")
+    if (b.get("photos") or [0])[0] != 48: errs.append(f"photos page {b.get('photos')}")
+    if [a[0] for a in b.get("photo_albums", [])] != ["Camera", "Screenshots", "WhatsApp Images"]: errs.append(f"albums {b.get('photo_albums')}")
+    if b.get("videos") != 24 or b.get("music") != 36: errs.append(f"videos {b.get('videos')} music {b.get('music')}")
+    if b.get("file_roots") != ["Download", "Documents"] or not b.get("files_in_root"): errs.append(f"files {b.get('file_roots')} {b.get('files_in_root')}")
+    th = b.get("thumbs", [])
+    if len(th) < 6 or any(max(w, h) != 256 or min(w, h) < 64 for _, w, h in th): errs.append(f"thumbnails {th}")
+    if len(b.get("fetched", [])) != 3: errs.append(f"fetched {b.get('fetched')}")
 if errs:
     print("\n".join(errs), file=sys.stderr); sys.exit(1)
 PY
 
   local inputs
   inputs="$(grep -c '^INPUT ' "$fh_out" || true)"
-  if [[ "$expect" == files-only ]]; then
+  if [[ "$expect" == files-only || "$expect" == browse ]]; then
     [[ "$inputs" -eq 0 ]] || fail "$name: the host got input in a files-only session"
   else
     [[ "$inputs" -ge 1 ]] || fail "$name: fakehost logged no input"
@@ -141,8 +155,8 @@ PY
 
   # Files both ways, byte-identical.
   local got_phone got_pc
-  got_phone="$(ls "phone-dl-$name"/* 2>/dev/null | head -1)"; [[ -f "$got_phone" ]] || fail "$name: phone got no file"
-  got_pc="$(ls "pc-dl-$name"/* 2>/dev/null | head -1)"; [[ -f "$got_pc" ]] || fail "$name: PC got no file"
+  got_phone="$(ls "phone-dl-$name"/pc-to-phone* 2>/dev/null | head -1)"; [[ -f "$got_phone" ]] || fail "$name: phone got no file"
+  got_pc="$(ls "pc-dl-$name"/phone-to-pc* 2>/dev/null | head -1)"; [[ -f "$got_pc" ]] || fail "$name: PC got no file"
   [[ "$(sha "$got_phone")" == "$(sha pc-to-phone.bin)" ]] || fail "$name: PC->phone SHA-256 mismatch"
   [[ "$(sha "$got_pc")" == "$(sha phone-to-pc.bin)" ]] || fail "$name: phone->PC SHA-256 mismatch"
   echo "[$name] files OK: PC->phone $(sha pc-to-phone.bin | cut -c1-16)…, phone->PC $(sha phone-to-pc.bin | cut -c1-16)…"
@@ -155,6 +169,27 @@ grep -q '"newly_paired":false' reconnect-pc.out || fail "reconnect: session was 
 
 # Share modes (docs/SESSION_MODES.md).
 EXPECT=files-only run_phase files-only 0 --reconnect --files-only
+# Browse the phone (roadmap step 3): list, thumbnails, fetch 3 photos.
+EXPECT=browse PC_EXTRA="--browse-test" run_phase browse 0 --reconnect --files-only
+SUMMARY="$LAST_SUMMARY" python3 - browse-phone.out <<'PY' || fail "browse: fetched files don't match what the phone sent"
+import json, os, sys, hashlib
+s = json.loads(os.environ["SUMMARY"])
+sent = {}
+for line in open(sys.argv[1]):
+    if line.startswith("FETCH_SENT "):
+        _, item, name, size, sha = line.split()
+        sent[item] = (int(size), sha)
+fetched = s["browse"]["fetched"]
+assert len(sent) == 3, f"the phone sent {sorted(sent)}"
+for f in fetched:
+    size, sha = sent[f["item"]]
+    data = open(f["path"], "rb").read()
+    assert len(data) == size == f["bytes"], (f, size)
+    assert hashlib.sha256(data).hexdigest() == sha == f["sha256"], f
+    assert data[:2] == b"\xff\xd8", f"{f['path']} is not a JPEG"
+print(f"[browse] fetched {', '.join(f['item'] + ' ' + f['name'] for f in fetched)}: SHA-256 match the phone's")
+PY
+
 # Screen off after 1 s (files only), on again after 2 s; 90 frames in all
 # means at least 30 after the restart.
 EXPECT=switch PC_EXTRA="--expect-mode-changes 2" run_phase switch 90 --reconnect --screen-off-after-ms 1000 --screen-on-after-ms 2000

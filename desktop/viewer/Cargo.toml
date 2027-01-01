@@ -29,3 +29,6 @@ sha2 = "0.10"
 # rustls 0.23.48+, which deprecates the ring provider that core uses.
 ureq = { version = "~3.3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# JPEG thumbnails of the phone's photos (decode on the PC, encode in the
+# fake phone). Pure Rust (zune-jpeg), already in the tree through eframe.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

@@ -38,6 +38,10 @@ Captured under Xvfb from the real app talking to `mydesk-fakehost`
 - `session-<theme>.png`: a transfer in progress in the Files panel.
 - `session-drop-<theme>.png`: the drag-over overlay.
 - `settings-<theme>.png`, `transfers-<theme>.png`.
+- `browse-<theme>.png`, `browse-music-<theme>.png`, `browse-panel-<theme>.png`:
+  the phone browser (`docs/BROWSE.md`) in a files-only session (photos with
+  a selection, music) and in a screen session's Files panel. `ONLY=browse
+  tools/fakehost/shoot-v2.sh` takes just these.
 
 The v1 screenshots in `docs/screenshots/*.png` are kept for comparison.
 
@@ -92,6 +96,18 @@ the Files panel shows "Waiting for … to accept…"; transfers in flight show
 their speed (MB/s) and the time left, and say so when no data has arrived
 for 5 s.
 
+**Browsing the phone** (`docs/BROWSE.md`, needs MyDesk with protocol 5 on
+the phone): the Files panel shows the phone's Photos, Videos, Music and
+shared Files. In a screen session it starts with a **Browse <phone>** button
+the first time (the phone asks its user), then by itself for that phone;
+the expand button opens a large view in place of the screen. A files-only
+session shows it in the middle. Pick an album (or open folders, with
+breadcrumbs), scroll for more (pages of 100), click / Ctrl-click /
+Shift-click to select, then **Save to PC**: the items come through the normal
+file queue into the download folder, accepted without asking because this PC
+asked. Double-click saves and opens one. Thumbnails are fetched a few at a
+time for what is on screen and kept in memory (LRU, 300).
+
 State lives in the OS config dir (`~/.config/MyDesk`,
 `%APPDATA%\MyDesk`, or `~/Library/Application Support/MyDesk`):
 `identity.der` (device key), `trusted-devices.json`, and `settings.json`.
@@ -141,6 +157,16 @@ following:
 3. Streams a 720×1280 H.264 test pattern with a frame counter.
 4. Logs each input as `INPUT …`.
 5. Accepts files; `--send-file` sends one.
+6. Serves a synthetic media library to the PC's browser (`library.rs`:
+   photos in three albums, videos, music, a shared-folder tree, generated
+   JPEG thumbnails) and answers fetches with generated files (`FETCH_SENT`
+   lines). `--browse-deny`, `--browse-no-permission`, `--browse-no-folders`,
+   `--no-files`, `--browse-delay-ms` and `--browse-max-page` show the other
+   states, loading and paging.
+
+`mydesk --headless --browse-test` lists every category, decodes 6
+thumbnails and fetches 3 photos; the summary's `browse` field reports them
+(`tools/e2e.sh` phase `browse` checks them against `FETCH_SENT`).
 
 The end-to-end test builds both, runs them on 127.0.0.1 (pairing, then a
 reconnect), and checks frames, input and SHA-256 of files both ways:
@@ -172,6 +198,7 @@ stdout to `mydesk-fakehost`.
 | `src/app/home.rs` | Home: This PC (QR, code, fingerprint), Nearby, Your devices, Recent transfers. |
 | `src/app/pairing.rs` | Pairing screen, from the phone connecting until its decision (then the Allow transition). |
 | `src/app/session_ui.rs` | Session: header with the live link, stage, phone frame, nav bar, drop overlay, Files panel. |
+| `src/app/browser.rs` | The phone browser: tabs, album picker / breadcrumbs, paged grid and rows, thumbnail LRU, selection, Save to PC, states. |
 | `src/app/pages.rs`, `src/app/chrome.rs` | Transfers and Settings pages; header, toasts, spinner. |
 | `src/backend.rs` | Network thread: the listener, accepting and dialing, and the session lifecycle. Talks to the UI over channels. |
 | `src/session.rs` | Controller session driver: frames to the decoder, receiver reports, keyframe requests, input, and files. |

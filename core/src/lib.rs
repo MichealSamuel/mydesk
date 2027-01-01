@@ -36,6 +36,16 @@
 //!   (47101); `discovery::discover` (phone) finds trusted PCs and their
 //!   current QUIC address. An address hint only; the QUIC handshake still
 //!   pins keys.
+//! - Browse (`docs/BROWSE.md`, PROTO_VERSION 5, roadmap step 3):
+//!   `Control::Browse` (appended) with `proto::{Browse, Category,
+//!   BrowseError, MediaItem, MediaFolder}`, thumbnail uni streams (kind
+//!   `0x04`). Asker: `Session::browse_folders`, `browse_list`,
+//!   `browse_thumb`, `browse_fetch` (-> `FetchHandle`), `fetched_offer`,
+//!   `peer_can_browse`. Host: `recv_browse` (-> `BrowseRequest`),
+//!   `browse_items`, `browse_folders_reply`, `browse_error`, `send_thumb`,
+//!   `send_fetched`, `set_files_allowed`. Requests are refused (`Denied`)
+//!   by the core until the host has accepted the session, and while it
+//!   disallows files. Nothing is sent to peers older than protocol 5.
 //!
 //! Behaviour notes for app authors: see `core/README.md` (receiving `Bye`
 //! closes the session; dropping the last `Session` clone closes the
@@ -51,7 +61,10 @@ pub mod trust;
 
 pub use identity::{DeviceId, Identity};
 pub use pairing::PairingOffer;
-pub use transport::{dial, Cancelled, Dial, FileStatus, FileUpdate, FrameStats, IncomingFile, Listener, ListenerConfig, Session};
+pub use transport::{
+    dial, BrowseFailure, BrowsePage, BrowseRequest, Cancelled, Dial, FetchEvent, FetchHandle, FetchedOffer, FileStatus, FileUpdate, FrameStats,
+    IncomingFile, Listener, ListenerConfig, Session,
+};
 pub use trust::{SharedTrust, TrustStore, TrustedDevice};
 
 pub type Result<T> = anyhow::Result<T>;

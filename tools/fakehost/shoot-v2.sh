@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Screenshots of the v2 desktop UI in all three themes, driven by the fake
 # phone under Xvfb: Home, Pairing (waiting for Allow) and Session (a throttled
-# transfer in progress). Output: docs/screenshots/v2/<screen>-<theme>.png
+# transfer in progress), then the phone browser (docs/BROWSE.md).
+# Output: docs/screenshots/v2/<screen>-<theme>.png
 #
 #   tools/fakehost/shoot-v2.sh            # PROFILE=debug|release (default release)
+#   ONLY=browse tools/fakehost/shoot-v2.sh   # just the browser shots
 #
 # Needs Xvfb, xdotool and ImageMagick's `import`.
 set -euo pipefail
@@ -49,6 +51,7 @@ phone() {
   PIDS+=($PH)
 }
 
+if [[ "${ONLY:-}" != browse ]]; then
 # ---- base identity: two paired devices and some history
 BASE="$WORK/base"
 PCDIR="$BASE"
@@ -119,6 +122,43 @@ PY
   touch "$WORK/drop-flag"
   shot "session-drop-$slug" 0.5
   rm -f "$WORK/drop-flag"
+  kill "$PH" 2>/dev/null || true
+  stop_pc
+done
+fi
+
+# ---- the phone browser: a files-only session (photos with a selection,
+# then music) and a screen session's Files panel.
+for theme in PrecisionLight NightStudio WarmTactile; do
+  slug=$(echo "$theme" | sed 's/PrecisionLight/precision-light/;s/NightStudio/night-studio/;s/WarmTactile/warm-tactile/')
+  echo "[browse $theme]"
+  PCDIR="$WORK/browse-$slug"
+  mkdir -p "$PCDIR"
+  printf '{ "device_name": "Office PC", "theme": "%s", "color": 2, "reduce_motion": true }\n' "$theme" >"$PCDIR/settings.json"
+  start_pc "$PCDIR"
+  # Header heights differ per theme: the tabs and the first tile row move with them.
+  case "$slug" in
+    precision-light) dy=0 ;;
+    night-studio) dy=-8 ;;
+    *) dy=12 ;;
+  esac
+  phone "Redmi 14C" 4 "$WORK/browse-phone-$slug" --files-only --max-seconds 60
+  sleep 8
+  # Keys go to the focused window (there is no window manager).
+  xdotool windowfocus "$(xdotool search --pid "$PC" | tail -n1)" 2>/dev/null || true
+  xdotool mousemove 124 $((307 + dy)) click 1; sleep 0.3
+  xdotool keydown ctrl; xdotool mousemove 460 $((475 + dy)) click 1; xdotool mousemove 628 $((475 + dy)) click 1; xdotool keyup ctrl
+  shot "browse-$slug" 0.6
+  xdotool mousemove 330 $((162 + dy)) click 1; sleep 1.5
+  shot "browse-music-$slug" 1
+  kill "$PH" 2>/dev/null || true
+  sleep 1.5
+  # A screen session: the panel's Browse button, then two tiles selected.
+  phone "Redmi 14C" 4 "$WORK/browse-phone-$slug" --reconnect --max-seconds 60
+  sleep 8
+  xdotool mousemove 1100 345 click 1; sleep 3
+  xdotool mousemove 980 $((300 + dy)) click 1; xdotool keydown ctrl; xdotool mousemove 1140 $((300 + dy)) click 1; xdotool keyup ctrl
+  shot "browse-panel-$slug" 0.6
   kill "$PH" 2>/dev/null || true
   stop_pc
 done

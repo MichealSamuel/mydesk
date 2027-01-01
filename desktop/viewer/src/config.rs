@@ -94,6 +94,9 @@ pub struct Settings {
     pub update_checked_unix: u64,
     /// The newest release seen then, if it is newer than this build.
     pub update_latest: Option<crate::update::Release>,
+    /// Devices (base32 ids) browsed before: their photos load by themselves
+    /// in the session's Files panel, without the "Browse" button.
+    pub browse_peers: Vec<String>,
 }
 
 pub const RECENT_MAX: usize = 50;
@@ -130,6 +133,7 @@ impl Default for Settings {
             recent: Vec::new(),
             update_checked_unix: 0,
             update_latest: None,
+            browse_peers: Vec::new(),
         }
     }
 }

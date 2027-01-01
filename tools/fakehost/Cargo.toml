@@ -16,3 +16,6 @@ openh264 = "0.9"
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# JPEG thumbnails of the phone's photos (decode on the PC, encode in the
+# fake phone). Pure Rust (zune-jpeg), already in the tree through eframe.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

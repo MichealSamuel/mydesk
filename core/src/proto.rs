@@ -9,7 +9,11 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 /// 4: `Role::FilesOnly` (a session without the screen) and `SessionDecision`
 /// re-sent mid-session whenever the host changes what it shares. Only sent
 /// to peers announcing 4 or more (`Session::peer_knows_share_modes`).
-pub const PROTO_VERSION: u32 = 4;
+/// 5: `Control::Browse` (list and fetch the other device's photos, videos,
+/// music and shared folders, `docs/BROWSE.md`) and the thumbnail stream. An
+/// older peer would fail to decode it and drop the connection, so neither is
+/// ever sent to a peer announcing less (`Session::peer_can_browse`).
+pub const PROTO_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Platform {
@@ -108,6 +112,103 @@ pub enum Control {
     /// incoming, at any stage (offered, queued or sending). Appended last so
     /// the indexes of the variants above stay the same on the wire.
     FileControl { id: u64, action: FileAction },
+    /// Browse the other device's media and shared folders (protocol 5).
+    /// Appended last, like `FileControl`.
+    Browse(Browse),
+}
+
+/// What a browse request lists (`docs/BROWSE.md`). Photos, videos and music
+/// come from the phone's media library; files only from folders its user
+/// shared for browsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Category {
+    Photos,
+    Videos,
+    Music,
+    Files,
+}
+
+impl Category {
+    pub const ALL: [Category; 4] = [Category::Photos, Category::Videos, Category::Music, Category::Files];
+
+    /// Lowercase name, as the Android bridge spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Photos => "photos",
+            Category::Videos => "videos",
+            Category::Music => "music",
+            Category::Files => "files",
+        }
+    }
+}
+
+/// Browse messages. The controller asks (`List`, `Folders`, `Thumb`,
+/// `Fetch`), the host answers (`Items`, `FolderList`, `Error`, a thumbnail
+/// stream, `FetchStarted` before each fetched file's `FileOffer`). `req` and
+/// `fetch` are chosen by the asker and echoed back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Browse {
+    /// A page of `category`, newest first; `folder` filters by album
+    /// (bucket) or, for `Files`, names the directory to list (`None` = the
+    /// shared roots).
+    List { req: u64, category: Category, folder: Option<String>, offset: u32, limit: u32 },
+    /// Albums (photos, videos), music folders, or the shared roots (files).
+    Folders { req: u64, category: Category },
+    /// `next`: offset of the next page, `None` at the end. `total` if known.
+    Items { req: u64, items: Vec<MediaItem>, next: Option<u32>, total: Option<u32> },
+    FolderList { req: u64, folders: Vec<MediaFolder> },
+    /// A request (or a fetch: `req` = its `fetch` id) could not be answered.
+    Error { req: u64, code: BrowseError, message: String },
+    /// A JPEG thumbnail at most `px` on its long side. The bytes come on a
+    /// thumbnail stream (kind `0x04`, header = `req`), or an `Error`.
+    Thumb { req: u64, id: String, px: u16 },
+    /// Send these items: each one as a normal file offer, announced first by
+    /// `FetchStarted` so the asker can accept it without asking its user.
+    Fetch { fetch: u64, ids: Vec<String> },
+    /// Item `id` of `fetch` follows as file `file` (its `FileOffer` comes next).
+    FetchStarted { fetch: u64, id: String, file: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowseError {
+    /// The host's user declined, or this session doesn't allow files.
+    Denied,
+    /// The host app lacks the OS permission (e.g. photos access).
+    Permission,
+    /// `Files`: no folder is shared for browsing.
+    NoFolders,
+    NotFound,
+    Failed,
+}
+
+/// One photo, video, song, file or (`is_dir`) folder. Unknown values are
+/// empty or 0. `date_ms` is Unix ms (taken, or modified).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaItem {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub date_ms: i64,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// The album / folder it is in (its name, for display).
+    pub folder: String,
+    pub is_dir: bool,
+}
+
+/// An album (bucket), music folder or shared root. `id` goes in
+/// `Browse::List::folder`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaFolder {
+    pub id: String,
+    pub name: String,
+    pub count: u32,
+    pub cover_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +346,19 @@ mod tests {
         // Appended after Bye: older variants keep their wire index.
         assert_eq!(encode(&Control::Bye { reason: ByeReason::UserStop }).unwrap()[0], 13);
         assert_eq!(encode(&m).unwrap()[0], 14);
+    }
+
+    #[test]
+    fn browse_is_appended() {
+        let m = Control::Browse(Browse::List { req: 1, category: Category::Music, folder: Some("x".into()), offset: 100, limit: 100 });
+        assert_eq!(encode(&m).unwrap()[0], 15, "after FileControl");
+        assert_eq!(decode::<Control>(&encode(&m).unwrap()).unwrap(), m);
+        let item = MediaItem { id: "7".into(), name: "a.jpg".into(), size: 3, date_ms: -1, is_dir: true, ..Default::default() };
+        let m = Control::Browse(Browse::Items { req: u64::MAX, items: vec![item], next: None, total: Some(1) });
+        assert_eq!(decode::<Control>(&encode(&m).unwrap()).unwrap(), m);
+        let m = Control::Browse(Browse::FetchStarted { fetch: 9, id: "7".into(), file: 11 });
+        assert_eq!(decode::<Control>(&encode(&m).unwrap()).unwrap(), m);
+        assert_eq!(Category::ALL.map(Category::name), ["photos", "videos", "music", "files"]);
     }
 
     #[test]

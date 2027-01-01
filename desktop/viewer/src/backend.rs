@@ -12,7 +12,7 @@ use anyhow::Context as _;
 use eframe::egui;
 use mydesk_core::discovery::Responder;
 use mydesk_core::pairing::{self, PairingOffer};
-use mydesk_core::proto::{ByeReason, Control, FileAction, Hello, Input, Platform, Role, COLOR_SLOTS};
+use mydesk_core::proto::{ByeReason, Category, Control, FileAction, Hello, Input, Platform, Role, COLOR_SLOTS};
 use mydesk_core::{dial, DeviceId, Dial, Identity, Listener, ListenerConfig, Session, SharedTrust, TrustStore, DEFAULT_PORT, DISCOVERY_PORT};
 use tokio::sync::mpsc;
 
@@ -150,6 +150,20 @@ pub enum Cmd {
     SetDownloadDir(PathBuf),
     /// Settings: save files from paired devices without asking.
     SetAutoAccept(bool),
+    /// The phone browser (`docs/BROWSE.md`); answers come as `SessionEvent::Browse`.
+    Browse(BrowseCmd),
+}
+
+/// What the phone browser asks the running session for. `ticket`s are the
+/// browser's own, echoed in the answers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrowseCmd {
+    Folders { ticket: u64, category: Category },
+    List { ticket: u64, category: Category, folder: Option<String>, offset: u32, limit: u32 },
+    Thumb { id: String },
+    /// Save these items into the download folder (accepted without asking:
+    /// this PC asked for them). `open`: open each one once saved.
+    Fetch { ids: Vec<String>, open: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +463,15 @@ impl Manager {
             Cmd::Input(ev) => {
                 if let Some(a) = &self.active {
                     a.send_input(ev);
+                }
+            }
+            Cmd::Browse(b) => {
+                let Some(a) = &self.active else { return };
+                match b {
+                    BrowseCmd::Folders { ticket, category } => a.browse_folders(ticket, category),
+                    BrowseCmd::List { ticket, category, folder, offset, limit } => a.browse_list(ticket, category, folder, offset, limit),
+                    BrowseCmd::Thumb { id } => a.browse_thumb(id),
+                    BrowseCmd::Fetch { ids, open } => a.browse_fetch(ids, self.download_dir.clone(), open),
                 }
             }
             Cmd::Quality(q) => {

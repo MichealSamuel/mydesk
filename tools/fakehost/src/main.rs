@@ -12,9 +12,17 @@
 //! already paired PC like the phone's Home does (core `discovery`) and
 //! reconnects to the address that answered.
 //!
+//! It also serves a synthetic media library to the PC's browser
+//! (docs/BROWSE.md, `library.rs`): photos, videos, music and a shared-folder
+//! tree with generated JPEG thumbnails, and fetched items as files.
+//! `--browse-deny`, `--browse-no-permission`, `--browse-no-folders` and
+//! `--no-files` show the browser's other states.
+//!
 //! stdout lines (machine-readable): `INPUT <debug>`, `FILE_RECEIVED <path>
-//! <bytes> <sha256>`, `FILE_SENT <path> <bytes> <sha256>`, and a final JSON
-//! summary line.
+//! <bytes> <sha256>`, `FILE_SENT <path> <bytes> <sha256>`, `FETCH_SENT
+//! <item> <name> <bytes> <sha256>`, and a final JSON summary line.
+
+mod library;
 
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -110,6 +118,24 @@ struct Cli {
     /// Also print `INPUT_AT <unix µs> <event>` for every input (latency tests).
     #[arg(long)]
     log_input_times: bool,
+    /// Browsing: the user declines ("Don't allow"); every request is Denied.
+    #[arg(long)]
+    browse_deny: bool,
+    /// Browsing: MyDesk has no media permission (photos, videos, music).
+    #[arg(long)]
+    browse_no_permission: bool,
+    /// Browsing: no folder is shared (Files says so).
+    #[arg(long)]
+    browse_no_folders: bool,
+    /// Browsing: answer lists this much later (loading states).
+    #[arg(long, default_value_t = 0)]
+    browse_delay_ms: u64,
+    /// Browsing: pages of at most this many items (0 = as asked), to see paging.
+    #[arg(long, default_value_t = 0)]
+    browse_max_page: u32,
+    /// The Accept screen's "Allow files" is off: no files, no browsing.
+    #[arg(long)]
+    no_files: bool,
 }
 
 #[derive(Default)]
@@ -239,6 +265,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         eprintln!("warning: saving trust store: {e:#}");
     }
     eprintln!("connected to {} (newly paired: {})", session.peer_hello().device_name, session.newly_paired());
+
+    // The media library the PC can browse (answers start after the Accept;
+    // the core refuses earlier requests).
+    session.set_files_allowed(!cli.no_files);
+    {
+        let how = library::Behaviour {
+            deny: cli.browse_deny,
+            no_permission: cli.browse_no_permission,
+            no_folders: cli.browse_no_folders,
+            delay: Duration::from_millis(cli.browse_delay_ms),
+            max_page: cli.browse_max_page,
+            scratch: cli.config_dir.join("fetch"),
+        };
+        tokio::spawn(library::serve(session.clone(), Arc::new(library::Library::new()), how));
+    }
 
     let counters = Arc::new(Counters::default());
     let received: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();

@@ -500,3 +500,147 @@ fn files_only_and_screen_switches() {
         phone.stop(ByeReason::UserStop, false);
     }
 }
+
+/// Browse (docs/BROWSE.md) through the bridge: the PC's requests come out
+/// as BrowseFolders / BrowseList / BrowseThumb / BrowseFetch events,
+/// Kotlin's JSON / JPEG answers reach the PC, and fetched items go through
+/// the normal queue announced by FetchStarted (recognised on the PC).
+#[test]
+fn browse_requests_and_answers() {
+    use mydesk_core::proto::{BrowseError, Category};
+    use mydesk_core::BrowseFailure;
+
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let phone_dir = tmpdir("browse-phone");
+    let work = tmpdir("browse-work");
+    let pc_id = Identity::generate();
+    let listener = rt
+        .block_on(Listener::bind(
+            &pc_id,
+            ListenerConfig { bind: "127.0.0.1:0".parse().unwrap(), pairing: None, trust: TrustStore::in_memory().shared(), hello: pc_hello() },
+        ))
+        .unwrap();
+    let offer = PairingOffer::new(pc_id.device_id(), vec![listener.local_addr().unwrap()], "Office PC");
+    listener.set_pairing(Some(offer.clone()));
+    let phone = Bridge::new(phone_dir.to_str().unwrap(), "Pixel Test", 1).unwrap();
+    let listener = Arc::new(listener);
+    let l2 = Arc::clone(&listener);
+    let accept = rt.spawn(async move { l2.accept().await });
+    phone.dial_uri(&offer.to_uri()).unwrap();
+    assert!(matches!(next(&phone, 30), Event::Connected { .. }));
+    let pc = rt.block_on(accept).unwrap().unwrap();
+    rt.block_on(pc.send_control(&Control::SessionRequest { role: Role::Control })).unwrap();
+    assert_eq!(next(&phone, 10), Event::SessionRequest { role: "Control" });
+    phone.send_grant(false, false).unwrap();
+    assert!(matches!(rt.block_on(pc.recv_control()).unwrap(), Control::SessionDecision { accepted: true, .. }));
+
+    // Folders.
+    let s = pc.clone();
+    let ask = rt.spawn(async move { s.browse_folders(Category::Photos).await });
+    let Event::BrowseFolders { req_id, category } = next(&phone, 10) else { panic!("expected BrowseFolders") };
+    assert_eq!(category, "photos");
+    assert!(phone.browse_reply(req_id, "{bad json").is_err(), "bad JSON is reported to Kotlin");
+    phone.browse_reply(req_id, r#"{"folders":[{"id":"b1","name":"Camera","count":2,"coverId":"11"}]}"#).unwrap();
+    let folders = rt.block_on(ask).unwrap().unwrap();
+    assert_eq!((folders[0].id.as_str(), folders[0].name.as_str(), folders[0].count, folders[0].cover_id.as_deref()), ("b1", "Camera", 2, Some("11")));
+
+    // A page.
+    let s = pc.clone();
+    let ask = rt.spawn(async move { s.browse_list(Category::Videos, Some("b1".into()), 0, 100).await });
+    match next(&phone, 10) {
+        Event::BrowseList { req_id, category, folder, offset, limit } => {
+            assert_eq!((category, folder.as_deref(), offset, limit), ("videos", Some("b1"), 0, 100));
+            let json = r#"{"items":[{"id":"11","name":"VID_1.mp4","size":5000,"mime":"video/mp4","dateMs":1,"width":1920,"height":1080,"durationMs":61000,"title":"","artist":"","album":"","folder":"Camera","isDir":false}],"next":null,"total":1}"#;
+            phone.browse_reply(req_id, json).unwrap();
+        }
+        e => panic!("expected BrowseList, got {e:?}"),
+    }
+    let page = rt.block_on(ask).unwrap().unwrap();
+    assert_eq!((page.items.len(), page.next, page.total), (1, None, Some(1)));
+    assert_eq!((page.items[0].duration_ms, page.items[0].mime.as_str()), (61_000, "video/mp4"));
+
+    // An error answer.
+    let s = pc.clone();
+    let ask = rt.spawn(async move { s.browse_list(Category::Music, None, 0, 100).await });
+    let Event::BrowseList { req_id, .. } = next(&phone, 10) else { panic!("expected BrowseList") };
+    phone.browse_reply(req_id, r#"{"error":"permission","message":"Allow MyDesk to see music"}"#).unwrap();
+    assert_eq!(
+        rt.block_on(ask).unwrap().unwrap_err(),
+        BrowseFailure::Refused { code: BrowseError::Permission, message: "Allow MyDesk to see music".into() }
+    );
+
+    // Thumbnails: bytes, and null.
+    let s = pc.clone();
+    let ask = rt.spawn(async move { (s.browse_thumb("11", 320).await, s.browse_thumb("12", 160).await) });
+    for _ in 0..2 {
+        match next(&phone, 10) {
+            Event::BrowseThumb { req_id, id, px } if id == "11" => {
+                assert_eq!(px, 320);
+                phone.thumb_reply(req_id, Some(vec![0xFF, 0xD8, 0xFF, 1, 2, 3])).unwrap();
+            }
+            Event::BrowseThumb { req_id, .. } => phone.thumb_reply(req_id, None).unwrap(),
+            e => panic!("expected BrowseThumb, got {e:?}"),
+        }
+    }
+    let (a, b) = rt.block_on(ask).unwrap();
+    assert_eq!(a.unwrap(), [0xFF, 0xD8, 0xFF, 1, 2, 3]);
+    assert!(matches!(b.unwrap_err(), BrowseFailure::Refused { code: BrowseError::NotFound, .. }));
+
+    // Fetch two items; one can't be opened.
+    let mut handle = rt.block_on(pc.browse_fetch(vec!["11".into(), "12".into()])).unwrap();
+    let (fetch_id, ids) = match next(&phone, 10) {
+        Event::BrowseFetch { fetch_id, ids } => (fetch_id, ids),
+        e => panic!("expected BrowseFetch, got {e:?}"),
+    };
+    assert_eq!((fetch_id, ids.as_slice()), (handle.fetch, ["11".to_string(), "12".to_string()].as_slice()));
+    let content = vec![7u8; 300_000];
+    let path = work.join("VID_1.mp4");
+    std::fs::write(&path, &content).unwrap();
+    phone.send_fetched(fetch_id, "11", std::fs::File::open(&path).unwrap(), "VID_1.mp4", 0, "video/mp4").unwrap();
+    phone.browse_reply(fetch_id, r#"{"error":"notfound","message":"12 was deleted"}"#).unwrap();
+    let offer_in = rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), pc.recv_file_offer()).await }).unwrap().unwrap();
+    let fetched = pc.fetched_offer(&offer_in).expect("announced by FetchStarted");
+    assert_eq!((fetched.fetch, fetched.item.as_str(), offer_in.mime.as_str()), (fetch_id, "11", "video/mp4"));
+    let saved = rt.block_on(pc.accept_file(&offer_in, &work.join("pc-in-browse"), &|_| {})).unwrap();
+    assert_eq!(std::fs::read(saved).unwrap(), content);
+    match next(&phone, 10) {
+        Event::FileSent { id, name } => assert_eq!((id, name.as_str()), (offer_in.id, "VID_1.mp4")),
+        e => panic!("expected FileSent, got {e:?}"),
+    }
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        events.push(rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), handle.next()).await }).unwrap().unwrap());
+    }
+    assert!(events.contains(&mydesk_core::FetchEvent::Started { item: "11".into(), file: offer_in.id }), "{events:?}");
+    assert!(events.contains(&mydesk_core::FetchEvent::Failed { code: BrowseError::NotFound, message: "12 was deleted".into() }), "{events:?}");
+    phone.stop(ByeReason::UserStop, false);
+    assert!(phone.browse_reply(1, r#"{"items":[]}"#).is_err(), "not connected");
+}
+
+/// A PC older than protocol 5 never asks; answers to it are refused here.
+#[test]
+fn browse_answers_are_refused_for_an_older_pc() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let phone_dir = tmpdir("browse-old-phone");
+    let pc_id = Identity::generate();
+    let hello = Hello { proto_version: 4, ..pc_hello() };
+    let listener = rt
+        .block_on(Listener::bind(
+            &pc_id,
+            ListenerConfig { bind: "127.0.0.1:0".parse().unwrap(), pairing: None, trust: TrustStore::in_memory().shared(), hello },
+        ))
+        .unwrap();
+    let offer = PairingOffer::new(pc_id.device_id(), vec![listener.local_addr().unwrap()], "Office PC");
+    listener.set_pairing(Some(offer.clone()));
+    let phone = Bridge::new(phone_dir.to_str().unwrap(), "Pixel Test", 1).unwrap();
+    let listener = Arc::new(listener);
+    let l2 = Arc::clone(&listener);
+    let accept = rt.spawn(async move { l2.accept().await });
+    phone.dial_uri(&offer.to_uri()).unwrap();
+    assert!(matches!(next(&phone, 30), Event::Connected { .. }));
+    let _pc = rt.block_on(accept).unwrap().unwrap();
+    let err = phone.browse_reply(1, r#"{"items":[]}"#).unwrap_err();
+    assert!(format!("{err:#}").contains("newer MyDesk"), "{err:#}");
+    assert!(phone.thumb_reply(1, Some(vec![1])).is_err());
+    phone.stop(ByeReason::UserStop, false);
+}

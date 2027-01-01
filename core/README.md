@@ -113,7 +113,7 @@ reply (40 B): "MDdy" | ver 1 | kind 2 | nonce[16] | quic_port u16 BE |
   at 1.25 MB per round trip. The send buffer stays well above the stream
   window, so file data can never fill it and block `send_frame`.
 - **Send priorities** (`SendStream::set_priority`, higher goes first, default
-  0): control 3, input 2, video frames 1, file data -1. Buffered data of a
+  0): control 3, input 2, video frames 1, thumbnails 0, file data -1. Buffered data of a
   higher priority is always sent before lower priorities, so files only use
   what control, input and video leave.
 - **File pacing:** priorities can't help once file data sits in a bloated
@@ -130,6 +130,7 @@ reply (40 B): "MDdy" | ver 1 | kind 2 | nonce[16] | quic_port u16 BE |
 | Uni stream, tag `0x01` | One video frame: 24-byte `FrameHeader` + payload |
 | Uni stream, tag `0x02` | Reliable input: length-prefixed postcard `(u32 seq, Input)`, one stream per session so events stay ordered |
 | Uni stream, tag `0x03` | File data: u64-LE file id, then the bytes |
+| Uni stream, tag `0x04` | A thumbnail (protocol 5): u64-LE browse request id, then the JPEG (at most 1 MiB) |
 | Datagram | `(u32 seq, Input::Pointer)` moves, postcard |
 
 - **Frames:** the receiver returns frames in sequence order. It waits for a
@@ -206,6 +207,32 @@ reply (40 B): "MDdy" | ver 1 | kind 2 | nonce[16] | quic_port u16 BE |
   state; a long pause between frames is fine). `FilesOnly` is only sent to
   peers announcing protocol 4 (`Session::peer_knows_share_modes`); an older
   controller gets `ViewOnly` and simply no video.
+- **Browse** (`docs/BROWSE.md`, protocol 5, `core/src/browse.rs`): the
+  controller lists the host's photos, videos, music and shared folders and
+  fetches items. `Control::Browse` (appended after `FileControl`) carries
+  `List` / `Folders` / `Thumb` / `Fetch` requests and `Items` /
+  `FolderList` / `Error` / `FetchStarted` answers, matched by the asker's
+  `req` / `fetch` ids. Asker: `browse_folders`, `browse_list` (pages, at most
+  `MAX_PAGE` = 500), `browse_thumb` (a `0x04` stream, or an `Error`) wait up
+  to 90 s (the phone asks its user first) / 30 s for a thumbnail, and fail
+  with `BrowseFailure` (`Refused { code, message }`, `TimedOut`,
+  `Unsupported`, `Closed`); `browse_fetch(ids)` returns a `FetchHandle`
+  (`Started { item, file }` / `Failed` events). Each fetched item is a normal
+  `FileOffer` through the one-at-a-time queue, announced first by
+  `FetchStarted { fetch, id, file }` on the same ordered control stream;
+  `fetched_offer(&offer)` recognises it (only items this side asked for,
+  each once), so the app may accept it without asking. Host:
+  `recv_browse()` yields `BrowseRequest`s, answered with `browse_items`,
+  `browse_folders_reply`, `browse_error`, `send_thumb(req, Some(jpeg) | None)`
+  and `send_fetched(fetch, item, id, file, name, size, mime, report)`. The
+  core answers `Denied` itself until this side has sent `SessionDecision {
+  accepted: true }` (and after a decline), and while
+  `set_files_allowed(false)`; more than 512 unanswered requests get
+  `Failed`. Thumbnails go at priority 0 (below frames, above files) and share
+  the file pacer while video is live, so a burst never delays control or
+  input. Nothing browse-related is ever sent to a peer below protocol 5
+  (`peer_can_browse`): it would fail to decode `Control::Browse` and drop
+  the connection.
 - **Bye:** `close()` sends `Bye`, waits up to 0.5 s for the peer to close,
   then closes. When the peer receives `Bye`, `recv_control` returns it and the
   connection closes. Dropping the last `Session` clone also closes the

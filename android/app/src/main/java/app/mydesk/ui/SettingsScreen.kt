@@ -4,7 +4,10 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -50,15 +53,19 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mydesk.AppSettings
 import app.mydesk.ThemeChoice
 import app.mydesk.ThemeId
 import app.mydesk.core.MyDeskCore
+import app.mydesk.files.MediaLibrary
 import app.mydesk.update.UpdateAction
 import app.mydesk.update.UpdatePhase
 import app.mydesk.update.UpdateState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 data class SetupState(
     val controlOn: Boolean,
@@ -211,6 +218,10 @@ fun SettingsScreen(
             CautionNote("Notifications are off, so you will only see incoming files when MyDesk is open.")
         }
 
+        // Browsing (docs/BROWSE.md)
+        SectionLabel("Browsing", Modifier.padding(top = 10.dp))
+        BrowsingCards()
+
         // Floating duck
         SectionLabel("Floating duck", Modifier.padding(top = 10.dp))
         FloatingDuckCard(controlOn = setup.controlOn)
@@ -294,6 +305,126 @@ private fun FloatingDuckCard(controlOn: Boolean) {
             }
             SetupRow("Display over other apps", status, overlayOk, "Allow") { openOverlaySettings(context) }
         }
+    }
+}
+
+/**
+ * Settings > Browsing: the folders paired devices may browse in their Files
+ * tab (added with the system folder picker, with a persisted read grant),
+ * and the devices that may browse without asking ("Always allow").
+ */
+@Composable
+private fun BrowsingCards() {
+    val t = MyDeskTheme.tokens
+    val context = LocalContext.current
+    val folders by AppSettings.sharedFolders.collectAsState()
+    val always by AppSettings.browseAlways.collectAsState()
+    val trusted by MyDeskCore.trusted.collectAsState()
+    var names by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    LaunchedEffect(folders) {
+        // A provider query per folder: off the main thread.
+        names = withContext(Dispatchers.IO) { folders.associateWith { MediaLibrary.folderName(context, it) } }
+    }
+    val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) shareFolder(context, uri)
+    }
+    MdCard(radius = t.shapes.listCard, padding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), spacing = 0.dp) {
+        Column(Modifier.padding(vertical = 10.dp)) {
+            Text("Folders other devices can browse", style = t.type.bodyStrong, color = t.ink)
+            Text(
+                "Your PC's Files tab shows only these folders. Photos, videos and music come from your gallery, once you allow it.",
+                style = t.type.caption,
+                color = t.ink2,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        folders.forEach { f ->
+            HorizontalDivider(color = t.rule, thickness = 1.dp)
+            RemovableRow(MdIcons.Folder, names[f] ?: "…", "Remove") { unshareFolder(context, f) }
+        }
+        HorizontalDivider(color = t.rule, thickness = 1.dp)
+        Row(
+            Modifier.fillMaxWidth().defaultMinSize(minHeight = 60.dp).padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                if (folders.isEmpty()) "None yet. Download/MyDesk is a good start." else "Folders inside them are shared too.",
+                style = t.type.caption,
+                color = t.ink2,
+                modifier = Modifier.weight(1f),
+            )
+            MdButton(
+                "Add folder",
+                {
+                    // Opens in Download; Android 11+ won't share all of Download, only a folder in it.
+                    val start = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download")
+                    try {
+                        pickFolder.launch(start)
+                    } catch (e: ActivityNotFoundException) {
+                        MyDeskCore.say("This phone has no folder picker")
+                    }
+                },
+                kind = ButtonKind.Tonal,
+                height = 40.dp,
+                fill = false,
+                fontSize = 14,
+            )
+        }
+    }
+    MdCard(radius = t.shapes.listCard, padding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), spacing = 0.dp) {
+        Column(Modifier.padding(vertical = 10.dp)) {
+            Text("Allowed without asking", style = t.type.bodyStrong, color = t.ink)
+            Text(
+                if (always.isEmpty()) {
+                    "None. When a PC asks to browse, tick \"Always allow\" to skip the question next time."
+                } else {
+                    "These can browse this phone in any session that allows files."
+                },
+                style = t.type.caption,
+                color = t.ink2,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        always.sorted().forEach { id ->
+            HorizontalDivider(color = t.rule, thickness = 1.dp)
+            val name = trusted.firstOrNull { it.id == id }?.name ?: "A device you forgot"
+            RemovableRow(MdIcons.Monitor, name, "Remove") { AppSettings.setBrowseAlways(id, false) }
+        }
+    }
+}
+
+@Composable
+private fun RemovableRow(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, action: String, onAction: () -> Unit) {
+    val t = MyDeskTheme.tokens
+    Row(
+        Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        IconTile(icon, size = 36.dp, fill = t.sunk, tint = t.ink2)
+        Text(title, style = t.type.bodyStrong, color = t.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        MdButton(action, onAction, kind = ButtonKind.Secondary, height = 36.dp, fill = false, fontSize = 14)
+    }
+}
+
+/** Keeps read access to a picked folder across restarts, then lists it. */
+private fun shareFolder(context: Context, tree: Uri) {
+    try {
+        context.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (e: SecurityException) {
+        MyDeskCore.say("Android didn't let MyDesk keep access to that folder")
+        return
+    }
+    AppSettings.addSharedFolder(tree.toString())
+}
+
+private fun unshareFolder(context: Context, tree: String) {
+    AppSettings.removeSharedFolder(tree)
+    try {
+        context.contentResolver.releasePersistableUriPermission(Uri.parse(tree), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (e: SecurityException) {
+        // Already gone (the grant was revoked or the folder deleted).
     }
 }
 

@@ -17,7 +17,8 @@ use tokio::sync::mpsc;
 
 use crate::backend::{bind_listener, offer_addrs, start_responder};
 use crate::config::{self, Paths, Settings};
-use crate::session::{request_control, ActiveSession, SessionEvent, XferId};
+use crate::session::{request_control, ActiveSession, BrowseEvent, SessionEvent, XferId};
+use mydesk_core::proto::Category;
 
 pub struct HeadlessArgs {
     pub paths: Paths,
@@ -36,6 +37,8 @@ pub struct HeadlessArgs {
     /// even probes are pointer moves `Pointer { x: k, y: PROBE_Y }` (datagrams),
     /// odd ones `Key { usage: PROBE_KEY }` presses / releases (reliable stream).
     pub probe_input_ms: u64,
+    /// Browse the phone and fetch 3 photos (`--browse-test`).
+    pub browse_test: bool,
 }
 
 pub const PROBE_Y: u16 = 7;
@@ -59,6 +62,40 @@ struct ModeChange {
     role: String,
     frames_decoded: u64,
 }
+
+/// What `--browse-test` saw of the phone's library.
+#[derive(Serialize, Default)]
+struct BrowseSummary {
+    photo_albums: Vec<(String, u32)>,
+    /// First page of all photos: (items, total, next).
+    photos: (usize, Option<u32>, Option<u32>),
+    videos: usize,
+    music: usize,
+    file_roots: Vec<String>,
+    /// Entries of the first shared root.
+    files_in_root: usize,
+    /// Decoded thumbnails: (id, width, height).
+    thumbs: Vec<(String, usize, usize)>,
+    fetched: Vec<FetchedFile>,
+    errors: Vec<String>,
+}
+
+#[derive(Serialize, Default)]
+struct FetchedFile {
+    item: String,
+    #[serde(flatten)]
+    file: FileSummary,
+}
+
+/// Steps of `--browse-test`, by ticket.
+const T_ALBUMS: u64 = 1;
+const T_PHOTOS: u64 = 2;
+const T_VIDEOS: u64 = 3;
+const T_MUSIC: u64 = 4;
+const T_ROOTS: u64 = 5;
+const T_ROOT: u64 = 6;
+const BROWSE_THUMBS: usize = 6;
+const BROWSE_FETCH: usize = 3;
 
 #[derive(Serialize, Default)]
 struct Summary {
@@ -89,6 +126,7 @@ struct Summary {
     files_received: Vec<FileSummary>,
     /// `[k, unix µs when sent]` for every input probe (see `--probe-input-ms`).
     input_probes: Vec<(u32, u64)>,
+    browse: Option<BrowseSummary>,
     elapsed_s: f64,
 }
 
@@ -221,6 +259,19 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
     let mut probe_k: u32 = 0;
     let mut script_sent = false;
     let mut ended: Option<String> = None;
+    // --browse-test: fetched transfers by id, and whether the fetch was asked.
+    let mut fetching: std::collections::HashMap<XferId, String> = Default::default();
+    let mut photo_ids: Vec<String> = Vec::new();
+    let mut fetch_asked = false;
+    if args.browse_test {
+        summary.browse = Some(BrowseSummary::default());
+        anyhow::ensure!(active.can_browse(), "the phone can't be browsed (protocol {})", session.peer_hello().proto_version);
+        active.browse_folders(T_ALBUMS, Category::Photos);
+        active.browse_list(T_PHOTOS, Category::Photos, None, 0, 100);
+        active.browse_list(T_VIDEOS, Category::Videos, None, 0, 100);
+        active.browse_list(T_MUSIC, Category::Music, None, 0, 100);
+        active.browse_folders(T_ROOTS, Category::Files);
+    }
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     loop {
         tokio::select! {
@@ -243,6 +294,62 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
                     }
                     SessionEvent::FileStatus { xfer, status: FileStatus::Active, .. } => {
                         began.entry(xfer).or_insert_with(Instant::now);
+                    }
+                    SessionEvent::FileDone { xfer, result } if fetching.contains_key(&xfer) => {
+                        let item = fetching.remove(&xfer).unwrap_or_default();
+                        let secs = began.get(&xfer).map_or(0.0, |t| t.elapsed().as_secs_f64());
+                        let b = summary.browse.get_or_insert_with(Default::default);
+                        match result {
+                            Ok(Some(path)) => {
+                                eprintln!("fetched {item} into {}", path.display());
+                                b.fetched.push(FetchedFile { item, file: file_summary(&path, secs) });
+                            }
+                            other => b.errors.push(format!("fetching {item}: {other:?}")),
+                        }
+                    }
+                    SessionEvent::Browse(ev) => {
+                        let b = summary.browse.get_or_insert_with(Default::default);
+                        match ev {
+                            BrowseEvent::Folders { ticket: T_ALBUMS, result: Ok(f), .. } => {
+                                b.photo_albums = f.into_iter().map(|f| (f.name, f.count)).collect();
+                            }
+                            BrowseEvent::Folders { ticket: T_ROOTS, result: Ok(f), .. } => {
+                                b.file_roots = f.iter().map(|f| f.name.clone()).collect();
+                                if let Some(root) = f.first() {
+                                    active.browse_list(T_ROOT, Category::Files, Some(root.id.clone()), 0, 100);
+                                }
+                            }
+                            BrowseEvent::Page { ticket, result: Ok(page), .. } => match ticket {
+                                T_PHOTOS => {
+                                    b.photos = (page.items.len(), page.total, page.next);
+                                    photo_ids = page.items.iter().map(|i| i.id.clone()).collect();
+                                    for id in photo_ids.iter().take(BROWSE_THUMBS) {
+                                        active.browse_thumb(id.clone());
+                                    }
+                                }
+                                T_VIDEOS => b.videos = page.items.len(),
+                                T_MUSIC => b.music = page.items.len(),
+                                T_ROOT => b.files_in_root = page.items.len(),
+                                _ => {}
+                            },
+                            BrowseEvent::Folders { result: Err(e), .. } | BrowseEvent::Page { result: Err(e), .. } => {
+                                b.errors.push(e.to_string());
+                            }
+                            BrowseEvent::Folders { .. } => {}
+                            BrowseEvent::Thumb { id, result: Ok(img) } => {
+                                b.thumbs.push((id, img.size[0], img.size[1]));
+                                if b.thumbs.len() == BROWSE_THUMBS.min(photo_ids.len()) && !fetch_asked {
+                                    fetch_asked = true;
+                                    let ids: Vec<String> = photo_ids.iter().take(BROWSE_FETCH).cloned().collect();
+                                    active.browse_fetch(ids, download_dir.clone(), false);
+                                }
+                            }
+                            BrowseEvent::Thumb { id, result: Err(e) } => b.errors.push(format!("thumbnail {id}: {e}")),
+                            BrowseEvent::Fetching { item, xfer, .. } => {
+                                fetching.insert(xfer, item);
+                            }
+                            BrowseEvent::FetchFailed { message } => b.errors.push(message),
+                        }
                     }
                     SessionEvent::FileDone { xfer, result } => {
                         let secs = began.get(&xfer).map_or(0.0, |t| t.elapsed().as_secs_f64());
@@ -288,7 +395,9 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
             }
             script_sent = true;
         }
+        let browse_done = !args.browse_test || summary.browse.as_ref().is_some_and(|b| b.fetched.len() >= BROWSE_FETCH || !b.errors.is_empty());
         if decoded >= args.frames
+            && browse_done
             && sends_pending == 0
             && summary.files_received.len() >= args.expect_files
             && summary.mode_changes.len() >= args.expect_mode_changes
@@ -340,6 +449,10 @@ async fn run_inner(args: &HeadlessArgs, summary: &mut Summary, start: Instant) -
         summary.files_received.len(),
         args.expect_files
     );
+    if let Some(b) = &summary.browse {
+        anyhow::ensure!(b.errors.is_empty(), "browsing failed: {:?}", b.errors);
+        anyhow::ensure!(b.fetched.len() >= BROWSE_FETCH, "fetched {} of {BROWSE_FETCH} items before the timeout", b.fetched.len());
+    }
     summary.ok = true;
     Ok(())
 }

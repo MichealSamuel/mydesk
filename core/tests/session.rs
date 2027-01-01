@@ -983,3 +983,406 @@ async fn share_modes_need_protocol_4() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// Browse (docs/BROWSE.md): the PC lists, gets thumbnails and fetches from the
+// phone's library.
+
+use mydesk_core::proto::{BrowseError, Category, MediaFolder, MediaItem};
+use mydesk_core::{BrowseFailure, BrowseRequest, FetchEvent};
+
+/// A fake phone library: `n` photos (ids "p0".."p{n-1}", newest first) in
+/// two albums, no music permission, no shared folders.
+struct Library {
+    photos: Vec<MediaItem>,
+}
+
+impl Library {
+    fn new(n: usize) -> Self {
+        let photos = (0..n)
+            .map(|i| MediaItem {
+                id: format!("p{i}"),
+                name: format!("IMG_{i:04}.jpg"),
+                size: 1000 + i as u64,
+                mime: "image/jpeg".into(),
+                date_ms: 1_700_000_000_000 - i as i64 * 60_000,
+                width: 4000,
+                height: 3000,
+                folder: if i % 2 == 0 { "Camera".into() } else { "Screenshots".into() },
+                ..Default::default()
+            })
+            .collect();
+        Self { photos }
+    }
+
+    fn content(id: &str) -> Vec<u8> {
+        pattern(200_000 + id.len() * 1000, id.bytes().map(u32::from).sum())
+    }
+
+    /// Thumbnail bytes for an item: distinct per id and size.
+    fn thumb(id: &str, px: u16) -> Vec<u8> {
+        let mut v = format!("JPEG:{id}:{px}:").into_bytes();
+        v.resize(30_000 + id.len(), 0xD8);
+        v
+    }
+}
+
+/// Answer every browse request from `lib` until the session ends.
+fn serve(phone_s: &Session, lib: Library) -> tokio::task::JoinHandle<()> {
+    let s = phone_s.clone();
+    tokio::spawn(async move {
+        while let Ok(req) = s.recv_browse().await {
+            let s = s.clone();
+            let photos = lib.photos.clone();
+            // Each request on its own task, as the phone does (thumbnails in parallel).
+            tokio::spawn(async move {
+                match req {
+                    BrowseRequest::Folders { req, category: Category::Photos } => {
+                        let folders = ["Camera", "Screenshots"]
+                            .iter()
+                            .map(|f| MediaFolder {
+                                id: f.to_lowercase(),
+                                name: f.to_string(),
+                                count: photos.iter().filter(|p| p.folder == *f).count() as u32,
+                                cover_id: photos.iter().find(|p| p.folder == *f).map(|p| p.id.clone()),
+                            })
+                            .collect();
+                        s.browse_folders_reply(req, folders).await.unwrap();
+                    }
+                    BrowseRequest::Folders { req, .. } => s.browse_error(req, BrowseError::NoFolders, "No shared folders").await.unwrap(),
+                    BrowseRequest::List { req, category: Category::Photos, folder, offset, limit } => {
+                        let all: Vec<MediaItem> =
+                            photos.into_iter().filter(|p| folder.as_ref().is_none_or(|f| p.folder.to_lowercase() == *f)).collect();
+                        let page: Vec<MediaItem> = all.iter().skip(offset as usize).take(limit as usize).cloned().collect();
+                        let end = offset as usize + page.len();
+                        let next = (end < all.len()).then_some(end as u32);
+                        s.browse_items(req, page, next, Some(all.len() as u32)).await.unwrap();
+                    }
+                    BrowseRequest::List { req, category: Category::Music, .. } => {
+                        s.browse_error(req, BrowseError::Permission, "Allow MyDesk to see music").await.unwrap()
+                    }
+                    BrowseRequest::List { req, .. } => s.browse_error(req, BrowseError::NoFolders, "No shared folders").await.unwrap(),
+                    BrowseRequest::Thumb { req, id, px } => {
+                        let jpeg = photos.iter().any(|p| p.id == id).then(|| Library::thumb(&id, px));
+                        s.send_thumb(req, jpeg.as_deref()).await.unwrap();
+                    }
+                    BrowseRequest::Fetch { fetch, ids } => {
+                        for id in ids {
+                            let Some(item) = photos.iter().find(|p| p.id == id) else {
+                                s.browse_error(fetch, BrowseError::NotFound, &format!("{id} is gone")).await.unwrap();
+                                continue;
+                            };
+                            let content = Library::content(&id);
+                            let (s, item) = (s.clone(), item.clone());
+                            // One task per file: the core queues them one at a time.
+                            tokio::spawn(async move {
+                                let fid = s.new_file_id();
+                                s.send_fetched(fetch, &item.id, fid, temp_file_with(&content), &item.name, content.len() as u64, &item.mime, &|_| {})
+                                    .await
+                                    .unwrap();
+                            });
+                        }
+                    }
+                }
+            });
+        }
+    })
+}
+
+/// A paired session where the phone accepted (`granted`) and serves `lib`.
+async fn browsing(granted: Role, lib: Library) -> (Pc, Session, Session) {
+    let (pc, pc_s, phone_s) = paired().await;
+    pc_s.send_control(&Control::SessionRequest { role: Role::Control }).await.unwrap();
+    phone_s.recv_control().await.unwrap();
+    decide(&pc_s, &phone_s, granted).await;
+    serve(&phone_s, lib);
+    (pc, pc_s, phone_s)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browse_lists_pages_folders_and_errors() {
+    with_timeout(async {
+        let (_pc, pc_s, phone_s) = browsing(Role::FilesOnly, Library::new(250)).await;
+        assert!(pc_s.peer_can_browse() && phone_s.peer_can_browse());
+
+        // Paging: 100 + 100 + 50, newest first, `next` until the end.
+        let mut offset = Some(0);
+        let mut seen = Vec::new();
+        while let Some(o) = offset {
+            let page = pc_s.browse_list(Category::Photos, None, o, 100).await.unwrap();
+            assert_eq!(page.total, Some(250));
+            assert!(page.items.len() <= 100);
+            seen.extend(page.items.into_iter().map(|i| i.id));
+            offset = page.next;
+        }
+        assert_eq!(seen, (0..250).map(|i| format!("p{i}")).collect::<Vec<_>>());
+        // A limit above the cap is capped, not refused.
+        let page = pc_s.browse_list(Category::Photos, None, 0, 10_000).await.unwrap();
+        assert_eq!((page.items.len(), page.next), (250, None));
+
+        // Albums, then one album's items.
+        let folders = pc_s.browse_folders(Category::Photos).await.unwrap();
+        assert_eq!(folders.iter().map(|f| (f.name.as_str(), f.count)).collect::<Vec<_>>(), [("Camera", 125), ("Screenshots", 125)]);
+        assert_eq!(folders[0].cover_id.as_deref(), Some("p0"));
+        let page = pc_s.browse_list(Category::Photos, Some("screenshots".into()), 0, 100).await.unwrap();
+        assert!(page.items.iter().all(|i| i.folder == "Screenshots"));
+        assert_eq!((page.items.len(), page.next, page.total), (100, Some(100), Some(125)));
+
+        // The phone's errors reach the PC as they are.
+        let err = pc_s.browse_list(Category::Music, None, 0, 100).await.unwrap_err();
+        assert_eq!(err, BrowseFailure::Refused { code: BrowseError::Permission, message: "Allow MyDesk to see music".into() });
+        let err = pc_s.browse_folders(Category::Files).await.unwrap_err();
+        assert!(matches!(err, BrowseFailure::Refused { code: BrowseError::NoFolders, .. }), "{err:?}");
+
+        // Files off on the phone: refused by the core, never reaches the app.
+        phone_s.set_files_allowed(false);
+        let err = pc_s.browse_list(Category::Photos, None, 0, 100).await.unwrap_err();
+        assert!(matches!(err, BrowseFailure::Refused { code: BrowseError::Denied, .. }), "{err:?}");
+        let err = pc_s.browse_thumb("p0", 320).await.unwrap_err();
+        assert!(matches!(err, BrowseFailure::Refused { code: BrowseError::Denied, .. }), "{err:?}");
+        phone_s.set_files_allowed(true);
+        assert_eq!(pc_s.browse_list(Category::Photos, None, 0, 1).await.unwrap().items[0].id, "p0");
+
+        // The session is still fine for everything else.
+        file_across(&phone_s, &pc_s, "after.bin", b"still here", tempfile::tempdir().unwrap().path()).await;
+    })
+    .await;
+}
+
+/// Before the phone accepts (or after it declines), browsing is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browse_is_denied_before_the_accept_and_after_a_decline() {
+    with_timeout(async {
+        let (_pc, pc_s, phone_s) = paired().await;
+        serve(&phone_s, Library::new(3));
+        let err = pc_s.browse_folders(Category::Photos).await.unwrap_err();
+        assert!(matches!(err, BrowseFailure::Refused { code: BrowseError::Denied, .. }), "{err:?}");
+        decide(&pc_s, &phone_s, Role::ViewOnly).await;
+        assert_eq!(pc_s.browse_folders(Category::Photos).await.unwrap().len(), 2);
+        let no = Control::SessionDecision { accepted: false, granted: None, reason: "no".into() };
+        phone_s.send_control(&no).await.unwrap();
+        assert_eq!(pc_s.recv_control().await.unwrap(), no);
+        let err = pc_s.browse_list(Category::Photos, None, 0, 5).await.unwrap_err();
+        assert!(matches!(err, BrowseFailure::Refused { code: BrowseError::Denied, .. }), "{err:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thumbnails_come_on_streams_many_at_once() {
+    with_timeout(async {
+        let (_pc, pc_s, _phone_s) = browsing(Role::Control, Library::new(60)).await;
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..40 {
+            let s = pc_s.clone();
+            set.spawn(async move {
+                let id = format!("p{i}");
+                let px = if i % 2 == 0 { 320 } else { 160 };
+                (id.clone(), px, s.browse_thumb(&id, px).await)
+            });
+        }
+        let mut n = 0;
+        while let Some(r) = set.join_next().await {
+            let (id, px, got) = r.unwrap();
+            assert_eq!(got.unwrap(), Library::thumb(&id, px), "thumbnail for {id} matched to its request");
+            n += 1;
+        }
+        assert_eq!(n, 40);
+        // No thumbnail for an unknown item: an error, not a hang.
+        let err = pc_s.browse_thumb("nope", 320).await.unwrap_err();
+        assert!(matches!(err, BrowseFailure::Refused { code: BrowseError::NotFound, .. }), "{err:?}");
+    })
+    .await;
+}
+
+/// Fetch: the PC asks for items; each arrives as a file offer announced by
+/// FetchStarted, recognised by `fetched_offer` (so it can be accepted
+/// without asking), saved through the normal queue. Offers it didn't ask
+/// for are not recognised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetch_announces_offers_that_are_accepted_and_saved() {
+    with_timeout(async {
+        let (_pc, pc_s, phone_s) = browsing(Role::FilesOnly, Library::new(10)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut handle = pc_s.browse_fetch(vec!["p1".into(), "p4".into(), "gone".into(), "p7".into()]).await.unwrap();
+
+        // An ordinary offer meanwhile (the phone's user sends a file): not fetched.
+        let plain = phone_s.clone();
+        tokio::spawn(async move { plain.send_file_from(temp_file_with(b"hi"), "plain.txt", 2, &|_| {}).await });
+
+        let mut saved = std::collections::HashMap::new();
+        let mut plain_seen = false;
+        while saved.len() < 3 || !plain_seen {
+            let offer = pc_s.recv_file_offer().await.unwrap();
+            match pc_s.fetched_offer(&offer) {
+                Some(f) => {
+                    assert_eq!(f.fetch, handle.fetch);
+                    assert!(pc_s.fetched_offer(&offer).is_none(), "recognised once");
+                    let path = pc_s.accept_file(&offer, dir.path(), &|_| {}).await.unwrap();
+                    assert_eq!(std::fs::read(&path).unwrap(), Library::content(&f.item), "{}", f.item);
+                    assert_eq!(offer.mime, "image/jpeg");
+                    saved.insert(f.item, path);
+                }
+                None => {
+                    assert_eq!(offer.name, "plain.txt");
+                    plain_seen = true;
+                    pc_s.reject_file(&offer, "no").await.unwrap();
+                }
+            }
+        }
+        let mut names: Vec<_> = saved.values().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["IMG_0001.jpg", "IMG_0004.jpg", "IMG_0007.jpg"]);
+
+        // The handle saw every start and the missing item.
+        let mut started = Vec::new();
+        let mut failed = Vec::new();
+        while started.len() < 3 || failed.is_empty() {
+            match tokio::time::timeout(Duration::from_secs(5), handle.next()).await.unwrap() {
+                Some(FetchEvent::Started { item, .. }) => started.push(item),
+                Some(FetchEvent::Failed { code, message }) => failed.push((code, message)),
+                None => break,
+            }
+        }
+        started.sort();
+        assert_eq!(started, ["p1", "p4", "p7"]);
+        assert_eq!(failed, [(BrowseError::NotFound, "gone is gone".to_string())]);
+    })
+    .await;
+}
+
+/// Browsing while a big file comes from the phone and video plays: control
+/// (a list round trip) and input stay quick, frames keep coming, and the
+/// thumbnails and the file all arrive.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browse_during_a_big_transfer_and_video_keeps_control_fast() {
+    with_timeout(async {
+        let (_pc, pc_s, phone_s) = browsing(Role::Control, Library::new(300)).await;
+        let dir = tempfile::tempdir().unwrap();
+        // 40 MB from the phone, fed as fast as it goes.
+        let big = pattern(40_000_000, 9);
+        let size = big.len() as u64;
+        let sender = phone_s.clone();
+        let (file, feed) = fed_file();
+        let send = tokio::spawn(async move { sender.send_file_from(file, "big.mp4", size, &|_| {}).await });
+        std::thread::spawn(move || {
+            for c in big.chunks(1 << 20) {
+                if feed.send(c.to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        let receiver = pc_s.clone();
+        let rdir = dir.path().to_path_buf();
+        let recv = tokio::spawn(async move {
+            let offer = receiver.recv_file_offer().await.unwrap();
+            receiver.accept_file(&offer, &rdir, &|_| {}).await
+        });
+        // Video at ~60 fps for the whole test.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (vs, vstop) = (phone_s.clone(), stop.clone());
+        let video = tokio::spawn(async move {
+            let mut seq = 0u32;
+            while !vstop.load(Ordering::Relaxed) {
+                let key = seq.is_multiple_of(60);
+                let h = FrameHeader { seq, pts_us: 0, flags: if key { frame_flags::KEYFRAME } else { 0 }, width: 720, height: 1280, len: 0 };
+                vs.send_frame(&h, &vec![1u8; if key { 50_000 } else { 6_000 }]).await.unwrap();
+                seq += 1;
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        });
+        let fr = pc_s.clone();
+        let frames = tokio::spawn(async move {
+            let mut n = 0u32;
+            while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(800), fr.recv_frame()).await {
+                n += 1;
+            }
+            n
+        });
+        // Input echo: the phone timestamps every key it gets.
+        let ps = phone_s.clone();
+        let inputs = tokio::spawn(async move {
+            let mut at = Vec::new();
+            while at.len() < 20 {
+                match ps.recv_input().await {
+                    Ok(Input::Key { usage, .. }) => at.push((usage, std::time::Instant::now())),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            at
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // A burst of 120 thumbnails (30 KB each) while timing list round trips and input.
+        let mut thumbs = tokio::task::JoinSet::new();
+        for i in 0..120 {
+            let s = pc_s.clone();
+            thumbs.spawn(async move { s.browse_thumb(&format!("p{i}"), 320).await.map(|b| b.len()) });
+        }
+        let mut worst_list = Duration::ZERO;
+        let mut sent_at = Vec::new();
+        for k in 0..20u16 {
+            let t = std::time::Instant::now();
+            pc_s.send_input(&Input::Key { usage: 0x04 + k, down: true, mods: 0 }).unwrap();
+            sent_at.push((0x04 + k, t));
+            let page = pc_s.browse_list(Category::Photos, None, u32::from(k) * 10, 10).await.unwrap();
+            assert_eq!(page.items.len(), 10);
+            worst_list = worst_list.max(t.elapsed());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut got = 0;
+        while let Some(r) = thumbs.join_next().await {
+            assert!(r.unwrap().unwrap() >= 30_000);
+            got += 1;
+        }
+        assert_eq!(got, 120);
+        let echoed = tokio::time::timeout(Duration::from_secs(5), inputs).await.unwrap().unwrap();
+        let worst_input = echoed
+            .iter()
+            .filter_map(|(u, at)| sent_at.iter().find(|(s, _)| s == u).map(|(_, t)| at.saturating_duration_since(*t)))
+            .max()
+            .unwrap();
+        eprintln!("worst list round trip {worst_list:?}, worst input {worst_input:?}");
+        assert!(worst_list < Duration::from_millis(500), "list round trip took {worst_list:?} during the transfer");
+        assert!(worst_input < Duration::from_millis(300), "input took {worst_input:?} during the transfer");
+        assert_eq!(echoed.len(), 20);
+
+        let saved = recv.await.unwrap().unwrap();
+        send.await.unwrap().unwrap();
+        assert_eq!(std::fs::metadata(&saved).unwrap().len(), size);
+        stop.store(true, Ordering::Relaxed);
+        video.await.unwrap();
+        let n = frames.await.unwrap();
+        assert!(n >= 30, "video kept flowing ({n} frames)");
+    })
+    .await;
+}
+
+/// A peer older than protocol 5 is never sent a browse message (it would
+/// drop the connection): the calls fail at once and the session lives on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browse_is_never_sent_to_an_older_peer() {
+    with_timeout(async {
+        let (pc, offer) = pc(None, true).await;
+        let phone = Identity::generate();
+        let old = Hello { proto_version: 4, ..hello("Old phone", Platform::Android) };
+        let (accepted, dialed) =
+            tokio::join!(pc.listener.accept(), dial(&phone, Dial::Pair(offer.unwrap()), TrustStore::in_memory().shared(), old));
+        let (pc_s, phone_s) = (accepted.unwrap(), dialed.unwrap());
+        assert!(!pc_s.peer_can_browse());
+        assert_eq!(pc_s.browse_folders(Category::Photos).await.unwrap_err(), BrowseFailure::Unsupported);
+        assert_eq!(pc_s.browse_list(Category::Photos, None, 0, 10).await.unwrap_err(), BrowseFailure::Unsupported);
+        assert_eq!(pc_s.browse_thumb("x", 320).await.unwrap_err(), BrowseFailure::Unsupported);
+        assert!(matches!(pc_s.browse_fetch(vec!["x".into()]).await, Err(BrowseFailure::Unsupported)));
+        // Host side towards an old asker: replies are refused locally too.
+        assert!(pc_s.browse_items(1, vec![], None, None).await.is_err());
+        assert!(pc_s.send_thumb(1, Some(b"jpeg")).await.is_err());
+        // Nothing reached the old peer: the next message is the one sent now.
+        pc_s.send_control(&Control::RequestKeyframe).await.unwrap();
+        assert_eq!(phone_s.recv_control().await.unwrap(), Control::RequestKeyframe);
+        file_across(&phone_s, &pc_s, "ok.txt", b"fine", tempfile::tempdir().unwrap().path()).await;
+    })
+    .await;
+}

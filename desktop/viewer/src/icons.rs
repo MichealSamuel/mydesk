@@ -25,6 +25,15 @@ pub enum Icon {
     Lock,
     Pause,
     Play,
+    ChevronRight,
+    /// Open the phone browser in the large view.
+    Expand,
+    /// Back from the large view.
+    Collapse,
+    Image,
+    Film,
+    Music,
+    File,
 }
 
 /// Maps the 24-unit icon grid into `rect`.
@@ -167,6 +176,45 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
         }
         Icon::Play => {
             painter.add(Shape::closed_line(g.pts(&[(7.0, 4.5), (19.0, 12.0), (7.0, 19.5)]), s));
+        }
+        Icon::ChevronRight => {
+            line(&[(9.0, 18.0), (15.0, 12.0), (9.0, 6.0)]);
+        }
+        Icon::Expand => {
+            line(&[(15.0, 3.0), (21.0, 3.0), (21.0, 9.0)]);
+            line(&[(21.0, 3.0), (14.0, 10.0)]);
+            line(&[(9.0, 21.0), (3.0, 21.0), (3.0, 15.0)]);
+            line(&[(3.0, 21.0), (10.0, 14.0)]);
+        }
+        Icon::Collapse => {
+            line(&[(4.0, 14.0), (10.0, 14.0), (10.0, 20.0)]);
+            line(&[(3.0, 21.0), (10.0, 14.0)]);
+            line(&[(20.0, 10.0), (14.0, 10.0), (14.0, 4.0)]);
+            line(&[(21.0, 3.0), (14.0, 10.0)]);
+        }
+        Icon::Image => {
+            rrect(3.0, 3.0, 18.0, 18.0, 2.0);
+            painter.circle_stroke(g.p(9.0, 9.0), 2.0 * g.k, s);
+            line(&[(21.0, 15.0), (16.0, 10.0), (5.0, 21.0)]);
+        }
+        Icon::Film => {
+            rrect(3.0, 4.0, 18.0, 16.0, 2.0);
+            line(&[(7.0, 4.0), (7.0, 20.0)]);
+            line(&[(17.0, 4.0), (17.0, 20.0)]);
+            line(&[(3.0, 12.0), (21.0, 12.0)]);
+            line(&[(3.0, 8.0), (7.0, 8.0)]);
+            line(&[(3.0, 16.0), (7.0, 16.0)]);
+            line(&[(17.0, 8.0), (21.0, 8.0)]);
+            line(&[(17.0, 16.0), (21.0, 16.0)]);
+        }
+        Icon::Music => {
+            line(&[(9.0, 18.0), (9.0, 5.0), (21.0, 3.0), (21.0, 16.0)]);
+            painter.circle_stroke(g.p(6.0, 18.0), 3.0 * g.k, s);
+            painter.circle_stroke(g.p(18.0, 16.0), 3.0 * g.k, s);
+        }
+        Icon::File => {
+            painter.add(Shape::closed_line(g.pts(&[(14.0, 2.0), (6.0, 2.0), (4.5, 3.5), (4.5, 20.5), (6.0, 22.0), (18.0, 22.0), (19.5, 20.5), (19.5, 7.5)]), s));
+            line(&[(14.0, 2.0), (14.0, 7.5), (19.5, 7.5), (14.0, 2.0)]);
         }
         Icon::Lock => {
             rrect(5.0, 11.0, 14.0, 10.0, 2.0);

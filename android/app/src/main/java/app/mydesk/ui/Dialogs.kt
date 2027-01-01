@@ -2,9 +2,12 @@ package app.mydesk.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -17,7 +20,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -157,4 +162,48 @@ fun TypeCodeDialog(onSubmit: (String) -> Unit, onDismiss: () -> Unit) {
             )
         }
     }
+}
+
+/**
+ * "<PC> wants to browse your photos, videos, music and shared folders"
+ * (docs/BROWSE.md), once per session. It needs an explicit answer: tapping
+ * outside does nothing (the prompt times out after a minute as "Don't allow").
+ */
+@Composable
+fun BrowseConsentDialog(peerName: String, onAllow: (always: Boolean) -> Unit, onDeny: () -> Unit) {
+    val t = MyDeskTheme.tokens
+    var always by rememberSaveable { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { },
+        containerColor = t.raised,
+        shape = RoundedCornerShape(t.shapes.card),
+        title = { Text("$peerName wants to browse your photos, videos, music and shared folders", style = t.type.heading, color = t.ink) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Body(
+                    "It can see them and copy the ones you pick on the PC. Files shows only the folders you " +
+                        "shared in Settings. Nothing is sent anywhere else.",
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .toggleable(value = always, role = Role.Checkbox, onValueChange = { always = it }),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text("Always allow $peerName", style = t.type.bodyStrong, color = t.ink, modifier = Modifier.weight(1f))
+                    ToggleMark(always)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onAllow(always) }) {
+                Text("Allow for this session", style = t.type.button.copy(fontSize = 15.sp), color = t.accentInk)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDeny) { Text("Don't allow", style = t.type.button.copy(fontSize = 15.sp), color = t.ink2) }
+        },
+    )
 }

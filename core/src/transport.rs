@@ -20,7 +20,8 @@
 //!   `0x01` one video frame (24-byte [`FrameHeader`] + payload),
 //!   `0x02` the reliable input stream (length-prefixed postcard `(u32 seq, Input)`
 //!   records, kept open for the session so key events stay ordered),
-//!   `0x03` file data (u64-LE file id, then the bytes).
+//!   `0x03` file data (u64-LE file id, then the bytes),
+//!   `0x04` a thumbnail (u64-LE browse request id, then the JPEG; protocol 5).
 //! * **Datagrams:** postcard `(u32 seq, Input::Pointer)` moves (latest wins).
 //!   `seq` counts every input event the sender sends; the receiver uses it to
 //!   drop pointer moves that arrive after a newer one on the other path.
@@ -45,6 +46,14 @@ use crate::pairing::{self, PairingOffer};
 use crate::proto::{self, ByeReason, Control, FileAction, FrameHeader, Hello, Input, FRAME_HEADER_LEN};
 use crate::tls;
 use crate::trust::{now_unix, SharedTrust, TrustStore, TrustedDevice};
+
+#[path = "browse.rs"]
+mod browse;
+pub use browse::{
+    BrowseFailure, BrowsePage, BrowseRequest, FetchEvent, FetchHandle, FetchedOffer, BROWSE_TIMEOUT, MAX_FETCH_ITEMS, MAX_PAGE,
+    MAX_THUMB_LEN, THUMB_TIMEOUT,
+};
+use browse::BrowseState;
 
 /// An unknown device must complete pairing within this time after the TLS handshake.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,6 +105,7 @@ const PRIO_FILE: i32 = -1;
 const KIND_FRAME: u8 = 0x01;
 const KIND_INPUT: u8 = 0x02;
 const KIND_FILE: u8 = 0x03;
+const KIND_THUMB: u8 = 0x04;
 
 /// QUIC application close codes.
 const CODE_OK: u32 = 0;
@@ -1283,12 +1293,14 @@ struct SessionInner {
     peer_id: DeviceId,
     peer_hello: Hello,
     newly_paired: bool,
-    control_send: AsyncMutex<quinn::SendStream>,
+    /// Shared with the control reader, which answers refused browse requests itself.
+    control_send: Arc<AsyncMutex<quinn::SendStream>>,
     control_recv: AsyncMutex<mpsc::UnboundedReceiver<Control>>,
     offers: AsyncMutex<mpsc::UnboundedReceiver<IncomingFile>>,
     frames: Arc<FrameQueue>,
     inputs: Arc<InputQueue>,
     files: Arc<FileState>,
+    browse: Arc<BrowseState>,
     pacer: FilePacer,
     reliable_input: mpsc::UnboundedSender<(u32, Input)>,
     /// (input sequence counter, buttons of the last pointer event sent)
@@ -1311,12 +1323,22 @@ impl Session {
         let frames = Arc::new(FrameQueue::default());
         let inputs = Arc::new(InputQueue::default());
         let files = Arc::new(FileState::default());
+        let browse = Arc::new(BrowseState::default());
+        let control_send = Arc::new(AsyncMutex::new(auth.send));
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let (offers_tx, offers_rx) = mpsc::unbounded_channel();
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let tasks = vec![
-            tokio::spawn(control_reader(conn.clone(), auth.recv, control_tx, offers_tx, files.clone())),
-            tokio::spawn(uni_acceptor(conn.clone(), frames.clone(), inputs.clone(), files.clone())),
+            tokio::spawn(control_reader(
+                conn.clone(),
+                auth.recv,
+                control_tx,
+                offers_tx,
+                files.clone(),
+                browse.clone(),
+                control_send.clone(),
+            )),
+            tokio::spawn(uni_acceptor(conn.clone(), frames.clone(), inputs.clone(), files.clone(), browse.clone())),
             tokio::spawn(datagram_reader(conn.clone(), frames.clone(), inputs.clone())),
             tokio::spawn(input_writer(conn.clone(), input_rx)),
         ];
@@ -1327,12 +1349,13 @@ impl Session {
                 peer_id: auth.peer_id,
                 peer_hello: auth.peer_hello,
                 newly_paired: auth.newly_paired,
-                control_send: AsyncMutex::new(auth.send),
+                control_send,
                 control_recv: AsyncMutex::new(control_rx),
                 offers: AsyncMutex::new(offers_rx),
                 frames,
                 inputs,
                 files,
+                browse,
                 pacer: FilePacer::new(),
                 reliable_input: input_tx,
                 input_state: StdMutex::new((0, None)),
@@ -1371,6 +1394,10 @@ impl Session {
     }
 
     pub async fn send_control(&self, msg: &Control) -> crate::Result<()> {
+        if let Control::SessionDecision { accepted, .. } = msg {
+            // The host's grant decides whether the peer may browse it.
+            self.inner.browse.decided(*accepted);
+        }
         let mut send = self.inner.control_send.lock().await;
         write_msg(&mut send, msg).await.map_err(|e| {
             if self.inner.conn.close_reason().is_some() {
@@ -1569,8 +1596,25 @@ impl Session {
         size: u64,
         report: Report<'_>,
     ) -> crate::Result<()> {
+        self.send_file_as(id, file, name, size, None, report).await
+    }
+
+    /// [`Session::send_file_with_id`] with the MIME type the sender knows
+    /// (`None` or empty: guessed from the name).
+    async fn send_file_as(
+        &self,
+        id: u64,
+        file: std::fs::File,
+        name: &str,
+        size: u64,
+        mime: Option<&str>,
+        report: Report<'_>,
+    ) -> crate::Result<()> {
         let name = if name.trim().is_empty() { "file".to_string() } else { name.to_string() };
-        let mime = guess_mime(&name).to_string();
+        let mime = match mime.map(str::trim) {
+            Some(m) if !m.is_empty() && m.len() <= 255 => m.to_string(),
+            _ => guess_mime(&name).to_string(),
+        };
         let out = OutFile { id, file: tokio::fs::File::from_std(file), name, size, mime };
         let files = &self.inner.files;
         let ctl = files.add_outgoing(id)?;
@@ -2051,6 +2095,7 @@ impl Session {
         self.inner.frames.close();
         self.inner.inputs.close();
         self.inner.files.close();
+        self.inner.browse.close();
     }
 }
 
@@ -2063,6 +2108,8 @@ async fn control_reader(
     control: mpsc::UnboundedSender<Control>,
     offers: mpsc::UnboundedSender<IncomingFile>,
     files: Arc<FileState>,
+    browse: Arc<BrowseState>,
+    control_send: Arc<AsyncMutex<quinn::SendStream>>,
 ) {
     loop {
         let msg = match read_msg::<Control>(&mut recv).await {
@@ -2110,6 +2157,19 @@ async fn control_reader(
                     lock(&files.data).remove(&id);
                 }
             }
+            Control::Browse(b) => {
+                // Requests go to the host app, answers to their waiters; a
+                // refused request is answered here (off this loop).
+                if let Some(answer) = browse.on_message(b) {
+                    let send = control_send.clone();
+                    tokio::spawn(async move {
+                        let mut s = send.lock().await;
+                        if let Err(e) = write_msg(&mut s, &Control::Browse(answer)).await {
+                            debug!("browse answer failed: {e:#}");
+                        }
+                    });
+                }
+            }
             Control::Bye { reason } => {
                 debug!(?reason, "peer said bye");
                 let _ = control.send(Control::Bye { reason });
@@ -2122,13 +2182,14 @@ async fn control_reader(
         }
     }
     files.close();
+    browse.close();
 }
 
-async fn uni_acceptor(conn: quinn::Connection, frames: Arc<FrameQueue>, inputs: Arc<InputQueue>, files: Arc<FileState>) {
+async fn uni_acceptor(conn: quinn::Connection, frames: Arc<FrameQueue>, inputs: Arc<InputQueue>, files: Arc<FileState>, browse: Arc<BrowseState>) {
     while let Ok(recv) = conn.accept_uni().await {
-        let (frames, inputs, files) = (frames.clone(), inputs.clone(), files.clone());
+        let (frames, inputs, files, browse) = (frames.clone(), inputs.clone(), files.clone(), browse.clone());
         tokio::spawn(async move {
-            if let Err(e) = handle_uni(recv, &frames, &inputs, &files).await {
+            if let Err(e) = handle_uni(recv, &frames, &inputs, &files, &browse).await {
                 debug!("incoming stream: {e:#}");
             }
         });
@@ -2137,7 +2198,13 @@ async fn uni_acceptor(conn: quinn::Connection, frames: Arc<FrameQueue>, inputs: 
     inputs.close();
 }
 
-async fn handle_uni(mut recv: quinn::RecvStream, frames: &FrameQueue, inputs: &InputQueue, files: &FileState) -> crate::Result<()> {
+async fn handle_uni(
+    mut recv: quinn::RecvStream,
+    frames: &FrameQueue,
+    inputs: &InputQueue,
+    files: &FileState,
+    browse: &BrowseState,
+) -> crate::Result<()> {
     let mut kind = [0u8; 1];
     recv.read_exact(&mut kind).await?;
     match kind[0] {
@@ -2189,6 +2256,7 @@ async fn handle_uni(mut recv: quinn::RecvStream, frames: &FrameQueue, inputs: &I
                 }
             }
         }
+        KIND_THUMB => return browse::receive_thumb(recv, browse).await,
         other => {
             let _ = recv.stop(STREAM_UNEXPECTED.into());
             bail!("unknown stream kind {other:#x}");

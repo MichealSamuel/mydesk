@@ -49,6 +49,21 @@
         tools:ignore="ScopedStorage" />
 
     <!--
+        Browsing from the PC (docs/BROWSE.md): photos, videos and music through
+        MediaStore. Asked for only when a paired PC wants to browse and the user
+        allowed it. READ_MEDIA_VISUAL_USER_SELECTED: Android 14+ "Select photos"
+        (partial access); READ_EXTERNAL_STORAGE covers Android 8-12.
+        Shared folders (Files) use the system folder picker and need none of these.
+    -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <!--
         In-app updates: MyDesk installs its own new build from GitHub Releases
         with the PackageInstaller session API (Android shows its confirmation).
     -->
@@ -121,6 +136,11 @@
         <!-- Pause / Resume / Cancel on the file transfer notification. -->
         <receiver
             android:name=".files.TransferControlReceiver"
+            android:exported="false" />
+
+        <!-- Allow / Always allow / Don't allow on the "wants to browse this phone" notification. -->
+        <receiver
+            android:name=".files.BrowseConsentReceiver"
             android:exported="false" />
 
         <!-- Status of an update install (PackageInstaller session); only MyDesk's own PendingIntent reaches it. -->

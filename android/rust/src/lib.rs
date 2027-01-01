@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use jni::errors::ThrowRuntimeExAndDefault;
-use jni::objects::{JByteBuffer, JClass, JString};
+use jni::objects::{JByteArray, JByteBuffer, JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::{Env, EnvUnowned, Outcome};
 
@@ -458,6 +458,110 @@ pub extern "system" fn Java_app_mydesk_core_NativeBridge_fileControl<'caller>(
         })
         .into_outcome();
     finish(handle, "fileControl", outcome)
+}
+
+// ---- browse (docs/BROWSE.md) -------------------------------------------------
+
+/// Run `f` for a `String?`-returning export: null on success, else the error
+/// text (not posted as an `Error` event).
+fn string_result(e: &mut Env<'_>, r: anyhow::Result<()>) -> BResult<jstring> {
+    match r {
+        Ok(()) => Ok(std::ptr::null_mut()),
+        Err(err) => Ok(e.new_string(format!("{err:#}"))?.into_raw()),
+    }
+}
+
+/// `external fun browseReply(handle: Long, reqId: Long, json: String): String?`:
+/// `{"items":[MediaItem...],"next":Int?,"total":Int?}`, `{"folders":[MediaFolder...]}`
+/// or `{"error":"denied|permission|nofolders|notfound|failed","message":"..."}`.
+/// Also reports a failed `BrowseFetch` when given its fetchId.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_mydesk_core_NativeBridge_browseReply<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    req_id: jlong,
+    json: JString<'caller>,
+) -> jstring {
+    let outcome = env
+        .with_env(|e: &mut Env<'_>| -> BResult<jstring> {
+            let r = match (get(handle), jstr(e, &json)) {
+                (Some(b), Ok(json)) => b.browse_reply(req_id as u64, &json),
+                (None, _) => Err(anyhow::anyhow!("invalid handle")),
+                (_, Err(BridgeError(m))) => Err(anyhow::anyhow!(m)),
+            };
+            string_result(e, r)
+        })
+        .into_outcome();
+    finish(handle, "browseReply", outcome)
+}
+
+/// `external fun thumbReply(handle: Long, reqId: Long, jpeg: ByteArray?): String?`:
+/// JPEG bytes, or null when no thumbnail could be made.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_mydesk_core_NativeBridge_thumbReply<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    req_id: jlong,
+    jpeg: JByteArray<'caller>,
+) -> jstring {
+    let outcome = env
+        .with_env(|e: &mut Env<'_>| -> BResult<jstring> {
+            let bytes = if jpeg.is_null() { None } else { Some(e.convert_byte_array(&jpeg)?) };
+            let r = match get(handle) {
+                Some(b) => b.thumb_reply(req_id as u64, bytes),
+                None => Err(anyhow::anyhow!("invalid handle")),
+            };
+            string_result(e, r)
+        })
+        .into_outcome();
+    finish(handle, "thumbReply", outcome)
+}
+
+/// `external fun sendFetched(handle: Long, fetchId: Long, itemId: String, fd: Int,
+/// name: String, size: Long, mime: String): String?`: like `sendFileFd` for an
+/// item the PC fetched (announced with FetchStarted, auto-accepted there).
+/// Owns `fd` from the first line, so it is closed on every path. Events as
+/// for `sendFileFd`.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_mydesk_core_NativeBridge_sendFetched<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    fetch_id: jlong,
+    item_id: JString<'caller>,
+    fd: jint,
+    name: JString<'caller>,
+    size: jlong,
+    mime: JString<'caller>,
+) -> jstring {
+    #[cfg(unix)]
+    let file = bridge::owned_fd(fd);
+    let outcome = env
+        .with_env(|e: &mut Env<'_>| -> BResult<jstring> {
+            let r = (|| -> anyhow::Result<()> {
+                let b = get(handle).ok_or_else(|| anyhow::anyhow!("invalid handle"))?;
+                let item = jstr(e, &item_id).map_err(|BridgeError(m)| anyhow::anyhow!(m))?;
+                let name = jstr(e, &name).map_err(|BridgeError(m)| anyhow::anyhow!(m))?;
+                // A null mime is allowed: guessed from the name.
+                let mime = if mime.is_null() { String::new() } else { jstr(e, &mime).map_err(|BridgeError(m)| anyhow::anyhow!(m))? };
+                #[cfg(unix)]
+                {
+                    let file = file.ok_or_else(|| anyhow::anyhow!("invalid file descriptor {fd}"))?;
+                    b.send_fetched(fetch_id as u64, &item, file, &name, size, &mime)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (b, item, name, mime, size, fetch_id);
+                    anyhow::bail!("file descriptors are not supported on this platform (fd {fd})")
+                }
+            })();
+            string_result(e, r)
+        })
+        .into_outcome();
+    finish(handle, "sendFetched", outcome)
 }
 
 // ---- trusted devices ---------------------------------------------------------

@@ -1,5 +1,6 @@
 package app.mydesk.core
 
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
@@ -66,6 +67,24 @@ sealed interface CoreEvent {
 
     data class Failure(val msg: String) : CoreEvent
 
+    /*
+     * The PC browses this phone (docs/BROWSE.md). [category] is "photos",
+     * "videos", "music" or "files"; ids are the stable strings MediaLibrary
+     * hands out ("img:42", "doc:..."). Answered through BrowseServer.
+     */
+
+    /** A page of items, newest first; [folder]: an album/bucket id or a Files folder id, null for all. */
+    data class BrowseList(val reqId: Long, val category: String, val folder: String?, val offset: Int, val limit: Int) : CoreEvent
+
+    /** Albums / buckets of a category, or the shared roots for "files". */
+    data class BrowseFolders(val reqId: Long, val category: String) : CoreEvent
+
+    /** A JPEG thumbnail of item [id], at most [px] on its long side. */
+    data class BrowseThumb(val reqId: Long, val id: String, val px: Int) : CoreEvent
+
+    /** Send these items to the PC (auto-accepted there). */
+    data class BrowseFetch(val fetchId: Long, val ids: List<String>) : CoreEvent
+
     companion object {
         const val STATE_WAITING = "waiting"
         const val STATE_QUEUED = "queued"
@@ -109,11 +128,25 @@ sealed interface CoreEvent {
                 "Clipboard" -> Clipboard(o.getString("text"))
                 "Disconnected" -> Disconnected(o.getString("reason"))
                 "Error" -> Failure(o.getString("msg"))
+                "BrowseList" -> BrowseList(
+                    reqId = o.getLong("reqId"),
+                    category = o.getString("category"),
+                    // isNull is also true for a missing key; optString would turn null into "null".
+                    folder = if (o.isNull("folder")) null else o.getString("folder"),
+                    offset = o.optInt("offset", 0),
+                    limit = o.optInt("limit", 100),
+                )
+                "BrowseFolders" -> BrowseFolders(o.getLong("reqId"), o.getString("category"))
+                "BrowseThumb" -> BrowseThumb(o.getLong("reqId"), o.getString("id"), o.optInt("px", 256))
+                "BrowseFetch" -> BrowseFetch(o.getLong("fetchId"), strings(o.optJSONArray("ids")))
                 else -> Failure("Unknown event type: $type")
             }
         } catch (e: JSONException) {
             Failure("Malformed event from core: ${e.message}")
         }
+
+        private fun strings(a: JSONArray?): List<String> =
+            if (a == null) emptyList() else (0 until a.length()).map { a.getString(it) }
     }
 }
 

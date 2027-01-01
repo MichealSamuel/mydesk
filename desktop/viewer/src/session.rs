@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mydesk_core::proto::{ByeReason, Control, FileAction, Input, Role};
+use eframe::egui;
+use mydesk_core::proto::{ByeReason, Category, Control, FileAction, Input, MediaFolder, Role};
 use mydesk_core::transport::{self, IncomingFile};
-use mydesk_core::{FileStatus, FileUpdate, Session};
-use tokio::sync::mpsc;
+use mydesk_core::{BrowseFailure, BrowsePage, FetchEvent, FileStatus, FileUpdate, Session};
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::video::{VideoDecoder, VideoStats};
@@ -29,6 +30,12 @@ pub const REPORT_INTERVAL: Duration = Duration::from_millis(200);
 pub const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 /// Receiver reports per video stats log line (one line a second).
 const REPORTS_PER_LOG: u32 = 5;
+/// Thumbnail requests in flight at once: enough to fill a screen quickly,
+/// few enough that a fast scroll doesn't queue hundreds on the phone.
+const THUMBS_IN_FLIGHT: usize = 8;
+/// Thumbnail size asked for (long side, px): sharp at the browser's tile
+/// size on a 1.5x display; the doc allows up to 320.
+pub const THUMB_PX: u16 = 256;
 
 /// A file transfer by its core id (ours for outgoing files, the peer's offer
 /// id for incoming ones).
@@ -85,7 +92,24 @@ pub enum SessionEvent {
     OfferCancelled { id: u64 },
     /// Pause, resume or cancel didn't apply (e.g. the peer runs an older MyDesk).
     FileControlFailed { message: String },
+    /// Answers for the phone browser (`docs/BROWSE.md`).
+    Browse(BrowseEvent),
     Ended { reason: String },
+}
+
+/// Answers to the browse calls of [`ActiveSession`]. `ticket` is the
+/// caller's, to match answers to what it asked (a stale one is dropped).
+#[derive(Debug, Clone)]
+pub enum BrowseEvent {
+    Folders { ticket: u64, category: Category, result: Result<Vec<MediaFolder>, BrowseFailure> },
+    Page { ticket: u64, offset: u32, result: Result<BrowsePage, BrowseFailure> },
+    /// A decoded thumbnail, or why there is none.
+    Thumb { id: String, result: Result<Arc<egui::ColorImage>, String> },
+    /// A fetched item's offer was accepted: it is transfer `xfer` now
+    /// (FileStarted and the rest follow). `open`: open it once saved.
+    Fetching { item: String, xfer: XferId, open: bool },
+    /// The phone could not send some fetched items, or the fetch failed.
+    FetchFailed { message: String },
 }
 
 pub type Sink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
@@ -130,10 +154,15 @@ pub struct ActiveSession {
     input_tx: mpsc::UnboundedSender<Input>,
     tasks: Arc<Mutex<Vec<AbortHandle>>>,
     offers: Arc<Mutex<HashMap<u64, IncomingFile>>>,
+    /// Fetches in flight: fetch id -> (save into, open once saved).
+    fetches: Fetches,
+    thumbs: Arc<Semaphore>,
     sink: Sink,
     ended: Arc<AtomicBool>,
     pub inputs_sent: Arc<AtomicU64>,
 }
+
+type Fetches = Arc<Mutex<HashMap<u64, (PathBuf, bool)>>>;
 
 /// [`Role`] in an atomic, shared by the control and input tasks: input goes
 /// out only while the granted role allows it.
@@ -338,12 +367,19 @@ impl ActiveSession {
             );
         }
 
-        // Incoming file offers.
+        // Incoming file offers. Items this PC fetched from the phone's
+        // library are accepted at once (the user asked for them), whatever
+        // the auto-accept setting; the rest go to the app.
+        let fetches: Fetches = Arc::default();
         {
-            let (s, sink, offers) = (session.clone(), sink.clone(), offers.clone());
+            let (s, sink, offers, fetches) = (session.clone(), sink.clone(), offers.clone(), fetches.clone());
             tasks.push(
                 tokio::spawn(async move {
                     while let Ok(offer) = s.recv_file_offer().await {
+                        if let Some(f) = s.fetched_offer(&offer) {
+                            accept_fetched(s.clone(), sink.clone(), fetches.clone(), f.fetch, f.item, offer);
+                            continue;
+                        }
                         let ev = SessionEvent::FileOffer { id: offer.id, name: offer.name.clone(), size: offer.size };
                         offers.lock().unwrap().insert(offer.id, offer);
                         sink(ev);
@@ -359,6 +395,8 @@ impl ActiveSession {
             input_tx,
             tasks: Arc::new(Mutex::new(tasks)),
             offers,
+            fetches,
+            thumbs: Arc::new(Semaphore::new(THUMBS_IN_FLIGHT)),
             sink,
             ended,
             inputs_sent,
@@ -437,6 +475,68 @@ impl ActiveSession {
         });
     }
 
+    // ---- browsing the phone (docs/BROWSE.md) ------------------------------
+
+    fn spawn_tracked(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        let h = tokio::spawn(fut);
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(h.abort_handle());
+    }
+
+    /// The phone can be browsed (it runs protocol 5 or newer).
+    pub fn can_browse(&self) -> bool {
+        self.session.peer_can_browse()
+    }
+
+    pub fn browse_folders(&self, ticket: u64, category: Category) {
+        let (s, sink) = (self.session.clone(), self.sink.clone());
+        self.spawn_tracked(async move {
+            let result = s.browse_folders(category).await;
+            sink(SessionEvent::Browse(BrowseEvent::Folders { ticket, category, result }));
+        });
+    }
+
+    pub fn browse_list(&self, ticket: u64, category: Category, folder: Option<String>, offset: u32, limit: u32) {
+        let (s, sink) = (self.session.clone(), self.sink.clone());
+        self.spawn_tracked(async move {
+            let result = s.browse_list(category, folder, offset, limit).await;
+            sink(SessionEvent::Browse(BrowseEvent::Page { ticket, offset, result }));
+        });
+    }
+
+    /// Fetch and decode one thumbnail (a few at a time, in the order asked).
+    pub fn browse_thumb(&self, id: String) {
+        let (s, sink, gate) = (self.session.clone(), self.sink.clone(), self.thumbs.clone());
+        self.spawn_tracked(async move {
+            let Ok(_permit) = gate.acquire_owned().await else { return };
+            let result = match s.browse_thumb(&id, THUMB_PX).await {
+                Ok(bytes) => tokio::task::spawn_blocking(move || decode_thumb(&bytes)).await.unwrap_or_else(|e| Err(e.to_string())),
+                Err(e) => Err(e.to_string()),
+            };
+            sink(SessionEvent::Browse(BrowseEvent::Thumb { id, result }));
+        });
+    }
+
+    /// Ask the phone for `ids`; they arrive as transfers saved into `dir`
+    /// (accepted without asking). `open`: open each one once saved.
+    pub fn browse_fetch(&self, ids: Vec<String>, dir: PathBuf, open: bool) {
+        let (s, sink, fetches) = (self.session.clone(), self.sink.clone(), self.fetches.clone());
+        self.spawn_tracked(async move {
+            match s.browse_fetch(ids).await {
+                Ok(mut handle) => {
+                    fetches.lock().unwrap().insert(handle.fetch, (dir, open));
+                    while let Some(ev) = handle.next().await {
+                        if let FetchEvent::Failed { message, .. } = ev {
+                            sink(SessionEvent::Browse(BrowseEvent::FetchFailed { message }));
+                        }
+                    }
+                }
+                Err(e) => sink(SessionEvent::Browse(BrowseEvent::FetchFailed { message: e.to_string() })),
+            }
+        });
+    }
+
     /// Send `Bye` and stop all tasks.
     pub async fn stop(&self) {
         if !self.ended.swap(true, Ordering::SeqCst) {
@@ -457,6 +557,49 @@ impl Drop for ActiveSession {
     fn drop(&mut self) {
         self.abort_all();
     }
+}
+
+/// Accept a fetched item into its fetch's folder. The offer can race the
+/// fetch's registration by a moment (its handle returns after the request
+/// is sent), so wait briefly for it.
+fn accept_fetched(s: Session, sink: Sink, fetches: Fetches, fetch: u64, item: String, offer: IncomingFile) {
+    tokio::spawn(async move {
+        let mut target = None;
+        for _ in 0..100 {
+            target = fetches.lock().unwrap().get(&fetch).cloned();
+            if target.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let Some((dir, open)) = target else {
+            tracing::warn!("fetched offer {} for an unknown fetch; declining", offer.name);
+            let _ = s.reject_file(&offer, "Not expected").await;
+            return;
+        };
+        let xfer = XferId::In(offer.id);
+        sink(SessionEvent::Browse(BrowseEvent::Fetching { item, xfer, open }));
+        sink(SessionEvent::FileStarted { xfer, name: offer.name.clone(), total: offer.size });
+        let result = async {
+            tokio::fs::create_dir_all(&dir).await?;
+            let report = status_reporter(xfer, offer.size, sink.clone());
+            s.accept_file_with(&offer, &dir, &report).await
+        }
+        .await
+        .map(Some)
+        .map_err(|e| FileFailure::from_error(&e));
+        sink(SessionEvent::FileDone { xfer, result });
+    });
+}
+
+/// A thumbnail (JPEG, or PNG) as an egui image.
+pub fn decode_thumb(bytes: &[u8]) -> Result<Arc<egui::ColorImage>, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("thumbnail: {e}"))?;
+    // Never trust the phone with texture sizes.
+    let img = if img.width().max(img.height()) > 1024 { img.thumbnail(1024, 1024) } else { img };
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok(Arc::new(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())))
 }
 
 /// One info line a second with the video health, for the console log.

@@ -15,6 +15,7 @@ use eframe::egui::{
 use mydesk_core::proto::{FileAction, Input, Role, SystemAction};
 use mydesk_core::FileStatus;
 
+use super::browser::{Browser, Mode};
 use super::chrome::files_panel_w;
 use super::{MyDeskApp, SessionView, Transfer, TransferState, STALL_AFTER};
 use crate::backend::{Cmd, Quality};
@@ -167,11 +168,16 @@ impl MyDeskApp {
         }
 
         // ------------------------------------------------ files only: no stage
+        // The phone browser fills the middle; sending and transfers sit on the right.
         if files_only {
             let mut action = None;
-            let center = Frame::NONE.fill(t.bg).inner_margin(Margin { left: 24, right: 24, top: 8, bottom: 24 });
-            egui::CentralPanel::default().frame(center).show(ui, |ui| {
+            let side = Frame::NONE.fill(t.bg).inner_margin(Margin { left: 0, right: 24, top: 8, bottom: 24 });
+            egui::Panel::right("files-side").exact_size(files_panel_w(t)).resizable(false).show_separator_line(false).frame(side).show(ui, |ui| {
                 action = files_stage(ui, t, &peer.name, peer_av, me, rtt_ms, &self.transfers, &self.settings, reduce);
+            });
+            let center = Frame::NONE.fill(t.bg).inner_margin(Margin { left: 24, right: 20, top: 8, bottom: 24 });
+            egui::CentralPanel::default().frame(center).show(ui, |ui| {
+                browser_card(ui, t, |ui| s.browser.show(ui, t, &peer.name, Mode::Large, true, reduce));
             });
             if let Some((xfer, a)) = action {
                 self.backend.send(Cmd::FileControl(xfer, a));
@@ -180,6 +186,11 @@ impl MyDeskApp {
                 self.backend.send(Cmd::Stop);
             }
             return;
+        }
+        let auto_browse = self.settings.browse_peers.contains(&peer.id.to_base32());
+        if s.browser.expanded && !self.files_open {
+            // The large view needs the panel's transfers next to it.
+            self.files_open = true;
         }
 
         // ------------------------------------------------------- files panel
@@ -191,19 +202,26 @@ impl MyDeskApp {
                 Frame::NONE.fill(t.surface)
             };
             let mut action = None;
+            let browser = &mut s.browser;
+            let settings = &self.settings;
+            let transfers = &self.transfers;
             egui::Panel::right("files").exact_size(files_panel_w(t)).resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| {
                 let full = ui.max_rect();
+                let mut panel = |ui: &mut egui::Ui| {
+                    let pane = FilesPane { peer: &peer.name, peer_av, me, transfers, settings, reduce, auto_browse };
+                    files_panel(ui, t, &pane, browser)
+                };
                 if inset {
                     t.card_frame().corner_radius(CornerRadius::same(28)).inner_margin(Margin::same(20)).show(ui, |ui| {
                         ui.set_min_height(full.height() - 44.0);
                         ui.set_width(full.width() - 42.0);
-                        action = files_panel(ui, t, &peer.name, peer_av, me, &self.transfers, &self.settings, reduce);
+                        action = panel(ui);
                     });
                 } else {
                     ui.painter().vline(full.left() + 0.5, full.y_range(), Stroke::new(1.0, t.rule));
                     Frame::NONE.inner_margin(Margin { left: 22, right: 22, top: 20, bottom: 20 }).show(ui, |ui| {
                         ui.set_min_height(full.height() - 40.0);
-                        action = files_panel(ui, t, &peer.name, peer_av, me, &self.transfers, &self.settings, reduce);
+                        action = panel(ui);
                     });
                 }
             });
@@ -212,8 +230,20 @@ impl MyDeskApp {
             }
         }
 
-        // ------------------------------------------------------------- stage
+        // ------------------------------------------- the large phone browser
         let s = self.session.as_mut().unwrap();
+        if s.browser.expanded {
+            let center = Frame::NONE.fill(t.bg).inner_margin(Margin { left: 24, right: if self.files_open { 20 } else { 24 }, top: 4, bottom: 28 });
+            egui::CentralPanel::default().frame(center).show(ui, |ui| {
+                browser_card(ui, t, |ui| s.browser.show(ui, t, &peer.name, Mode::Large, true, reduce));
+            });
+            if stop {
+                self.backend.send(Cmd::Stop);
+            }
+            return;
+        }
+
+        // ------------------------------------------------------------- stage
         let mut inputs: Vec<Input> = Vec::new();
         let slot = *t.slot(peer.color);
         let stage_frame = if t.stage_inset {
@@ -592,50 +622,43 @@ pub(super) fn drop_overlay(ui: &egui::Ui, t: &Theme, s: &Slot, video: Rect, corn
 
 /// Returns a Pause / Resume / Cancel click on one of the transfers.
 #[allow(clippy::too_many_arguments)]
-fn files_panel(
-    ui: &mut egui::Ui,
-    t: &Theme,
-    peer: &str,
+/// What the Files panel shows besides the browser.
+struct FilesPane<'a> {
+    peer: &'a str,
     peer_av: Avatar,
     me: Avatar,
-    transfers: &[Transfer],
-    settings: &Settings,
+    transfers: &'a [Transfer],
+    settings: &'a Settings,
     reduce: bool,
-) -> Option<(XferId, FileAction)> {
+    /// Browsed this device before: the browser starts by itself.
+    auto_browse: bool,
+}
+
+fn files_panel(ui: &mut egui::Ui, t: &Theme, pane: &FilesPane<'_>, browser: &mut Browser) -> Option<(XferId, FileAction)> {
+    let FilesPane { peer, peer_av, me, transfers, settings, reduce, auto_browse } = *pane;
     let mut action = None;
     let dl = settings.effective_download_dir();
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.label(t.ty.heading.rich("Files", t.ink));
     ui.label(t.ty.caption.rich(&format!("Between this PC and {peer}"), t.ink2));
-    ui.add_space(18.0);
+    ui.add_space(14.0);
 
-    // Recent photos on the phone (needs a listing API; see docs/requests/desktop.md #6).
-    ui.horizontal(|ui| {
-        ui.label(t.ty.label.rich(&format!("On {peer}"), t.ink3));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(t.ty.small.rich("Drag out to save", t.ink2));
-        });
-    });
-    ui.add_space(6.0);
-    let w = ui.available_width();
-    let gap = 6.0;
-    let tile = (w - 2.0 * gap) / 3.0;
-    let th = tile.min(90.0);
-    let (grid, _) = ui.allocate_exact_size(vec2(w, th * 2.0 + gap), Sense::hover());
-    let p = ui.painter();
-    for i in 0..6 {
-        let r = Rect::from_min_size(grid.min + vec2((i % 3) as f32 * (tile + gap), (i / 3) as f32 * (th + gap)), vec2(tile, th));
-        p.rect_filled(r, CornerRadius::same(if t.shape.lip > 0.0 { 16 } else { 10 }), t.sunk);
+    // The phone's photos, videos, music and shared folders (docs/BROWSE.md).
+    if !browser.expanded {
+        let height = (ui.available_height() * 0.62).clamp(300.0, 480.0);
+        let top = ui.cursor().top();
+        browser.show(ui, t, peer, Mode::Panel { height }, auto_browse, reduce);
+        let used = ui.cursor().top() - top;
+        if used < height && browser.started {
+            ui.add_space(height - used);
+        }
+        ui.add_space(12.0);
     }
-    let g = t.ty.small.weight(600).galley(ui.ctx(), "Phone photos · coming soon", t.ink2, None);
-    let pill = Rect::from_center_size(grid.center(), g.size() + vec2(20.0, 10.0));
-    p.rect(pill, CornerRadius::same(255), t.surface, Stroke::new(1.0, t.rule), StrokeKind::Inside);
-    p.galley(pill.center() - g.size() / 2.0, g, t.ink2);
-    ui.add_space(22.0);
 
     ui.label(t.ty.label.rich("Transfers", t.ink3));
     ui.add_space(6.0);
     let bottom_reserved = 96.0;
+    let bottom_reserved = if ui.max_rect().height() < 720.0 && !browser.expanded { 8.0 } else { bottom_reserved };
     egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((ui.available_height() - bottom_reserved).max(80.0)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
         if transfers.is_empty() {
@@ -652,6 +675,9 @@ fn files_panel(
 
     // Gesture mode promo pinned to the bottom.
     let panel = ui.max_rect();
+    if panel.height() < 720.0 && !browser.expanded {
+        return action; // the browser needs the room more
+    }
     let promo = Rect::from_min_max(pos2(panel.left(), panel.bottom() - 76.0), panel.max);
     let p = ui.painter();
     p.rect_filled(promo, CornerRadius::same(t.shape.row_r), t.sunk);
@@ -959,4 +985,14 @@ fn collect_input(ui: &egui::Ui, s: &mut SessionView, video: Rect, keyboard: bool
             _ => {}
         }
     }
+}
+
+/// The large phone browser sits on a card, like the Files panel.
+fn browser_card(ui: &mut egui::Ui, t: &Theme, add: impl FnOnce(&mut egui::Ui)) {
+    let full = ui.max_rect();
+    t.card_frame().corner_radius(CornerRadius::same(t.shape.card_r.max(16))).inner_margin(Margin::same(20)).show(ui, |ui| {
+        ui.set_min_size(full.size() - vec2(42.0, 42.0));
+        ui.set_max_size(full.size() - vec2(42.0, 42.0));
+        add(ui);
+    });
 }

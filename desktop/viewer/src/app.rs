@@ -7,6 +7,7 @@
 //! (`pairing.rs`, from the moment a phone connects until its decision) and
 //! the live Session (`session_ui.rs`). Header and toasts are in `chrome.rs`.
 
+mod browser;
 mod chrome;
 mod home;
 mod pages;
@@ -84,6 +85,8 @@ struct SessionView {
     fps: f32,
     /// Decoded-frame counter at the last change, and when it changed.
     last_frame: (u64, Option<Instant>),
+    /// The phone's photos, videos, music and shared folders.
+    browser: browser::Browser,
 }
 
 impl SessionView {
@@ -497,6 +500,7 @@ impl MyDeskApp {
                         fps_sample: (Instant::now(), decoded),
                         fps: 0.0,
                         last_frame: (decoded, None),
+                        browser: browser::Browser::default(),
                     });
                     self.transfers.clear();
                 }
@@ -624,7 +628,15 @@ impl MyDeskApp {
                     t.body = format!("{} of {}{}", widgets::human_bytes(done), widgets::human_bytes(total), line.unwrap_or_default());
                 }
             }
+            SessionEvent::Browse(ev) => {
+                if let Some(s) = &mut self.session {
+                    s.browser.on_event(ev);
+                }
+            }
             SessionEvent::FileDone { xfer, result } => {
+                if let Some(s) = &mut self.session {
+                    s.browser.on_file_done(xfer, &result);
+                }
                 let (name, total, done) = self
                     .transfers
                     .iter()
@@ -835,6 +847,22 @@ impl MyDeskApp {
         self.session.as_ref().map(|s| s.peer.id)
     }
 
+    /// Send what the phone browser asked for; remember a device that could
+    /// be browsed (its browser then starts by itself next time).
+    fn browser_requests(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        for cmd in s.browser.take_commands() {
+            self.backend.send(Cmd::Browse(cmd));
+        }
+        if std::mem::take(&mut s.browser.succeeded) {
+            let id = s.peer.id.to_base32();
+            if !self.settings.browse_peers.contains(&id) {
+                self.settings.browse_peers.push(id);
+                self.save_settings();
+            }
+        }
+    }
+
     /// A files-only session shows its transfers in the middle of the window.
     fn files_only(&self) -> bool {
         self.session.as_ref().is_some_and(|s| !s.role.shares_screen())
@@ -859,6 +887,7 @@ impl eframe::App for MyDeskApp {
             self.pairing_screen(ui, t);
         } else if self.session.is_some() {
             self.session_screen(ui, t);
+            self.browser_requests();
         } else {
             self.header(ui, t, None);
             self.page_body(ui, t);

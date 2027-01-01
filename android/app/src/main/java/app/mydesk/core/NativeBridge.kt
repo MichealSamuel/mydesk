@@ -146,6 +146,27 @@ object NativeBridge {
     @JvmStatic external fun trustedDevicesJson(handle: Long): String?
 
     @JvmStatic external fun forget(handle: Long, idBase32: String)
+
+    // ---- browsing this phone (docs/BROWSE.md) -------------------------------
+
+    /**
+     * Answers a BrowseList / BrowseFolders event. [json]:
+     * `{"items":[MediaItem...],"next":Int?,"total":Int?}` | `{"folders":[MediaFolder...]}` |
+     * `{"error":"denied|permission|nofolders|notfound|failed","message":"..."}`.
+     * Returns null on success or an error message. Any thread.
+     */
+    @JvmStatic external fun browseReply(handle: Long, reqId: Long, json: String): String?
+
+    /** Answers a BrowseThumb event: JPEG bytes, or null when no thumbnail could be made. */
+    @JvmStatic external fun thumbReply(handle: Long, reqId: Long, jpeg: ByteArray?): String?
+
+    /**
+     * Like [sendFileFd], for item [itemId] of BrowseFetch [fetchId]: announced
+     * to the PC with FetchStarted and auto-accepted there. The core takes
+     * ownership of [fd] and closes it, also on error. [size] -1 if unknown.
+     * Results arrive as outgoing FileProgress / FileSent / FileFailed.
+     */
+    @JvmStatic external fun sendFetched(handle: Long, fetchId: Long, itemId: String, fd: Int, name: String, size: Long, mime: String): String?
 }
 
 /** Values for [NativeBridge.stop], mapped to `ByeReason` in the core. */

@@ -49,7 +49,9 @@ import app.mydesk.control.ControlService
 import app.mydesk.core.Connection
 import app.mydesk.core.CoreEvent
 import app.mydesk.core.MyDeskCore
+import app.mydesk.files.BrowseServer
 import app.mydesk.files.FileSaver
+import app.mydesk.files.MediaLibrary
 import app.mydesk.update.UpdateAction
 import app.mydesk.update.Updater
 import kotlinx.coroutines.Dispatchers
@@ -109,6 +111,8 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         MyDeskCore.uiVisible = false
         onScreen = false
+        // A browse prompt shown only as a dialog would wait unseen.
+        BrowseServer.onUiHidden()
         super.onPause()
     }
 }
@@ -149,6 +153,9 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
     val autoAccept by AppSettings.autoAcceptFiles.collectAsState()
     val sessionLog by MyDeskCore.sessionLog.collectAsState()
     val update by Updater.state.collectAsState()
+    val browsePrompt by BrowseServer.prompt.collectAsState()
+    val browseAskPermission by BrowseServer.askPermission.collectAsState()
+    val browsing by BrowseServer.status.collectAsState()
 
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
     var dialog by rememberSaveable { mutableStateOf(DialogKind.None) }
@@ -237,6 +244,19 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
         if (ok) next?.invoke() else MyDeskCore.say("MyDesk can't reach your PC without local network access")
     }
     val storageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    // Photos, videos and music for a PC that is allowed to browse (docs/BROWSE.md).
+    val mediaLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        BrowseServer.onPermissionResult()
+    }
+    LaunchedEffect(browseAskPermission, activity.onScreen) {
+        if (!browseAskPermission || !activity.onScreen) return@LaunchedEffect
+        BrowseServer.permissionAskStarted()
+        try {
+            mediaLauncher.launch(MediaLibrary.permissionsToRequest())
+        } catch (e: ActivityNotFoundException) {
+            BrowseServer.onPermissionResult()
+        }
+    }
     // The files are opened and streamed as they are (no copy); the "Sending" card shows at once.
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) MyDeskCore.sendUris(uris)
@@ -390,6 +410,8 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                         onSendFiles = { pickFiles.launch(arrayOf("*/*")) },
                         onHome = { sessionHome = true },
                         onStop = { MyDeskCore.stopSession() },
+                        browsing = browsing,
+                        onStopBrowsing = { BrowseServer.stopForSession() },
                         modifier = content,
                     )
                 } else {
@@ -453,6 +475,15 @@ private fun App(activity: MainActivity, theme: ThemeChoice, systemDark: Boolean)
                 onDeny = { MyDeskCore.decline() },
             )
         }
+    }
+
+    val bp = browsePrompt
+    if (bp != null && request == null) {
+        BrowseConsentDialog(
+            peerName = bp.peerName,
+            onAllow = { always -> BrowseServer.answer(allow = true, always = always, key = bp.sessionKey) },
+            onDeny = { BrowseServer.answer(allow = false, always = false, key = bp.sessionKey) },
+        )
     }
 
     when (dialog) {

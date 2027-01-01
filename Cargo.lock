@@ -1751,6 +1751,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2090,6 +2092,7 @@ dependencies = [
  "clap",
  "dirs",
  "eframe",
+ "image",
  "mydesk-core",
  "openh264",
  "qrcode",
@@ -2109,6 +2112,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "image",
  "mydesk-core",
  "openh264",
  "serde_json",

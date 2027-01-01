@@ -49,6 +49,8 @@ object AppSettings {
     private const val KEY_DUCK = "floating_duck"
     private const val KEY_DUCK_RIGHT = "duck_right"
     private const val KEY_DUCK_Y = "duck_y"
+    private const val KEY_SHARED_FOLDERS = "browse_shared_folders"
+    private const val KEY_BROWSE_ALWAYS = "browse_always_allow"
 
     private var prefs: SharedPreferences? = null
 
@@ -86,6 +88,37 @@ object AppSettings {
         _deviceName.value = p.getString(KEY_NAME, null)?.takeIf { it.isNotBlank() }
         _autoAcceptFiles.value = p.getBoolean(KEY_AUTO_ACCEPT, false)
         _floatingDuck.value = p.getBoolean(KEY_DUCK, true)
+        _sharedFolders.value = p.getString(KEY_SHARED_FOLDERS, null).orEmpty().split('\n').filter { it.isNotBlank() }
+        _browseAlways.value = p.getStringSet(KEY_BROWSE_ALWAYS, null)?.toSet().orEmpty()
+    }
+
+    /**
+     * Settings > Browsing: folders (SAF tree URIs, with a persisted read
+     * grant) that paired devices may browse, in the order they were added.
+     */
+    private val _sharedFolders = MutableStateFlow<List<String>>(emptyList())
+    val sharedFolders: StateFlow<List<String>> = _sharedFolders
+
+    /** Trusted device ids whose browse requests need no prompt ("Always allow"). */
+    private val _browseAlways = MutableStateFlow<Set<String>>(emptySet())
+    val browseAlways: StateFlow<Set<String>> = _browseAlways
+
+    fun addSharedFolder(treeUri: String) {
+        if (treeUri in _sharedFolders.value) return
+        _sharedFolders.value = _sharedFolders.value + treeUri
+        // Newline-joined: a string set would lose the order. URI strings never hold a raw newline.
+        prefs?.edit()?.putString(KEY_SHARED_FOLDERS, _sharedFolders.value.joinToString("\n"))?.apply()
+    }
+
+    fun removeSharedFolder(treeUri: String) {
+        _sharedFolders.value = _sharedFolders.value - treeUri
+        prefs?.edit()?.putString(KEY_SHARED_FOLDERS, _sharedFolders.value.joinToString("\n"))?.apply()
+    }
+
+    fun setBrowseAlways(deviceId: String, on: Boolean) {
+        _browseAlways.value = if (on) _browseAlways.value + deviceId else _browseAlways.value - deviceId
+        // A copy: SharedPreferences must not be handed a set it may keep.
+        prefs?.edit()?.putStringSet(KEY_BROWSE_ALWAYS, HashSet(_browseAlways.value))?.apply()
     }
 
     fun setFloatingDuck(on: Boolean) {

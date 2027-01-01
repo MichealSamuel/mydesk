@@ -20,7 +20,10 @@ use mydesk_core::{dial, Dial, DeviceId, FileStatus, FileUpdate, Identity, Pairin
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use crate::events::{bye_reason_text, file_action_from_code, file_progress, panic_message, role_name, Event, InputJson};
+use crate::events::{
+    browse_event, bye_reason_text, file_action_from_code, file_progress, panic_message, parse_browse_reply, role_name, BrowseReply, Event,
+    InputJson,
+};
 
 /// Frames buffered between the encoder thread and the network task. Small on
 /// purpose: latency beats completeness for screen sharing.
@@ -363,6 +366,7 @@ impl Bridge {
             self.spawn_loop(generation, "input", input_loop(Arc::clone(self), session.clone())),
             self.spawn_loop(generation, "files", file_offer_loop(Arc::clone(self), session.clone())),
             self.spawn_loop(generation, "video", video_loop(session.clone(), rx)),
+            self.spawn_loop(generation, "browse", browse_loop(Arc::clone(self), session.clone())),
         ];
         *active = Some(Active { generation, session, frames: tx, control_out: control_tx, tasks });
     }
@@ -668,6 +672,68 @@ impl Bridge {
         Ok(())
     }
 
+    // ---- browse (docs/BROWSE.md) -------------------------------------------
+
+    /// `NativeBridge.browseReply`: answer a `BrowseList` / `BrowseFolders`
+    /// (or report a failed `BrowseFetch`, with its fetchId) with the JSON
+    /// from the contract. Bad JSON is an error returned here; the answer is
+    /// sent in the background.
+    pub fn browse_reply(&self, req: u64, json: &str) -> anyhow::Result<()> {
+        let session = self.browsing_session()?;
+        let reply = parse_browse_reply(json)?;
+        spawn_quiet("browse reply", async move {
+            match reply {
+                BrowseReply::Items { items, next, total } => session.browse_items(req, items, next, total).await,
+                BrowseReply::Folders(folders) => session.browse_folders_reply(req, folders).await,
+                BrowseReply::Error { code, message } => session.browse_error(req, code, &message).await,
+            }
+        });
+        Ok(())
+    }
+
+    /// `NativeBridge.thumbReply`: the JPEG for a `BrowseThumb`, or `None`
+    /// when none could be made (the PC shows a placeholder).
+    pub fn thumb_reply(&self, req: u64, jpeg: Option<Vec<u8>>) -> anyhow::Result<()> {
+        let session = self.browsing_session()?;
+        if let Some(j) = &jpeg {
+            anyhow::ensure!(j.len() <= transport::MAX_THUMB_LEN, "thumbnail too large ({} bytes)", j.len());
+        }
+        spawn_quiet("thumbnail", async move { session.send_thumb(req, jpeg.as_deref()).await });
+        Ok(())
+    }
+
+    /// `NativeBridge.sendFetched`: like [`Bridge::send_open_file`] for item
+    /// `item` of fetch `fetch`: `FetchStarted` first (the PC accepts it
+    /// without asking), then the normal queue. Same events as `sendFileFd`.
+    pub fn send_fetched(self: &Arc<Self>, fetch: u64, item: &str, file: std::fs::File, name: &str, size: i64, mime: &str) -> anyhow::Result<()> {
+        let session = self.browsing_session()?;
+        let total = match u64::try_from(size) {
+            Ok(n) if n > 0 => n,
+            _ => file.metadata().context("reading the file's size")?.len(),
+        };
+        let name = match name.trim() {
+            "" => "file".to_string(),
+            n => n.to_string(),
+        };
+        let id = session.new_file_id();
+        let me = Arc::clone(self);
+        let peer = session.peer_hello().device_name.clone();
+        let (item, mime) = (item.to_string(), mime.to_string());
+        spawn_file_task(self, peer, id, name.clone(), true, async move {
+            let progress = progress_fn(Arc::clone(&me), id, name.clone(), total, true);
+            session.send_fetched(fetch, &item, id, file, &name, total, &mime, &*progress).await?;
+            me.emit(Event::FileSent { id, name });
+            Ok(())
+        });
+        Ok(())
+    }
+
+    fn browsing_session(&self) -> anyhow::Result<Session> {
+        let session = self.session()?;
+        anyhow::ensure!(session.peer_can_browse(), "{} needs a newer MyDesk to browse this phone", session.peer_hello().device_name);
+        Ok(session)
+    }
+
     // ---- trusted devices ---------------------------------------------------
 
     pub fn trusted_devices_json(&self) -> String {
@@ -864,6 +930,19 @@ where
     });
 }
 
+/// Background work whose failure only matters to the peer (it times out):
+/// logged, not shown. A browse answer for a session that just ended is normal.
+fn spawn_quiet<F>(what: &'static str, fut: F)
+where
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    runtime().spawn(async move {
+        if let Err(e) = fut.await {
+            tracing::debug!("{what}: {e:#}");
+        }
+    });
+}
+
 fn spawn_reporting<F>(bridge: &Arc<Bridge>, what: &'static str, fut: F) -> tokio::task::AbortHandle
 where
     F: Future<Output = anyhow::Result<()>> + Send + 'static,
@@ -1037,6 +1116,15 @@ async fn file_offer_loop(bridge: Arc<Bridge>, session: Session) -> anyhow::Resul
         let ev = Event::FileOffer { id: offer.id, name: offer.name.clone(), size: offer.size, mime: offer.mime.clone() };
         lock(&bridge.pending_files).insert(offer.id, offer);
         bridge.emit(ev);
+    }
+}
+
+/// Browse requests the session allows, to Kotlin (it owns consent,
+/// permissions and MediaStore / SAF access; it answers each one).
+async fn browse_loop(bridge: Arc<Bridge>, session: Session) -> anyhow::Result<String> {
+    loop {
+        let req = session.recv_browse().await?;
+        bridge.emit(browse_event(req));
     }
 }
 

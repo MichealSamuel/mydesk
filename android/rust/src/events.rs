@@ -4,9 +4,9 @@
 //! parsed on the Kotlin side with `org.json` (see `CoreEvent.kt`). Keep the two
 //! in sync; the unit tests below pin the exact wire shape.
 
-use mydesk_core::proto::{ByeReason, FileAction, Input, Role, SystemAction, TouchAction};
-use mydesk_core::{FileStatus, FileUpdate};
-use serde::{Serialize, Serializer};
+use mydesk_core::proto::{BrowseError, ByeReason, FileAction, Input, MediaFolder, MediaItem, Role, SystemAction, TouchAction};
+use mydesk_core::{BrowseRequest, FileStatus, FileUpdate};
+use serde::{Deserialize, Serialize, Serializer};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
@@ -59,6 +59,130 @@ pub enum Event {
     Clipboard { text: String },
     Disconnected { reason: String },
     Error { msg: String },
+    /// The PC asks for a page of `category` ("photos", "videos", "music",
+    /// "files"; docs/BROWSE.md). Answer with `browseReply(reqId, items)`.
+    BrowseList {
+        #[serde(serialize_with = "jlong")]
+        req_id: u64,
+        category: &'static str,
+        folder: Option<String>,
+        offset: u32,
+        limit: u32,
+    },
+    /// Albums / music folders / shared roots. Answer with `browseReply(reqId, folders)`.
+    BrowseFolders { #[serde(serialize_with = "jlong")] req_id: u64, category: &'static str },
+    /// A thumbnail of item `id`, at most `px` on its long side. Answer with `thumbReply`.
+    BrowseThumb { #[serde(serialize_with = "jlong")] req_id: u64, id: String, px: u16 },
+    /// Send these items with `sendFetched(fetchId, itemId, ...)`, one call each.
+    BrowseFetch { #[serde(serialize_with = "jlong")] fetch_id: u64, ids: Vec<String> },
+}
+
+/// A browse request from the core as the event Kotlin gets.
+pub fn browse_event(r: BrowseRequest) -> Event {
+    match r {
+        BrowseRequest::List { req, category, folder, offset, limit } => {
+            Event::BrowseList { req_id: req, category: category.name(), folder, offset, limit }
+        }
+        BrowseRequest::Folders { req, category } => Event::BrowseFolders { req_id: req, category: category.name() },
+        BrowseRequest::Thumb { req, id, px } => Event::BrowseThumb { req_id: req, id, px },
+        BrowseRequest::Fetch { fetch, ids } => Event::BrowseFetch { fetch_id: fetch, ids },
+    }
+}
+
+/// `MediaItem` as Kotlin writes it in `browseReply` (camelCase keys; any
+/// key may be missing).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ItemJson {
+    id: String,
+    name: String,
+    size: u64,
+    mime: String,
+    date_ms: i64,
+    width: u32,
+    height: u32,
+    duration_ms: u64,
+    title: String,
+    artist: String,
+    album: String,
+    folder: String,
+    is_dir: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct FolderJson {
+    id: String,
+    name: String,
+    count: u32,
+    cover_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ReplyJson {
+    items: Option<Vec<ItemJson>>,
+    next: Option<u32>,
+    total: Option<u32>,
+    folders: Option<Vec<FolderJson>>,
+    error: Option<String>,
+    message: Option<String>,
+}
+
+/// What `browseReply`'s JSON says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowseReply {
+    Items { items: Vec<MediaItem>, next: Option<u32>, total: Option<u32> },
+    Folders(Vec<MediaFolder>),
+    Error { code: BrowseError, message: String },
+}
+
+/// `"denied" | "permission" | "nofolders" | "notfound" | "failed"`.
+pub fn browse_error_from_name(s: &str) -> Option<BrowseError> {
+    match s.to_ascii_lowercase().as_str() {
+        "denied" => Some(BrowseError::Denied),
+        "permission" => Some(BrowseError::Permission),
+        "nofolders" => Some(BrowseError::NoFolders),
+        "notfound" => Some(BrowseError::NotFound),
+        "failed" => Some(BrowseError::Failed),
+        _ => None,
+    }
+}
+
+/// Parse `browseReply`'s JSON (docs/BROWSE.md): `{"items":[..],"next":Int?,"total":Int?}`,
+/// `{"folders":[..]}` or `{"error":"..","message":".."}`.
+pub fn parse_browse_reply(json: &str) -> anyhow::Result<BrowseReply> {
+    let r: ReplyJson = serde_json::from_str(json).map_err(|e| anyhow::anyhow!("browseReply: bad JSON: {e}"))?;
+    if let Some(code) = r.error {
+        let code = browse_error_from_name(&code).ok_or_else(|| anyhow::anyhow!("browseReply: unknown error {code:?}"))?;
+        return Ok(BrowseReply::Error { code, message: r.message.unwrap_or_default() });
+    }
+    if let Some(items) = r.items {
+        let items = items
+            .into_iter()
+            .map(|i| MediaItem {
+                id: i.id,
+                name: i.name,
+                size: i.size,
+                mime: i.mime,
+                date_ms: i.date_ms,
+                width: i.width,
+                height: i.height,
+                duration_ms: i.duration_ms,
+                title: i.title,
+                artist: i.artist,
+                album: i.album,
+                folder: i.folder,
+                is_dir: i.is_dir,
+            })
+            .collect();
+        return Ok(BrowseReply::Items { items, next: r.next, total: r.total });
+    }
+    if let Some(folders) = r.folders {
+        let folders = folders.into_iter().map(|f| MediaFolder { id: f.id, name: f.name, count: f.count, cover_id: f.cover_id }).collect();
+        return Ok(BrowseReply::Folders(folders));
+    }
+    anyhow::bail!("browseReply: expected \"items\", \"folders\" or \"error\"")
 }
 
 /// File ids are random u64s, but Kotlin reads them with `getLong` and hands
@@ -334,6 +458,74 @@ mod tests {
         let e = Event::Error { msg: "boom \u{1F4A5}".into() };
         assert_eq!(v(&e), json!({"type":"Error","msg":"boom \u{1F4A5}"}));
         assert_eq!(v(&Event::Clipboard { text: "t".into() }), json!({"type":"Clipboard","text":"t"}));
+    }
+
+    /// The browse events exactly as docs/BROWSE.md fixes them.
+    #[test]
+    fn browse_events() {
+        use mydesk_core::proto::Category;
+        let e = browse_event(BrowseRequest::List { req: u64::MAX, category: Category::Photos, folder: None, offset: 100, limit: 100 });
+        assert_eq!(v(&e), json!({"type":"BrowseList","reqId":-1,"category":"photos","folder":null,"offset":100,"limit":100}));
+        let e = browse_event(BrowseRequest::List { req: 3, category: Category::Files, folder: Some("content://x/y".into()), offset: 0, limit: 50 });
+        assert_eq!(v(&e), json!({"type":"BrowseList","reqId":3,"category":"files","folder":"content://x/y","offset":0,"limit":50}));
+        let e = browse_event(BrowseRequest::Folders { req: 4, category: Category::Videos });
+        assert_eq!(v(&e), json!({"type":"BrowseFolders","reqId":4,"category":"videos"}));
+        let e = browse_event(BrowseRequest::Thumb { req: 5, id: "123".into(), px: 320 });
+        assert_eq!(v(&e), json!({"type":"BrowseThumb","reqId":5,"id":"123","px":320}));
+        let e = browse_event(BrowseRequest::Fetch { fetch: 1 << 63, ids: vec!["1".into(), "2".into()] });
+        assert_eq!(v(&e), json!({"type":"BrowseFetch","fetchId":i64::MIN,"ids":["1","2"]}));
+        let e = browse_event(BrowseRequest::Folders { req: 1, category: Category::Music });
+        assert_eq!(v(&e)["category"], "music");
+    }
+
+    #[test]
+    fn browse_replies_parse() {
+        let r = parse_browse_reply(
+            r#"{"items":[{"id":"42","name":"IMG_1.jpg","size":12345,"mime":"image/jpeg","dateMs":1700000000000,"width":4000,"height":3000,
+                "durationMs":0,"title":"","artist":"","album":"","folder":"Camera","isDir":false},{"id":"d","name":"Docs","isDir":true}],
+                "next":100,"total":250}"#,
+        )
+        .unwrap();
+        let BrowseReply::Items { items, next, total } = r else { panic!("{r:?}") };
+        assert_eq!((next, total, items.len()), (Some(100), Some(250), 2));
+        assert_eq!(
+            items[0],
+            MediaItem {
+                id: "42".into(),
+                name: "IMG_1.jpg".into(),
+                size: 12345,
+                mime: "image/jpeg".into(),
+                date_ms: 1_700_000_000_000,
+                width: 4000,
+                height: 3000,
+                folder: "Camera".into(),
+                ..Default::default()
+            }
+        );
+        assert!(items[1].is_dir && items[1].size == 0);
+        let r = parse_browse_reply(r#"{"items":[],"next":null}"#).unwrap();
+        assert_eq!(r, BrowseReply::Items { items: vec![], next: None, total: None });
+        let r = parse_browse_reply(r#"{"folders":[{"id":"b1","name":"Camera","count":12,"coverId":"42"},{"id":"b2","name":"WhatsApp","count":3,"coverId":null}]}"#).unwrap();
+        assert_eq!(
+            r,
+            BrowseReply::Folders(vec![
+                MediaFolder { id: "b1".into(), name: "Camera".into(), count: 12, cover_id: Some("42".into()) },
+                MediaFolder { id: "b2".into(), name: "WhatsApp".into(), count: 3, cover_id: None },
+            ])
+        );
+        for (name, code) in [
+            ("denied", BrowseError::Denied),
+            ("permission", BrowseError::Permission),
+            ("nofolders", BrowseError::NoFolders),
+            ("notfound", BrowseError::NotFound),
+            ("failed", BrowseError::Failed),
+        ] {
+            let r = parse_browse_reply(&format!(r#"{{"error":"{name}","message":"m"}}"#)).unwrap();
+            assert_eq!(r, BrowseReply::Error { code, message: "m".into() });
+        }
+        assert!(parse_browse_reply(r#"{"error":"nope"}"#).is_err());
+        assert!(parse_browse_reply("{}").is_err());
+        assert!(parse_browse_reply("not json").is_err());
     }
 
     #[test]
